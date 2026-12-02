@@ -281,6 +281,9 @@ pub const SCHEMA_HTTP_CLIENT: u32 = 0xFFFF_0055;
 pub const SCHEMA_CHAN_HANDLE: u32 = 0xFFFF_0056;
 pub const SCHEMA_APP_ERROR: u32 = 0xFFFF_0057;
 pub const SCHEMA_APP_HANDLE: u32 = 0xFFFF_0058;
+pub const SCHEMA_HTTP_COOKIE: u32 = 0xFFFF_0059;
+pub const SCHEMA_HTTP_UPLOADED_FILE: u32 = 0xFFFF_005A;
+pub const SCHEMA_HTTP_MULTIPART_FORM: u32 = 0xFFFF_005B;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {

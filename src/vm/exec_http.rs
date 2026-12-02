@@ -13,7 +13,7 @@ use crate::ir::Module;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use crate::native::http::{format_error_response_bytes, write_http_response_head};
+use crate::native::http::{format_error_response_bytes, write_http_response_head_with_cookies};
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -30,7 +30,14 @@ use crate::native::http::{
     http_client_pooled_request_with_options_checked, http_client_request_checked,
     http_client_request_with_timeout_checked, make_http_client_obj, make_http_error,
     make_response_obj, make_response_with_body_obj, make_router_obj, resolve_client_url,
-    resolve_static_file_checked, route_prefix_matches, write_http_response_ext,
+    resolve_static_file_checked, route_prefix_matches, write_http_response_ext_with_cookies,
+};
+use crate::native::http_forms::{
+    cookie_with_bool, cookie_with_max_age, cookie_with_str, extract_request_body_bytes,
+    format_clear_cookie_header, format_set_cookie_header, lookup_request_cookie,
+    lookup_response_cookie, make_cookie_obj, multipart_fields_all, parse_multipart_form,
+    parse_request_cookies_map, parse_response_cookies_map, parse_urlencoded_form,
+    parse_urlencoded_form_all, response_with_set_cookie,
 };
 #[cfg(not(any(
     target_os = "macos",
@@ -39,7 +46,7 @@ use crate::native::http::{
 )))]
 use crate::native::http::{
     ReadHttpError, deadline_reader_writer_pair, read_http_request_deadline, write_error_response,
-    write_http_file_response,
+    write_http_file_response_with_cookies,
 };
 use crate::vm::exec_cold::err_msg;
 use crate::vm::string::VmString;
@@ -408,6 +415,23 @@ pub const HTTP_ROUTER_WORKERS: u8 = 53;
 pub const HTTP_ROUTER_TIMEOUTS: u8 = 54;
 pub const HTTP_ROUTER_MAX_CONNS_PER_IP: u8 = 55;
 pub const HTTP_ROUTER_TRUSTED_PROXIES: u8 = 56;
+pub const HTTP_COOKIE_NEW: u8 = 57;
+pub const HTTP_COOKIE_PATH: u8 = 58;
+pub const HTTP_COOKIE_DOMAIN: u8 = 59;
+pub const HTTP_COOKIE_MAX_AGE: u8 = 60;
+pub const HTTP_COOKIE_HTTP_ONLY: u8 = 61;
+pub const HTTP_COOKIE_SECURE: u8 = 62;
+pub const HTTP_COOKIE_SAME_SITE: u8 = 63;
+pub const HTTP_RESP_SET_COOKIE: u8 = 64;
+pub const HTTP_RESP_CLEAR_COOKIE: u8 = 65;
+pub const HTTP_RESP_COOKIES: u8 = 66;
+pub const HTTP_RESP_COOKIE: u8 = 67;
+pub const HTTP_REQ_COOKIES: u8 = 68;
+pub const HTTP_REQ_COOKIE: u8 = 69;
+pub const HTTP_REQ_FORM: u8 = 70;
+pub const HTTP_REQ_FORM_ALL: u8 = 71;
+pub const HTTP_REQ_MULTIPART: u8 = 72;
+pub const HTTP_MULTIPART_FIELDS_ALL: u8 = 73;
 
 pub static SIGNAL_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -547,9 +571,18 @@ fn dispatch_one_reactor_job(
                     false,
                 );
             };
+            let extra_cookies = vm.extract_response_set_cookies(&resp_obj);
             let mut out = Vec::with_capacity(256 + body.len());
-            if write_http_response_ext(&mut out, status, body, headers, keep_alive, head_only)
-                .is_err()
+            if write_http_response_ext_with_cookies(
+                &mut out,
+                status,
+                body,
+                headers,
+                extra_cookies,
+                keep_alive,
+                head_only,
+            )
+            .is_err()
             {
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
@@ -562,6 +595,7 @@ fn dispatch_one_reactor_job(
         DispatchedHttpResponse::StaticFile {
             status,
             headers,
+            set_cookies,
             file,
             len,
         } => {
@@ -581,7 +615,15 @@ fn dispatch_one_reactor_job(
                 })
             };
             let mut out = Vec::with_capacity(256);
-            if write_http_response_head(&mut out, status, len, Some(&headers), keep_alive).is_err()
+            if write_http_response_head_with_cookies(
+                &mut out,
+                status,
+                len,
+                Some(&headers),
+                &set_cookies,
+                keep_alive,
+            )
+            .is_err()
             {
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
@@ -908,6 +950,7 @@ enum DispatchedHttpResponse {
     StaticFile {
         status: i64,
         headers: OrderedMap,
+        set_cookies: Vec<Obj>,
         file: Option<std::fs::File>,
         len: u64,
     },
@@ -1049,6 +1092,18 @@ impl Vm {
             _ => None,
         };
         Ok((status, body, headers))
+    }
+
+    fn extract_response_set_cookies<'a>(&self, obj: &'a Obj) -> &'a [Obj] {
+        if let Obj::Record(rec) = obj
+            && rec.schema_id == SCHEMA_HTTP_RESPONSE
+            && rec.obj_len >= 3
+            && let Obj::List(ListStorage::Obj(items)) = rec.get_obj(2)
+        {
+            items.as_slice()
+        } else {
+            &[]
+        }
     }
 
     fn dispatch_router_request(
@@ -1242,6 +1297,7 @@ impl Vm {
                                 return Ok(DispatchedHttpResponse::StaticFile {
                                     status: 200,
                                     headers,
+                                    set_cookies: Vec::new(),
                                     file,
                                     len,
                                 });
@@ -1336,10 +1392,12 @@ impl Vm {
                 Obj::Map(m) => (**m).clone(),
                 _ => OrderedMap::new(),
             };
+            let set_cookies = self.extract_response_set_cookies(&resp).to_vec();
             if status == 204 || status == 304 {
                 return Ok(DispatchedHttpResponse::StaticFile {
                     status,
                     headers,
+                    set_cookies,
                     file: None,
                     len: 0,
                 });
@@ -1347,6 +1405,7 @@ impl Vm {
             return Ok(DispatchedHttpResponse::StaticFile {
                 status,
                 headers,
+                set_cookies,
                 file: file_opt,
                 len: static_len,
             });
@@ -2304,6 +2363,159 @@ impl Vm {
                 )
                 .map_err(|e| err_msg(&e))?;
             }
+            HTTP_COOKIE_NEW => {
+                let name = self.sys_str(o_base, b, "http.cookie()")?;
+                let value = self.sys_str(o_base, c, "http.cookie()")?;
+                self.objs[o_base + a as usize] = make_cookie_obj(name.as_str(), value.as_str());
+            }
+            HTTP_COOKIE_PATH | HTTP_COOKIE_DOMAIN | HTTP_COOKIE_SAME_SITE => {
+                let val = self.sys_str(o_base, c, "Cookie attribute")?;
+                let slot = match aux {
+                    HTTP_COOKIE_PATH => 2,
+                    HTTP_COOKIE_DOMAIN => 3,
+                    _ => 4,
+                };
+                self.objs[o_base + a as usize] =
+                    cookie_with_str(&self.objs[o_base + b as usize], slot, val.as_str())
+                        .map_err(|e| err_msg(&e))?;
+            }
+            HTTP_COOKIE_MAX_AGE => {
+                let secs = self.scalars[s_base + c as usize] as i64;
+                self.objs[o_base + a as usize] =
+                    cookie_with_max_age(&self.objs[o_base + b as usize], secs)
+                        .map_err(|e| err_msg(&e))?;
+            }
+            HTTP_COOKIE_HTTP_ONLY | HTTP_COOKIE_SECURE => {
+                let flag = self.scalars[s_base + c as usize] != 0;
+                let slot = if aux == HTTP_COOKIE_HTTP_ONLY { 1 } else { 2 };
+                self.objs[o_base + a as usize] =
+                    cookie_with_bool(&self.objs[o_base + b as usize], slot, flag)
+                        .map_err(|e| err_msg(&e))?;
+            }
+            HTTP_RESP_SET_COOKIE => {
+                let hdr_res = format_set_cookie_header(&self.objs[o_base + c as usize])
+                    .map_err(|e| err_msg(&e))?;
+                self.objs[o_base + a as usize] = match hdr_res {
+                    Ok(hdr) => response_with_set_cookie(&self.objs[o_base + b as usize], hdr)
+                        .map_err(|e| err_msg(&e))?,
+                    Err(http_err) => http_err,
+                };
+            }
+            HTTP_RESP_CLEAR_COOKIE => {
+                let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
+                    return Err(err_msg("Expected packed clear_cookie args"));
+                };
+                let Obj::Str(name) = packed.get_obj(0) else {
+                    return Err(err_msg("Response.clear_cookie() expects String name"));
+                };
+                let Obj::Str(path) = packed.get_obj(1) else {
+                    return Err(err_msg("Response.clear_cookie() expects String path"));
+                };
+                self.objs[o_base + a as usize] =
+                    match format_clear_cookie_header(name.as_str(), path.as_str()) {
+                        Ok(hdr) => response_with_set_cookie(&self.objs[o_base + b as usize], hdr)
+                            .map_err(|e| err_msg(&e))?,
+                        Err(http_err) => http_err,
+                    };
+            }
+            HTTP_RESP_COOKIES | HTTP_RESP_COOKIE => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected http.Response"));
+                };
+                if rec.schema_id != SCHEMA_HTTP_RESPONSE {
+                    return Err(err_msg("Expected http.Response"));
+                }
+                self.objs[o_base + a as usize] = if aux == HTTP_RESP_COOKIES {
+                    parse_response_cookies_map(rec)
+                } else {
+                    let name = self.sys_str(o_base, c, "Response.cookie()")?;
+                    lookup_response_cookie(rec, name.as_str())
+                };
+            }
+            HTTP_REQ_COOKIES | HTTP_REQ_COOKIE => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected http.Request"));
+                };
+                if rec.schema_id != SCHEMA_HTTP_REQUEST {
+                    return Err(err_msg("Expected http.Request"));
+                }
+                let out = match rec.get_obj(3) {
+                    Obj::Map(hdrs) => {
+                        if aux == HTTP_REQ_COOKIES {
+                            parse_request_cookies_map(hdrs)
+                        } else {
+                            let name = self.sys_str(o_base, c, "Request.cookie()")?;
+                            lookup_request_cookie(hdrs, name.as_str())
+                        }
+                    }
+                    _ => {
+                        if aux == HTTP_REQ_COOKIES {
+                            Obj::Map(Arc::new(OrderedMap::new()))
+                        } else {
+                            Obj::Empty
+                        }
+                    }
+                };
+                self.objs[o_base + a as usize] = out;
+            }
+            HTTP_REQ_FORM | HTTP_REQ_FORM_ALL => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected http.Request"));
+                };
+                if rec.schema_id != SCHEMA_HTTP_REQUEST {
+                    return Err(err_msg("Expected http.Request"));
+                }
+                let hdrs = match rec.get_obj(3) {
+                    Obj::Map(m) => Some(m.as_ref()),
+                    _ => None,
+                };
+                let body = extract_request_body_bytes(rec);
+                let parsed = if aux == HTTP_REQ_FORM {
+                    parse_urlencoded_form(hdrs, &body)
+                } else {
+                    parse_urlencoded_form_all(hdrs, &body)
+                };
+                self.objs[o_base + a as usize] = match parsed {
+                    Ok(v) | Err(v) => v,
+                };
+            }
+            HTTP_REQ_MULTIPART => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected http.Request"));
+                };
+                if rec.schema_id != SCHEMA_HTTP_REQUEST {
+                    return Err(err_msg("Expected http.Request"));
+                }
+                let Obj::Record(limits) = &self.objs[o_base + c as usize] else {
+                    return Err(err_msg("Expected packed multipart limits"));
+                };
+                let raw_max_bytes = limits.get_scalar(0) as i64;
+                let raw_max_parts = limits.get_scalar(1) as i64;
+                let out = if raw_max_bytes <= 0 || raw_max_parts <= 0 {
+                    make_http_error("invalid_multipart", "Multipart limits must be positive")
+                } else {
+                    let hdrs = match rec.get_obj(3) {
+                        Obj::Map(m) => Some(m.as_ref()),
+                        _ => None,
+                    };
+                    let body = extract_request_body_bytes(rec);
+                    match parse_multipart_form(
+                        hdrs,
+                        &body,
+                        raw_max_bytes as usize,
+                        raw_max_parts as usize,
+                    ) {
+                        Ok(v) | Err(v) => v,
+                    }
+                };
+                self.objs[o_base + a as usize] = out;
+            }
+            HTTP_MULTIPART_FIELDS_ALL => {
+                let name = self.sys_str(o_base, c, "MultipartForm.fields_all()")?;
+                self.objs[o_base + a as usize] =
+                    multipart_fields_all(&self.objs[o_base + b as usize], name.as_str())
+                        .map_err(|e| err_msg(&e))?;
+            }
             _ => return Err(err_msg("Unknown http sub-op")),
         }
         Ok(())
@@ -2426,11 +2638,13 @@ fn serve_connection(
                             write_error_response(&mut writer, 500, "Internal Server Error");
                             break;
                         };
-                        if let Err(err) = write_http_response_ext(
+                        let extra_cookies = vm.extract_response_set_cookies(&resp_obj);
+                        if let Err(err) = write_http_response_ext_with_cookies(
                             &mut writer,
                             status,
                             body,
                             headers,
+                            extra_cookies,
                             keep_alive,
                             head_only,
                         ) {
@@ -2443,15 +2657,17 @@ fn serve_connection(
                     Ok(DispatchedHttpResponse::StaticFile {
                         status,
                         headers,
+                        set_cookies,
                         mut file,
                         len,
                     }) => {
-                        if let Err(err) = write_http_file_response(
+                        if let Err(err) = write_http_file_response_with_cookies(
                             &mut writer,
                             status,
                             file.as_mut(),
                             len,
                             Some(&headers),
+                            &set_cookies,
                             keep_alive,
                             head_only,
                         ) {
@@ -3467,6 +3683,222 @@ mod tests {
         assert!(
             login_bad.starts_with("HTTP/1.1 401 "),
             "{login_bad}"
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn http_cookies_forms_and_multipart_loopback_e2e() {
+        use std::io::{Read, Write};
+
+        let src = r#"
+            import * as http from "cdt.http"
+
+            func read_form(req: http.Request) -> String | http.HttpError {
+                single := req.form()?
+                all := req.form_all()?
+                tags_len := (all.get("tag") ?? [String]()).len()
+                s_name := single.get("name") ?? ""
+                s_msg := single.get("msg") ?? ""
+                return "{s_name}|{tags_len}|{s_msg}"
+            }
+
+            export func setup_router() -> http.Router {
+                r := http.router()
+                r.get("/set-cookies", (req: http.Request) -> http.Response => {
+                    sid := req.cookie("sid") ?? "none"
+                    prefs := req.cookies().get("prefs") ?? "none"
+                    c1 := http.cookie("session", "{sid}_{prefs}").path("/").max_age(600).http_only(true)
+                    c2 := http.cookie("theme", "dark").path("/ui").secure(true).same_site("None")
+                    var resp = http.text("{sid}:{prefs}")
+                    switch resp.set_cookie(c1) {
+                        case http.Response(r1): resp = r1
+                        case http.HttpError(_e): return http.response(500, "c1")
+                    }
+                    switch resp.set_cookie(c2) {
+                        case http.Response(r2): resp = r2
+                        case http.HttpError(_e): return http.response(500, "c2")
+                    }
+                    switch resp.clear_cookie("legacy", "/old") {
+                        case http.Response(r3): resp = r3
+                        case http.HttpError(_e): return http.response(500, "c3")
+                    }
+                    return resp
+                })
+                r.post("/form", (req: http.Request) -> http.Response => {
+                    switch read_form(req) {
+                        case String(ok):
+                            return http.text(ok)
+                        case http.HttpError(e):
+                            return http.response(400, "{e.kind}:{e.message}")
+                    }
+                })
+                r.post("/upload", (req: http.Request) -> http.Response => {
+                    switch req.multipart(512, 4) {
+                        case http.MultipartForm(form):
+                            title := form.fields.get("title") ?? ""
+                            tags_len := form.fields_all("tag").len()
+                            switch form.files[0] {
+                                case http.UploadedFile(f):
+                                    return http.text("{title}|{tags_len}|{f.name}|{f.filename}|{f.content_type}|{f.size}")
+                                case IndexError(_e):
+                                    return http.response(400, "missing_file")
+                            }
+                        case http.HttpError(e):
+                            if e.kind == "payload_too_large" {
+                                return http.response(413, e.kind)
+                            }
+                            return http.response(400, e.kind)
+                    }
+                })
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile loopback cookie/form router");
+        let setup_fid = module.func_id("setup_router").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(sd) = router_obj else {
+            panic!("expected Router");
+        };
+        let rid = sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+
+        let srv_stop = Arc::clone(&stop_flag);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let send_bytes = |raw_req: &[u8]| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw_req).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Multiple incoming Cookie headers + multiple Set-Cookie headers emitted on wire
+        let raw_cookie_req = concat!(
+            "GET /set-cookies HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Cookie: sid=u42\r\n",
+            "Cookie: prefs=compact\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        let cookie_resp = send_bytes(raw_cookie_req.as_bytes());
+        assert!(cookie_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{cookie_resp}");
+        assert!(cookie_resp.ends_with("\r\n\r\nu42:compact"), "{cookie_resp}");
+        assert_eq!(cookie_resp.matches("\r\nSet-Cookie: ").count(), 3, "{cookie_resp}");
+        assert!(
+            cookie_resp.contains("Set-Cookie: session=u42_compact; Path=/; Max-Age=600; HttpOnly; SameSite=Lax\r\n"),
+            "{cookie_resp}"
+        );
+        assert!(
+            cookie_resp.contains("Set-Cookie: theme=dark; Path=/ui; Secure; HttpOnly; SameSite=None\r\n"),
+            "{cookie_resp}"
+        );
+        assert!(
+            cookie_resp.contains("Set-Cookie: legacy=; Path=/old; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT;"),
+            "{cookie_resp}"
+        );
+
+        // 2. HTTP client Response.cookies() & Response.cookie() parse all Set-Cookie headers
+        let client_url = format!("http://{}/set-cookies", addr);
+        let client_hdrs = vec![("Cookie".to_string(), "sid=u9; prefs=wide".to_string())];
+        let client_resp = crate::native::http::http_client_request(
+            "GET",
+            &client_url,
+            "",
+            &client_hdrs,
+        );
+        let Obj::Record(client_rec) = &client_resp else {
+            panic!("expected client Response");
+        };
+        assert!(matches!(
+            crate::native::http_forms::lookup_response_cookie(client_rec.as_ref(), "session"),
+            Obj::Str(s) if s.as_str() == "u9_wide"
+        ));
+        assert!(matches!(
+            crate::native::http_forms::lookup_response_cookie(client_rec.as_ref(), "theme"),
+            Obj::Str(s) if s.as_str() == "dark"
+        ));
+
+        // 3. application/x-www-form-urlencoded + Content-Type validation
+        let form_body = "name=Bob+Lee&tag=a&tag=b&msg=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82";
+        let form_req = format!(
+            "POST /form HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            form_body.len(),
+            form_body
+        );
+        let form_resp = send_bytes(form_req.as_bytes());
+        assert!(form_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{form_resp}");
+        assert!(form_resp.ends_with("\r\n\r\nBob Lee|2|привет"), "{form_resp}");
+
+        let bad_form_req = "POST /form HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let bad_form_resp = send_bytes(bad_form_req.as_bytes());
+        assert!(
+            bad_form_resp.starts_with("HTTP/1.1 400 ") && bad_form_resp.contains("invalid_content_type"),
+            "{bad_form_resp}"
+        );
+
+        // 4. multipart/form-data binary PNG bytes + filename sanitization + limit enforcement
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\x02";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(b"--BND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nAvatar\r\n");
+        mp_body.extend_from_slice(b"--BND\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nx\r\n");
+        mp_body.extend_from_slice(b"--BND\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\ny\r\n");
+        mp_body.extend_from_slice(b"--BND\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"../../etc/evil.png\"\r\nContent-Type: image/png\r\n\r\n");
+        mp_body.extend_from_slice(png_bytes);
+        mp_body.extend_from_slice(b"\r\n--BND--\r\n");
+
+        let mut mp_req = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=BND\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            mp_body.len()
+        )
+        .into_bytes();
+        mp_req.extend_from_slice(&mp_body);
+        let mp_resp = send_bytes(&mp_req);
+        assert!(mp_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{mp_resp}");
+        assert!(mp_resp.ends_with("\r\n\r\nAvatar|2|avatar|evil.png|image/png|11"), "{mp_resp}");
+
+        // Exceeds max_bytes (512) -> 413 payload_too_large
+        let big_body = vec![b'a'; 600];
+        let mut big_req = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=BND\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            big_body.len()
+        )
+        .into_bytes();
+        big_req.extend_from_slice(&big_body);
+        let big_resp = send_bytes(&big_req);
+        assert!(
+            big_resp.starts_with("HTTP/1.1 413 ") && big_resp.ends_with("\r\n\r\npayload_too_large"),
+            "{big_resp}"
         );
 
         stop_flag.store(true, Ordering::Release);

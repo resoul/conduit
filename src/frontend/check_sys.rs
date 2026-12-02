@@ -585,6 +585,7 @@ impl Checker<'_> {
         let resp_ty = Type::Custom(TypeId::native("cdt.http", "Response"));
         let bin_resp_ty = Type::Custom(TypeId::native("cdt.http", "BinaryResponse"));
         let router_ty = Type::Custom(TypeId::native("cdt.http", "Router"));
+        let cookie_ty = Type::Custom(TypeId::native("cdt.http", "Cookie"));
         let str_map = Type::Map(Box::new(Type::String), Box::new(Type::String));
         let int_list = Type::List(Box::new(Type::Int));
 
@@ -915,6 +916,18 @@ impl Checker<'_> {
                 }
                 Ok(resp_ty)
             }
+            "cookie" => {
+                if !type_args.is_empty() || args.len() != 2 || !named_args.is_empty() {
+                    return Err("http.cookie(name, value) expects 2 String arguments".to_string());
+                }
+                for (i, label) in [(0, "name"), (1, "value")] {
+                    self.check_expr(&mut args[i], Some(&Type::String))?;
+                    if args[i].ty != Type::String {
+                        return Err(format!("http.cookie {} expects String, got {}", label, args[i].ty));
+                    }
+                }
+                Ok(cookie_ty)
+            }
             "get_json" => {
                 if type_args.len() != 1 || !(1..=2).contains(&args.len()) || !named_args.is_empty() {
                     return Err("http.get_json<T>(url, query?) expects 1 type argument and 1 or 2 arguments".to_string());
@@ -959,7 +972,13 @@ impl Checker<'_> {
         let req_ty = Type::Custom(TypeId::native("cdt.http", "Request"));
         let resp_ty = Type::Custom(TypeId::native("cdt.http", "Response"));
         let client_ty = Type::Custom(TypeId::native("cdt.http", "Client"));
+        let cookie_ty = Type::Custom(TypeId::native("cdt.http", "Cookie"));
+        let multipart_ty = Type::Custom(TypeId::native("cdt.http", "MultipartForm"));
         let str_map = Type::Map(Box::new(Type::String), Box::new(Type::String));
+        let str_list_map = Type::Map(
+            Box::new(Type::String),
+            Box::new(Type::List(Box::new(Type::String))),
+        );
         if !(type_name == "Client" && method == "get_json") && !type_args.is_empty() {
             return Err(format!("Method '.{}()' does not accept type arguments", method));
         }
@@ -1136,6 +1155,136 @@ impl Checker<'_> {
                     return Err(format!("Request.{}() expects String, got {}", method, args[0].ty));
                 }
                 Ok(Type::Optional(Box::new(Type::String)))
+            }
+            ("Request", "cookies") => {
+                if !args.is_empty() {
+                    return Err("Request.cookies() takes 0 arguments".to_string());
+                }
+                Ok(str_map)
+            }
+            ("Request", "cookie") => {
+                if args.len() != 1 {
+                    return Err("Request.cookie(name: String) expects 1 argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Request.cookie() expects String, got {}", args[0].ty));
+                }
+                Ok(Type::Optional(Box::new(Type::String)))
+            }
+            ("Request", "form") => {
+                if !args.is_empty() {
+                    return Err("Request.form() takes 0 arguments".to_string());
+                }
+                Ok(Type::union(vec![str_map, http_err]))
+            }
+            ("Request", "form_all") => {
+                if !args.is_empty() {
+                    return Err("Request.form_all() takes 0 arguments".to_string());
+                }
+                Ok(Type::union(vec![str_list_map, http_err]))
+            }
+            ("Request", "multipart") => {
+                if args.len() > 2 {
+                    return Err(
+                        "Request.multipart(max_bytes?: Int, max_parts?: Int) expects 0 to 2 arguments"
+                            .to_string(),
+                    );
+                }
+                for (i, label) in [(0, "max_bytes"), (1, "max_parts")] {
+                    if let Some(arg) = args.get_mut(i) {
+                        self.check_expr(arg, Some(&Type::Int))?;
+                        if arg.ty != Type::Int {
+                            return Err(format!(
+                                "Request.multipart {} expects Int, got {}",
+                                label, arg.ty
+                            ));
+                        }
+                    }
+                }
+                Ok(Type::union(vec![multipart_ty, http_err]))
+            }
+            ("Cookie", "path" | "domain" | "same_site") => {
+                if args.len() != 1 {
+                    return Err(format!("Cookie.{}(val: String) expects 1 argument", method));
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Cookie.{}() expects String, got {}", method, args[0].ty));
+                }
+                Ok(cookie_ty)
+            }
+            ("Cookie", "max_age") => {
+                if args.len() != 1 {
+                    return Err("Cookie.max_age(secs: Int) expects 1 Int argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::Int))?;
+                if args[0].ty != Type::Int {
+                    return Err(format!("Cookie.max_age() expects Int, got {}", args[0].ty));
+                }
+                Ok(cookie_ty)
+            }
+            ("Cookie", "http_only" | "secure") => {
+                if args.len() != 1 {
+                    return Err(format!("Cookie.{}(enabled: Bool) expects 1 Bool argument", method));
+                }
+                self.check_expr(&mut args[0], Some(&Type::Bool))?;
+                if args[0].ty != Type::Bool {
+                    return Err(format!("Cookie.{}() expects Bool, got {}", method, args[0].ty));
+                }
+                Ok(cookie_ty)
+            }
+            ("Response", "set_cookie") => {
+                if args.len() != 1 {
+                    return Err("Response.set_cookie(cookie: Cookie) expects 1 Cookie argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&cookie_ty))?;
+                if args[0].ty != cookie_ty {
+                    return Err(format!("Response.set_cookie() expects Cookie, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![resp_ty, http_err]))
+            }
+            ("Response", "clear_cookie") => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err("Response.clear_cookie(name: String, path?: String) expects 1 or 2 arguments".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Response.clear_cookie name expects String, got {}", args[0].ty));
+                }
+                if args.len() == 2 {
+                    self.check_expr(&mut args[1], Some(&Type::String))?;
+                    if args[1].ty != Type::String {
+                        return Err(format!("Response.clear_cookie path expects String, got {}", args[1].ty));
+                    }
+                }
+                Ok(Type::union(vec![resp_ty, http_err]))
+            }
+            ("Response", "cookies") => {
+                if !args.is_empty() {
+                    return Err("Response.cookies() takes 0 arguments".to_string());
+                }
+                Ok(str_map)
+            }
+            ("Response", "cookie") => {
+                if args.len() != 1 {
+                    return Err("Response.cookie(name: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Response.cookie() expects String, got {}", args[0].ty));
+                }
+                Ok(Type::Optional(Box::new(Type::String)))
+            }
+            ("MultipartForm", "fields_all") => {
+                if args.len() != 1 {
+                    return Err("MultipartForm.fields_all(name: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("MultipartForm.fields_all() expects String, got {}", args[0].ty));
+                }
+                Ok(Type::List(Box::new(Type::String)))
             }
             ("Router", "before") => {
                 if args.len() != 1 {

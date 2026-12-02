@@ -7,6 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-02
+
+### Added
+
+* **HTTP Cookies, Forms & Multipart Uploads (`cdt.http`, zero external dependencies)**:
+  * Added `src/native/http_forms.rs` and new VM types `http.Cookie`, `http.UploadedFile { name, filename, content_type, data, size }`, and `http.MultipartForm { fields, files }` (`SCHEMA_HTTP_COOKIE`, `SCHEMA_HTTP_UPLOADED_FILE`, `SCHEMA_HTTP_MULTIPART_FORM`).
+  * Added `http.cookie(name, value) -> Cookie` fluent builder (`.path`, `.domain`, `.max_age`, `.http_only`, `.secure`, `.same_site`; secure defaults `path="/"`, `http_only=true`, `secure=false`, `same_site="Lax"`), `Response.set_cookie(cookie) -> Response | HttpError`, and `Response.clear_cookie(name, path?) -> Response | HttpError` with strict RFC 6265 token/cookie-value validation and mandatory `Secure=true` when `SameSite=None`.
+  * Added multi-header `Set-Cookie` emission on `Response` (`write_http_response_head_with_cookies`, preserving separate `Set-Cookie` lines for both regular responses and static-file passthroughs), client `Response.cookies()` / `Response.cookie(name)` extraction, duplicate incoming `Cookie:` header joining (`"; "`) in `build_request_headers`, and `Request.cookies()` / `Request.cookie(name)`.
+  * Added `Request.form() -> Map<String, String> | HttpError` and `Request.form_all() -> Map<String, [String]> | HttpError` (`application/x-www-form-urlencoded`, `%XX` + `+` decoding, strict UTF-8 validation, `MAX_FORM_FIELDS = 1024`).
+  * Added `Request.multipart(max_bytes?: Int, max_parts?: Int) -> MultipartForm | HttpError` and `MultipartForm.fields_all(name)` (`10 MiB` / `64` part defaults, in-memory binary part extraction with zero implicit disk writes, quoted boundary support, and basename + control-character sanitization of uploaded filenames).
+  * Updated LSP hover/completions (`src/lsp_docs.rs`), `docs/src/library/http.md`, unit/fuzz tests (`src/native/http_forms.rs`), `.cdtb` bundle E2E test (`cdt_http_cookies_forms_multipart_and_bundle_e2e`), and TCP loopback E2E test (`http_cookies_forms_and_multipart_loopback_e2e`).
+
 ## [0.3.5] - 2026-11-22
 
 ### Added

@@ -12,6 +12,7 @@ pub mod db_query;
 pub mod env;
 pub mod fs;
 pub mod http;
+pub mod http_forms;
 pub(crate) mod http_reactor;
 pub mod json_decode;
 pub mod json_encode;

@@ -40,7 +40,8 @@ use crate::vm::value::{
     SCHEMA_CRON_SCHEDULER, SCHEMA_CRYPTO_ERROR, SCHEMA_CSV_ERROR, SCHEMA_DB_CONN, SCHEMA_DB_ERROR,
     SCHEMA_DB_PARAM, SCHEMA_DB_POOL, SCHEMA_EMPTY_TAG, SCHEMA_ENV_ERROR, SCHEMA_FS_ERROR,
     SCHEMA_FS_READER, SCHEMA_FS_WRITER, SCHEMA_HTTP_BINARY_RESPONSE, SCHEMA_HTTP_CLIENT,
-    SCHEMA_HTTP_ERROR, SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER,
+    SCHEMA_HTTP_COOKIE, SCHEMA_HTTP_ERROR, SCHEMA_HTTP_MULTIPART_FORM, SCHEMA_HTTP_REQUEST,
+    SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, SCHEMA_HTTP_UPLOADED_FILE,
     SCHEMA_INDEX_ERROR, SCHEMA_JSON_DECODE_ERROR, SCHEMA_JSON_ENCODE_ERROR, SCHEMA_JWT_ERROR,
     SCHEMA_KEY_ERROR, SCHEMA_LIST_TAG, SCHEMA_LOCK_ERROR, SCHEMA_LOCK_GUARD, SCHEMA_MAP_TAG,
     SCHEMA_PARSE_ERROR, SCHEMA_PROCESS_ERROR, SCHEMA_PROCESS_OUTPUT, SCHEMA_REDIS_CLIENT,
@@ -104,6 +105,9 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.http", "Response") => Ok(SCHEMA_HTTP_RESPONSE),
                 ("cdt.http", "BinaryResponse") => Ok(SCHEMA_HTTP_BINARY_RESPONSE),
                 ("cdt.http", "Router") => Ok(SCHEMA_HTTP_ROUTER),
+                ("cdt.http", "Cookie") => Ok(SCHEMA_HTTP_COOKIE),
+                ("cdt.http", "UploadedFile") => Ok(SCHEMA_HTTP_UPLOADED_FILE),
+                ("cdt.http", "MultipartForm") => Ok(SCHEMA_HTTP_MULTIPART_FORM),
                 ("cdt.db", "DbError") => Ok(SCHEMA_DB_ERROR),
                 ("cdt.db", "Connection") => Ok(SCHEMA_DB_CONN),
                 ("cdt.db", "Pool") => Ok(SCHEMA_DB_POOL),
@@ -1408,6 +1412,19 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(a)
             }
+            "cookie" => {
+                let b = self.lower_obj(&args[0])?;
+                let c = self.lower_obj(&args[1])?;
+                let a = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_COOKIE_NEW,
+                    a,
+                    b,
+                    c,
+                });
+                Ok(a)
+            }
             "get_json" => {
                 let target_ty = self.mc.resolve_type(&type_args[0])?;
                 let json_ty = crate::frontend::check_native::type_to_json_type(
@@ -1703,6 +1720,186 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.ops.push(Op::ExtOp {
                     kind: EXT_HTTP_OP,
                     aux,
+                    a: dst_o,
+                    b: router_o,
+                    c: name_o,
+                });
+                Ok(dst_o)
+            }
+            ("Request", "cookies" | "form" | "form_all") => {
+                let aux = match method {
+                    "cookies" => HTTP_REQ_COOKIES,
+                    "form" => HTTP_REQ_FORM,
+                    _ => HTTP_REQ_FORM_ALL,
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux,
+                    a: dst_o,
+                    b: router_o,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            ("Request", "cookie") => {
+                let name_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_REQ_COOKIE,
+                    a: dst_o,
+                    b: router_o,
+                    c: name_o,
+                });
+                Ok(dst_o)
+            }
+            ("Request", "multipart") => {
+                let max_bytes_s = if let Some(arg) = args.first() {
+                    self.lower_scalar(arg)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.load_int_into(
+                        r,
+                        crate::native::http_forms::DEFAULT_MULTIPART_MAX_BYTES as i64,
+                    )?;
+                    r
+                };
+                let max_parts_s = if let Some(arg) = args.get(1) {
+                    self.lower_scalar(arg)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.load_int_into(
+                        r,
+                        crate::native::http_forms::DEFAULT_MULTIPART_MAX_PARTS as i64,
+                    )?;
+                    r
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_HTTP_MULTIPART_FORM,
+                    scalar_regs: Box::new([max_bytes_s, max_parts_s]),
+                    obj_regs: Box::new([]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_REQ_MULTIPART,
+                    a: dst_o,
+                    b: router_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            ("Cookie", "path" | "domain" | "same_site") => {
+                let aux = match method {
+                    "path" => HTTP_COOKIE_PATH,
+                    "domain" => HTTP_COOKIE_DOMAIN,
+                    _ => HTTP_COOKIE_SAME_SITE,
+                };
+                let val_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux,
+                    a: dst_o,
+                    b: router_o,
+                    c: val_o,
+                });
+                Ok(dst_o)
+            }
+            ("Cookie", "max_age" | "http_only" | "secure") => {
+                let aux = match method {
+                    "max_age" => HTTP_COOKIE_MAX_AGE,
+                    "http_only" => HTTP_COOKIE_HTTP_ONLY,
+                    _ => HTTP_COOKIE_SECURE,
+                };
+                let val_s = self.lower_scalar(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux,
+                    a: dst_o,
+                    b: router_o,
+                    c: val_s,
+                });
+                Ok(dst_o)
+            }
+            ("Response", "set_cookie") => {
+                let cookie_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_RESP_SET_COOKIE,
+                    a: dst_o,
+                    b: router_o,
+                    c: cookie_o,
+                });
+                Ok(dst_o)
+            }
+            ("Response", "clear_cookie") => {
+                let name_o = self.lower_obj(&args[0])?;
+                let path_o = if args.len() == 2 {
+                    self.lower_obj(&args[1])?
+                } else {
+                    let s_idx = self.mc.intern_str("/")?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: s_idx });
+                    r
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_HTTP_RESPONSE,
+                    scalar_regs: Box::new([]),
+                    obj_regs: Box::new([name_o, path_o]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_RESP_CLEAR_COOKIE,
+                    a: dst_o,
+                    b: router_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            ("Response", "cookies") => {
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_RESP_COOKIES,
+                    a: dst_o,
+                    b: router_o,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            ("Response", "cookie") => {
+                let name_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_RESP_COOKIE,
+                    a: dst_o,
+                    b: router_o,
+                    c: name_o,
+                });
+                Ok(dst_o)
+            }
+            ("MultipartForm", "fields_all") => {
+                let name_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_MULTIPART_FIELDS_ALL,
                     a: dst_o,
                     b: router_o,
                     c: name_o,

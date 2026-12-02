@@ -4614,3 +4614,97 @@ fn cdt_app_declarative_lifecycle_e2e() {
         );
     }
 }
+
+#[test]
+fn cdt_http_cookies_forms_multipart_and_bundle_e2e() {
+    let src = r#"
+        import * as http from "cdt.http"
+
+        export func run_all() -> String | http.HttpError {
+            // 1. Cookie builder defaults + fluent customization
+            c1 := http.cookie("sid", "tok_123")
+                .path("/app")
+                .domain("example.com")
+                .max_age(3600)
+                .http_only(true)
+                .secure(true)
+                .same_site("Strict")
+            c_meta := "{c1.name}:{c1.value}:{c1.path}:{c1.domain}:{c1.max_age}:{c1.http_only}:{c1.secure}:{c1.same_site}"
+
+            // 2. Response set_cookie + clear_cookie + cookies()/cookie() + SameSite=None error
+            bad_cookie := http.cookie("x", "y").same_site("None")
+            var bad_err = ""
+            switch http.text("ok").set_cookie(bad_cookie) {
+                case http.Response(_r):
+                    bad_err = "unexpected_ok"
+                case http.HttpError(e):
+                    bad_err = e.kind
+            }
+
+            r_ok := http.text("hi").set_cookie(c1)?
+            r_ok2 := r_ok.clear_cookie("old", "/app")?
+            rc_sid := r_ok2.cookie("sid") ?? "none"
+            rc_all := r_ok2.cookies()
+            rc_old := rc_all.get("old") ?? "missing"
+
+            // 3. Request cookies(), cookie(), form(), form_all(), multipart()
+            empty := Map<String, String>()
+            req_hdrs := Map<String, String>()
+            req_hdrs.set("Cookie", "sid=abc; prefs=dark; sid=xyz")
+            req_c := http.Request(method: "GET", path: "/", body: "", headers: req_hdrs, query: empty, params: empty)
+            got_sid := req_c.cookie("sid") ?? "none"
+            got_prefs := req_c.cookies().get("prefs") ?? "none"
+            got_miss := req_c.cookie("missing") ?? "nil"
+
+            form_hdrs := Map<String, String>()
+            form_hdrs.set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+            req_f := http.Request(
+                method: "POST",
+                path: "/submit",
+                body: "name=Alice+Smith&tag=one&tag=two&note=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82",
+                headers: form_hdrs,
+                query: empty,
+                params: empty
+            )
+            f1 := req_f.form()?
+            f_all := req_f.form_all()?
+            tags := f_all.get("tag") ?? [String]()
+            tags_len := tags.len()
+            f_name := f1.get("name") ?? ""
+            f_note := f1.get("note") ?? ""
+            form_out := "{f_name}:{f_note}:{tags_len}"
+
+            mp_hdrs := Map<String, String>()
+            mp_hdrs.set("Content-Type", "multipart/form-data; boundary=B123")
+            mp_body := "--B123\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nDoc\r\n--B123\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\na\r\n--B123\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nb\r\n--B123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../dir/hello.txt\"\r\nContent-Type: text/plain\r\n\r\nhello!\r\n--B123--\r\n"
+            req_m := http.Request(method: "POST", path: "/up", body: mp_body, headers: mp_hdrs, query: empty, params: empty)
+            mp := req_m.multipart(4096, 16)?
+            var up_out = "missing"
+            switch mp.files[0] {
+                case http.UploadedFile(up):
+                    up_out = "{up.name}:{up.filename}:{up.content_type}:{up.size}"
+                case IndexError(_e):
+                    up_out = "index_err"
+            }
+            mp_tags_len := mp.fields_all("tag").len()
+            mp_files_len := mp.files.len()
+            mp_title := mp.fields.get("title") ?? ""
+            mp_out := "{mp_title}:{mp_tags_len}:{mp_files_len}:{up_out}"
+
+            return "{c_meta}|{bad_err}|{rc_sid}:{rc_old}|{got_sid}:{got_prefs}:{got_miss}|{form_out}|{mp_out}"
+        }
+    "#;
+
+    let module = crate::frontend::compile_source(src).expect("compile http cookies/forms e2e");
+    let fid = module.func_id("run_all").unwrap();
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    let expected = Obj::str(
+        "sid:tok_123:/app:example.com:3600:true:true:Strict|invalid_cookie|tok_123:|xyz:dark:nil|Alice Smith:привет:2|Doc:2:1:file:hello.txt:text/plain:6",
+    );
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+}

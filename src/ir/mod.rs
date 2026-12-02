@@ -1203,9 +1203,19 @@ impl Module {
                                     check_o(a, &ctx)?;
                                     check_s(b, &ctx)?;
                                 }
-                                54 | 56 => {
+                                54 | 56 | 66 | 68 | 70 | 71 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
+                                }
+                                57..=59 | 63..=65 | 67 | 69 | 72 | 73 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                60..=62 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_s(c, &ctx)?;
                                 }
                                 _ => return Err(format!("Invalid http aux {}", aux)),
                             },

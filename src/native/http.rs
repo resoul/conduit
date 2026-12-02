@@ -1067,13 +1067,32 @@ impl RawHttpRequest {
 
 fn build_request_headers(headers: &[(Arc<VmString>, Vec<u8>)], binary: bool) -> Obj {
     let mut map = OrderedMap::with_capacity(headers.len());
+    let mut joined_cookie: Option<Vec<u8>> = None;
     for (key, value) in headers {
+        if key.as_str().eq_ignore_ascii_case("cookie") {
+            match &mut joined_cookie {
+                Some(buf) => {
+                    buf.extend_from_slice(b"; ");
+                    buf.extend_from_slice(value);
+                }
+                None => joined_cookie = Some(value.clone()),
+            }
+            continue;
+        }
         let value = if binary {
             Obj::Bytes(Arc::new(value.clone()))
         } else {
             Obj::str(String::from_utf8_lossy(value).into_owned())
         };
         map.set(MapKey::Str(Arc::clone(key)), MapVal::Obj(value));
+    }
+    if let Some(cookie_bytes) = joined_cookie {
+        let val = if binary {
+            Obj::Bytes(Arc::new(cookie_bytes))
+        } else {
+            Obj::str(String::from_utf8_lossy(&cookie_bytes).into_owned())
+        };
+        map.set(MapKey::Str(header_key("cookie")), MapVal::Obj(val));
     }
     Obj::Map(Arc::new(map))
 }
@@ -1604,11 +1623,12 @@ pub fn reason_phrase(status: i64) -> &'static str {
     }
 }
 
-pub fn write_http_response_head<W: Write>(
+pub fn write_http_response_head_with_cookies<W: Write>(
     writer: &mut W,
     status: i64,
     content_length: u64,
     headers: Option<&OrderedMap>,
+    extra_set_cookies: &[Obj],
     keep_alive: bool,
 ) -> io::Result<()> {
     if !(100..=999).contains(&status) {
@@ -1624,6 +1644,7 @@ pub fn write_http_response_head<W: Write>(
                 if k_str.eq_ignore_ascii_case("content-length")
                     || k_str.eq_ignore_ascii_case("connection")
                     || k_str.eq_ignore_ascii_case("transfer-encoding")
+                    || (!extra_set_cookies.is_empty() && k_str.eq_ignore_ascii_case("set-cookie"))
                 {
                     continue;
                 }
@@ -1634,6 +1655,20 @@ pub fn write_http_response_head<W: Write>(
                     ));
                 }
             }
+        }
+    }
+    for cookie in extra_set_cookies {
+        let Obj::Str(val) = cookie else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP Set-Cookie entry",
+            ));
+        };
+        if !is_valid_header_value(val.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP Set-Cookie header value",
+            ));
         }
     }
     write!(
@@ -1651,6 +1686,7 @@ pub fn write_http_response_head<W: Write>(
                 if k_str.eq_ignore_ascii_case("content-length")
                     || k_str.eq_ignore_ascii_case("connection")
                     || k_str.eq_ignore_ascii_case("transfer-encoding")
+                    || (!extra_set_cookies.is_empty() && k_str.eq_ignore_ascii_case("set-cookie"))
                 {
                     continue;
                 }
@@ -1658,7 +1694,45 @@ pub fn write_http_response_head<W: Write>(
             }
         }
     }
+    for cookie in extra_set_cookies {
+        if let Obj::Str(val) = cookie {
+            write!(writer, "Set-Cookie: {}\r\n", val.as_str())?;
+        }
+    }
     writer.write_all(b"\r\n")
+}
+
+pub fn write_http_response_head<W: Write>(
+    writer: &mut W,
+    status: i64,
+    content_length: u64,
+    headers: Option<&OrderedMap>,
+    keep_alive: bool,
+) -> io::Result<()> {
+    write_http_response_head_with_cookies(writer, status, content_length, headers, &[], keep_alive)
+}
+
+pub fn write_http_response_ext_with_cookies<W: Write>(
+    writer: &mut W,
+    status: i64,
+    body: &str,
+    headers: Option<&OrderedMap>,
+    extra_set_cookies: &[Obj],
+    keep_alive: bool,
+    head_only: bool,
+) -> io::Result<()> {
+    write_http_response_head_with_cookies(
+        writer,
+        status,
+        body.len() as u64,
+        headers,
+        extra_set_cookies,
+        keep_alive,
+    )?;
+    if !head_only {
+        writer.write_all(body.as_bytes())?;
+    }
+    writer.flush()
 }
 
 pub fn write_http_response_ext<W: Write>(
@@ -1669,23 +1743,21 @@ pub fn write_http_response_ext<W: Write>(
     keep_alive: bool,
     head_only: bool,
 ) -> io::Result<()> {
-    write_http_response_head(writer, status, body.len() as u64, headers, keep_alive)?;
-    if !head_only {
-        writer.write_all(body.as_bytes())?;
-    }
-    writer.flush()
+    write_http_response_ext_with_cookies(writer, status, body, headers, &[], keep_alive, head_only)
 }
 
-pub fn write_http_file_response<W: Write>(
+#[allow(clippy::too_many_arguments)]
+pub fn write_http_file_response_with_cookies<W: Write>(
     writer: &mut W,
     status: i64,
     file: Option<&mut std::fs::File>,
     len: u64,
     headers: Option<&OrderedMap>,
+    extra_set_cookies: &[Obj],
     keep_alive: bool,
     head_only: bool,
 ) -> io::Result<()> {
-    write_http_response_head(writer, status, len, headers, keep_alive)?;
+    write_http_response_head_with_cookies(writer, status, len, headers, extra_set_cookies, keep_alive)?;
     if !head_only && len > 0 {
         let Some(file) = file else {
             return Err(io::Error::new(
@@ -1715,6 +1787,18 @@ pub fn write_http_file_response<W: Write>(
         }
     }
     writer.flush()
+}
+
+pub fn write_http_file_response<W: Write>(
+    writer: &mut W,
+    status: i64,
+    file: Option<&mut std::fs::File>,
+    len: u64,
+    headers: Option<&OrderedMap>,
+    keep_alive: bool,
+    head_only: bool,
+) -> io::Result<()> {
+    write_http_file_response_with_cookies(writer, status, file, len, headers, &[], keep_alive, head_only)
 }
 
 pub fn write_error_response(stream: &mut BufWriter<TcpStream>, status: i64, body: &str) {
@@ -1777,10 +1861,25 @@ fn response_headers(headers: Vec<(String, String)>) -> Obj {
 
 fn build_response_obj(status: i64, body: &[u8], headers: Vec<(String, String)>) -> Obj {
     let body_str = String::from_utf8_lossy(body);
-    let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 2);
+    let set_cookies: Vec<Obj> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| Obj::str(v.as_str()))
+        .collect();
+    let mut s = StructData::new(
+        SCHEMA_HTTP_RESPONSE,
+        1,
+        if set_cookies.is_empty() { 2 } else { 3 },
+    );
     s.set_scalar(0, status as u64);
     s.set_obj(0, Obj::str(body_str.as_ref()));
     s.set_obj(1, response_headers(headers));
+    if !set_cookies.is_empty() {
+        s.set_obj(
+            2,
+            Obj::List(crate::vm::value::ListStorage::Obj(Arc::new(set_cookies))),
+        );
+    }
     Obj::Record(Arc::new(s))
 }
 

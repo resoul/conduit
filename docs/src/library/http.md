@@ -13,6 +13,9 @@ import * as http from "cdt.http"
 - `Request { method: String, path: String, body: String, headers: Map<String, String>, query: Map<String, String>, params: Map<String, String> }`
 - `Response { status: Int, body: String, headers: Map<String, String> }`
 - `BinaryResponse { status: Int, body: Bytes, headers: Map<String, String> }`
+- `Cookie { name: String, value: String, path: String, domain: String, max_age: Int, http_only: Bool, secure: Bool, same_site: String }`
+- `UploadedFile { name: String, filename: String, content_type: String, data: Bytes, size: Int }`
+- `MultipartForm { fields: Map<String, String>, files: [UploadedFile] }`
 - `HttpError { kind: String, message: String }`
 - `Router`
 - `Client` — Reusable HTTP/1.1 client with base URL, default headers, configurable timeout, and a thread-safe Keep-Alive TCP/TLS connection pool.
@@ -34,6 +37,7 @@ import * as http from "cdt.http"
 | `no_content` | `http.no_content() -> Response` | `204 No Content` empty response. |
 | `response` | `http.response(status: Int, body: String) -> Response` | Custom status code and body. |
 | `response_with` | `http.response_with(status: Int, body: String, headers: Map<String, String>) -> Response` | Custom status code, body, and headers. |
+| `cookie` | `http.cookie(name: String, value: String) -> Cookie` | Creates a `Cookie` builder (`path="/"`, `http_only=true`, `secure=false`, `same_site="Lax"`, `max_age=-1`). |
 | `get` | `http.get(url: String) -> Response \| HttpError` | Sends an HTTP/HTTPS `GET` request (follows up to 10 redirects; `http://` and `https://` via built-in TCP/TLS client). |
 | `post` | `http.post(url: String, body: String) -> Response \| HttpError` | Sends an HTTP `POST` request with `body`. |
 | `get_json` | `http.get_json<T>(url: String, query?: Map<String, String>) -> T \| HttpError` | Sends `GET` (`Accept: application/json`), appends optional URL-encoded `query`, and decodes JSON into `T`. |
@@ -57,6 +61,36 @@ that expects `[Int]`.
 The HTTP client follows up to ten redirects and rejects redirects from HTTPS to HTTP. A change in scheme, host, or port removes all caller-supplied headers for the rest of the redirect chain, including default headers set on `http.Client`.
 
 For `301`, `302`, and `303`, the client sends non-`HEAD` requests as `GET` and removes the body along with `Content-Length`, `Transfer-Encoding`, `Content-Type`, `Content-Encoding`, and `Expect`. For `307` and `308`, it sends the original method and body to the redirect destination.
+
+## Cookies (`Cookie`, `Request`, `Response`)
+
+Incoming `Cookie:` headers are joined with `"; "` so multiple `Cookie` header lines are preserved. Responses store multiple `Set-Cookie` headers without overwriting one another and emit each as its own `Set-Cookie:` line on the wire:
+
+```conduit
+c := http.cookie("sid", token)
+    .path("/")
+    .max_age(3600)
+    .http_only(true)
+    .secure(true)
+    .same_site("Lax")
+
+resp := http.text("ok").set_cookie(c)?
+resp = resp.clear_cookie("legacy", "/")?
+```
+
+| Helper | Signature | Description |
+| :--- | :--- | :--- |
+| `Cookie` builders | `.path(s)`, `.domain(s)`, `.max_age(secs)`, `.http_only(b)`, `.secure(b)`, `.same_site(s)` | Fluent immutable `Cookie` builders (`max_age < 0` omits `Max-Age` for session cookies; `"None"` requires `secure(true)`). |
+| `resp.set_cookie` | `resp.set_cookie(cookie: Cookie) -> Response \| HttpError` | Validates `name`, `value`, `path`, `domain`, and `same_site` (`"invalid_cookie"`) and appends a `Set-Cookie` line. |
+| `resp.clear_cookie` | `resp.clear_cookie(name: String, path?: String) -> Response \| HttpError` | Appends an expired `Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT` `Set-Cookie` header (default `path = "/"`). |
+| `resp.cookies` / `.cookie` | `resp.cookies() -> Map<String, String>`, `resp.cookie(name: String) -> String?` | Parses `Set-Cookie` headers received by client or middleware responses. |
+| `req.cookies` / `.cookie` | `req.cookies() -> Map<String, String>`, `req.cookie(name: String) -> String?` | Parses incoming `Cookie` header pairs from `Request`. |
+
+## URL-Encoded Forms & Multipart Uploads
+
+* `req.form() -> Map<String, String> | HttpError`: parses `application/x-www-form-urlencoded` bodies (`%XX` and `+` decoding, strict UTF-8, up to `1024` fields, `"invalid_content_type"` if another `Content-Type` header is set).
+* `req.form_all() -> Map<String, [String]> | HttpError`: same validation and limits, preserving repeated keys as `[String]`.
+* `req.multipart(max_bytes?: Int, max_parts?: Int) -> MultipartForm | HttpError`: parses `multipart/form-data` completely **in memory** with zero implicit disk writes (defaults: `10 MiB` max payload, `64` parts). Quoted boundaries are supported. Uploaded filenames in `UploadedFile.filename` have directory prefixes (`/` and `\`), quotes, and control bytes stripped (`.` / `..` map to `""`). Access text fields via `form.fields`, repeated fields via `form.fields_all(name) -> [String]`, and uploaded files via `form.files: [UploadedFile]`. If you save uploads to disk, pass `file.data` (`Bytes`) explicitly to `cdt.fs` so runtime `--allow-write` sandbox permissions apply.
 
 ## `Client` Methods (Keep-Alive Pool)
 
