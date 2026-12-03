@@ -11,6 +11,21 @@ use crate::vm::opcode::Op;
 use crate::vm::value::{ListStorage, Obj, OrderedMap, append_int_cow, append_obj_cow};
 use crate::vm::{CallFrame, ExecResult, RuntimeError, Vm};
 
+#[inline(always)]
+fn append_obj_slot(slot: &mut Obj, val: Obj) -> Result<(), RuntimeError> {
+    match slot {
+        Obj::List(ListStorage::Obj(arc)) => {
+            if let Some(vec) = Arc::get_mut(arc) {
+                vec.push(val);
+            } else {
+                append_obj_cow(arc, val);
+            }
+            Ok(())
+        }
+        _ => Err(err_msg("Expected [Obj] list in ListAppendObj")),
+    }
+}
+
 impl Vm {
     pub(crate) fn exec_from(
         &mut self,
@@ -38,6 +53,8 @@ impl Vm {
         // within each function's declared frame window.
         let mut s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
         let mut o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
+        let mut s_cap = self.scalars.len();
+        let mut o_cap = self.objs.len();
 
         let int_consts = module.int_consts.as_ptr();
         let float_consts = module.float_consts.as_ptr();
@@ -91,6 +108,8 @@ impl Vm {
                 // SAFETY: Frame pointers are recomputed from live `Vec` allocations after any growth.
                 s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
                 o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
+                s_cap = self.scalars.len();
+                o_cap = self.objs.len();
             };
         }
         macro_rules! return_scalar_val {
@@ -106,8 +125,10 @@ impl Vm {
                 cur_closure_slot = frame.unpack_closure_slot();
                 let caller_s_base = frame.s_base as usize;
                 if frame.func_id == func_id && func.num_objs == 0 {
+                    let delta_s = s_base - caller_s_base;
                     s_base = caller_s_base;
-                    sync_frame_ptrs!();
+                    // SAFETY: Caller frame lies inside the same live `scalars` allocation.
+                    s_ptr = unsafe { s_ptr.sub(delta_s) };
                 } else {
                     func_id = frame.func_id;
                     // SAFETY: `frame.func_id` came from a validated `module.functions` entry.
@@ -527,10 +548,16 @@ impl Vm {
                     cur_closure_slot = usize::MAX;
                     let s_needed = s_base + usize::from(func.num_scalars);
                     let o_needed = o_base + usize::from(func.num_objs);
-                    if s_needed > self.scalars.len() || o_needed > self.objs.len() {
+                    if s_needed <= s_cap && o_needed <= o_cap {
+                        // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
+                        unsafe {
+                            s_ptr = s_ptr.add(usize::from(arg_s));
+                            o_ptr = o_ptr.add(usize::from(arg_o));
+                        }
+                    } else {
                         self.ensure_capacity(s_needed, o_needed);
+                        sync_frame_ptrs!();
                     }
-                    sync_frame_ptrs!();
                 }
                 Op::CallDirect {
                     func_id: callee_id,
@@ -556,10 +583,16 @@ impl Vm {
                     cur_closure_slot = usize::MAX;
                     let s_needed = s_base + func.num_scalars as usize;
                     let o_needed = o_base + func.num_objs as usize;
-                    if s_needed > self.scalars.len() || o_needed > self.objs.len() {
+                    if s_needed <= s_cap && o_needed <= o_cap {
+                        // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
+                        unsafe {
+                            s_ptr = s_ptr.add(arg_base_s as usize);
+                            o_ptr = o_ptr.add(arg_base_o as usize);
+                        }
+                    } else {
                         self.ensure_capacity(s_needed, o_needed);
+                        sync_frame_ptrs!();
                     }
-                    sync_frame_ptrs!();
                 }
                 Op::CallCallable {
                     callee_obj,
@@ -684,6 +717,10 @@ impl Vm {
                     let v = o_ref!(src).clone();
                     *o_mut!(dst_obj) = v;
                 }
+                Op::TakeObj { dst_obj, src } => {
+                    let v = std::mem::take(o_mut!(src));
+                    *o_mut!(dst_obj) = v;
+                }
                 Op::MakeRangeList { dst_obj, start_s, end_s } => {
                     self.exec_make_range_list(s_base, o_base, dst_obj, start_s, end_s);
                     sync_frame_ptrs!();
@@ -709,16 +746,11 @@ impl Vm {
                 }
                 Op::ListAppendObj { list_obj, val_obj } => {
                     let val = o_ref!(val_obj).clone();
-                    match o_mut!(list_obj) {
-                        Obj::List(ListStorage::Obj(arc)) => {
-                            if let Some(vec) = Arc::get_mut(arc) {
-                                vec.push(val);
-                            } else {
-                                append_obj_cow(arc, val);
-                            }
-                        }
-                        _ => return Err(err_msg("Expected [Obj] list in ListAppendObj")),
-                    }
+                    append_obj_slot(o_mut!(list_obj), val)?;
+                }
+                Op::ListAppendObjMove { list_obj, val_obj } => {
+                    let val = std::mem::take(o_mut!(val_obj));
+                    append_obj_slot(o_mut!(list_obj), val)?;
                 }
                 Op::ListLen { dst_s, list_obj } => {
                     let len = match o_ref!(list_obj) {
@@ -837,6 +869,37 @@ impl Vm {
                         _ => return Err(err_msg("Expected Record in GetFieldObj")),
                     };
                     *o_mut!(dst_obj) = val;
+                }
+                Op::GetFieldStrLen { dst_s, rec_obj, field_idx } => {
+                    let len = match o_ref!(rec_obj) {
+                        Obj::Record(rec) => match rec.get_obj(field_idx as usize) {
+                            Obj::Str(s) => s.len() as u64,
+                            _ => return Err(err_msg("Expected Str in StrLen")),
+                        },
+                        _ => return Err(err_msg("Expected Record in GetFieldStrLen")),
+                    };
+                    s_set!(dst_s, len);
+                }
+                Op::GetFieldListLen { dst_s, rec_obj, field_idx } => {
+                    let len = match o_ref!(rec_obj) {
+                        Obj::Record(rec) => match rec.get_obj(field_idx as usize) {
+                            Obj::List(l) => l.len() as u64,
+                            Obj::Bytes(b) => b.len() as u64,
+                            _ => return Err(err_msg("Expected List or Bytes in ListLen")),
+                        },
+                        _ => return Err(err_msg("Expected Record in GetFieldListLen")),
+                    };
+                    s_set!(dst_s, len);
+                }
+                Op::AddIntFieldScalar { dst_s, a_s, rec_obj, field_idx } => {
+                    let field_val = match o_ref!(rec_obj) {
+                        Obj::Record(rec) => rec.get_scalar(field_idx as usize) as i64,
+                        _ => return Err(err_msg("Expected Record in AddIntFieldScalar")),
+                    };
+                    let Some(sum) = (s_get!(a_s) as i64).checked_add(field_val) else {
+                        return Err(err_overflow());
+                    };
+                    s_set!(dst_s, sum as u64);
                 }
                 Op::NewMap { dst_obj } => *o_mut!(dst_obj) = Obj::Map(Arc::new(OrderedMap::new())),
                 Op::MapSetIntInt { map_obj, key_s, val_s } => {

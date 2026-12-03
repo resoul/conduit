@@ -686,3 +686,66 @@ fn compact_enum_switch_accepts_boxed_assignments_and_closure_captures() {
     assert_eq!(vm.call_scalar(&module, fid, &[3], &[]).unwrap(), 13);
     assert_eq!(vm.call_scalar(&module, fid, &[4], &[]).unwrap(), 6);
 }
+
+#[test]
+fn dead_register_move_promotion_and_superinstruction_fusion() {
+    use crate::ir::bundle::{decode_bundle, encode_bundle, RET_INT};
+
+    let module = compile_source(r#"
+        struct Item {
+            label: String
+            tags: [String]
+            weight: Int
+        }
+
+        export func run(base: Int, keep: Bool) -> Int {
+            item := Item(label: "conduit", tags: ["a", "b", "c"], weight: 5)
+            // Keep-alive object across branches: `item` must NOT be moved on first branch.
+            var items: [Item] = []
+            items.append(item)
+            if keep {
+                // `tmp` dies immediately after moving into `items`
+                tmp := Item(label: "temp", tags: ["x"], weight: 2)
+                items.append(tmp)
+            }
+            copied := item
+            total := base + item.weight + item.label.len() + copied.tags.len()
+            return total + items.len()
+        }
+    "#).unwrap();
+    let fid = module.func_id("run").unwrap();
+    let ops = &module.functions[fid as usize].ops;
+
+    assert!(ops.iter().any(|op| matches!(op, Op::ListAppendObjMove { .. })));
+    assert!(ops.iter().any(|op| matches!(op, Op::GetFieldStrLen { .. })));
+    assert!(ops.iter().any(|op| matches!(op, Op::GetFieldListLen { .. })));
+    assert!(ops.iter().any(|op| matches!(op, Op::AddIntFieldScalar { .. })));
+
+    let bytes = encode_bundle(&module, fid, RET_INT).unwrap();
+    let (decoded, dfid, _) = decode_bundle(&bytes).unwrap();
+    decoded.validate().unwrap();
+
+    // base=10, weight=5, label="conduit"(7), tags=["a","b","c"](3) -> total=25; items.len() = 1 or 2
+    assert_eq!(Vm::new().call_scalar(&module, fid, &[10, 0], &[]).unwrap(), 26);
+    assert_eq!(Vm::new().call_scalar(&decoded, dfid, &[10, 1], &[]).unwrap(), 27);
+}
+
+#[test]
+fn loop_carried_obj_is_not_destructively_moved() {
+    let module = compile_source(r#"
+        export func run() -> Int {
+            item := "hello"
+            var list: [String] = []
+            for _i in 3 {
+                list.append(item)
+            }
+            return list.len() + item.len()
+        }
+    "#).unwrap();
+    let fid = module.func_id("run").unwrap();
+    let ops = &module.functions[fid as usize].ops;
+    // `item` is live across the loop back-edge and used after the loop.
+    assert!(ops.iter().any(|op| matches!(op, Op::ListAppendObj { .. })));
+    assert!(!ops.iter().any(|op| matches!(op, Op::ListAppendObjMove { .. })));
+    assert_eq!(Vm::new().call_scalar(&module, fid, &[], &[]).unwrap(), 8);
+}

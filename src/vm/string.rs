@@ -3,12 +3,39 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// Fast non-cryptographic 64-bit FxHash over UTF-8 bytes (`0` reserved as uncomputed sentinel).
+#[inline]
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = SEED;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(SEED);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(SEED);
+    }
+    if h == 0 { 1 } else { h }
+}
 
 /// String contents behind Obj::Str's thin Arc pointer. Shared ranges avoid
 /// allocating and copying a character buffer for every line of a text file.
-#[derive(Clone)]
 pub struct VmString {
     storage: Storage,
+    hash: AtomicU64,
+}
+
+impl Clone for VmString {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            hash: AtomicU64::new(self.hash.load(AtomicOrdering::Relaxed)),
+        }
+    }
 }
 
 const INLINE_CAPACITY: usize = 22;
@@ -61,7 +88,10 @@ impl VmString {
             let mut bytes = [0; INLINE_CAPACITY];
             bytes[..prefix.len()].copy_from_slice(prefix.as_bytes());
             bytes[prefix.len()..len].copy_from_slice(suffix.as_bytes());
-            return Self { storage: Storage::Inline { bytes, len: len as u8 } };
+            return Self {
+                storage: Storage::Inline { bytes, len: len as u8 },
+                hash: AtomicU64::new(0),
+            };
         }
         let mut text = String::with_capacity(len);
         text.push_str(prefix);
@@ -76,7 +106,19 @@ impl VmString {
         );
         Self {
             storage: Storage::Shared { text, range },
+            hash: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn fx_hash(&self) -> u64 {
+        let cached = self.hash.load(AtomicOrdering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let h = fx_hash_bytes(self.as_bytes());
+        self.hash.store(h, AtomicOrdering::Relaxed);
+        h
     }
 
     #[inline]
@@ -85,25 +127,23 @@ impl VmString {
             base.as_str().get(sub.clone()).is_some(),
             "invalid UTF-8 string range"
         );
-        match &base.storage {
-            Storage::Shared { text, range } => Self {
-                storage: Storage::Shared {
-                    text: Arc::clone(text),
-                    range: (range.start + sub.start)..(range.start + sub.end),
-                },
+        let storage = match &base.storage {
+            Storage::Shared { text, range } => Storage::Shared {
+                text: Arc::clone(text),
+                range: (range.start + sub.start)..(range.start + sub.end),
             },
-            Storage::Slice { base: inner, range } => Self {
-                storage: Storage::Slice {
-                    base: Arc::clone(inner),
-                    range: (range.start + sub.start)..(range.start + sub.end),
-                },
+            Storage::Slice { base: inner, range } => Storage::Slice {
+                base: Arc::clone(inner),
+                range: (range.start + sub.start)..(range.start + sub.end),
             },
-            Storage::Inline { .. } | Storage::Owned(_) => Self {
-                storage: Storage::Slice {
-                    base: Arc::clone(base),
-                    range: sub,
-                },
+            Storage::Inline { .. } | Storage::Owned(_) => Storage::Slice {
+                base: Arc::clone(base),
+                range: sub,
             },
+        };
+        Self {
+            storage,
+            hash: AtomicU64::new(0),
         }
     }
 
@@ -132,6 +172,7 @@ impl VmString {
     /// Used by each_line to reuse a uniquely owned string buffer. Shared views
     /// must become owned before mutation, preserving every other string's value.
     pub(crate) fn make_owned_mut(&mut self) -> &mut String {
+        *self.hash.get_mut() = 0;
         match &self.storage {
             Storage::Shared { text, range } => {
                 self.storage = Storage::Owned(text[range.clone()].to_owned());
@@ -153,6 +194,7 @@ impl From<String> for VmString {
     fn from(text: String) -> Self {
         Self {
             storage: Storage::Owned(text),
+            hash: AtomicU64::new(0),
         }
     }
 }
@@ -169,6 +211,7 @@ impl From<&str> for VmString {
                 bytes,
                 len: text.len() as u8,
             },
+            hash: AtomicU64::new(0),
         }
     }
 }
@@ -254,6 +297,7 @@ mod tests {
             "Привет".hash(&mut reference);
             assert_eq!(hasher.finish(), reference.finish());
         }
+        #[allow(clippy::mutable_key_type)]
         let mut map = HashMap::new();
         map.insert(shared, 1);
         map.insert(owned, 2);
@@ -291,11 +335,15 @@ mod tests {
     fn shared_string_survives_its_source_and_materializes_before_mutation() {
         let text = Arc::new("before\nline\nafter".to_owned());
         let mut line = VmString::shared(Arc::clone(&text), 7..11);
+        let original_hash = line.fx_hash();
+        assert_ne!(original_hash, 0);
         let snapshot = line.clone();
         drop(text);
         line.make_owned_mut().push('!');
+        assert_ne!(line.fx_hash(), original_hash);
         assert_eq!(line.as_str(), "line!");
         assert_eq!(snapshot.as_str(), "line");
+        assert_eq!(snapshot.fx_hash(), original_hash);
         let empty = VmString::shared(Arc::new("x".to_owned()), 1..1);
         assert!(empty.is_empty());
     }

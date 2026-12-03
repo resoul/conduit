@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Performance
+
+* **VM Bytecode Optimizer, Execution Fast Paths, Per-Worker HTTP Queues & Release PGO**:
+  * Removed global `overflow-checks = true` from `[profile.release]` in `Cargo.toml` (VM/pipeline integer ops already enforce explicit `.checked_*` overflow errors while native parsers/crypto/TLS avoid redundant bounds arithmetic checks).
+  * Replaced shared `Arc<Mutex<mpsc::Receiver>>` worker queues in `serve_router_reactor` (`ReactorJobDispatch`, conn-id sharded with overflow fallback) and `serve_router_fallback` with lock-free per-worker `mpsc::sync_channel` queues (`src/native/http_reactor.rs`, `src/vm/exec_http.rs`).
+  * Cached 64-bit FxHash (`AtomicU64`) inside `VmString` (invalidated on `make_owned_mut`) and upgraded `OrderedMap::get_str` from linear scan to `O(1)` indexed lookup on maps larger than `SMALL_MAP_LIMIT` (`src/vm/string.rs`, `src/vm/value.rs`).
+  * Eliminated redundant frame bounds checks and `Vec` pointer reloads on non-growing `CallSelfIntImm` / `CallDirect` / recursive `ReturnScalar` fast paths (`src/vm/mod.rs`, `src/vm/exec.rs`), and outlined `StructData::get_obj` `DeferredField` resolution into `#[cold]` helpers (`src/vm/value.rs`).
+  * Added CFG backward-liveness pass (`src/ir/lower_opt.rs`, wired via `src/ir/lower.rs`) promoting dead-source object operations (`TakeObj`, `ListAppendObjMove`, `NewRecordMove`) and fusing intra-block field/add/len pairs (`GetFieldStrLen`, `GetFieldListLen`, `AddIntFieldScalar`) with `.cdtb` bundle codec support (`src/vm/opcode.rs`, `src/ir/bundle.rs`, `src/ir/mod.rs`, `src/vm/exec.rs`).
+  * Enabled two-pass Profile-Guided Optimization (PGO) for native release targets in `.github/workflows/release.yml`.
+
 ## [0.3.7] - 2026-12-03
 
 ### Added

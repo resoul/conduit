@@ -36,6 +36,52 @@ mod imp {
         pub keep_alive: bool,
     }
 
+    pub(crate) struct ReactorJobDispatch {
+        senders: Vec<mpsc::SyncSender<ReactorJob>>,
+    }
+
+    impl ReactorJobDispatch {
+        pub(crate) fn new(senders: Vec<mpsc::SyncSender<ReactorJob>>) -> Self {
+            Self { senders }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn single(tx: mpsc::SyncSender<ReactorJob>) -> Self {
+            Self { senders: vec![tx] }
+        }
+
+        #[inline]
+        pub(crate) fn try_send(
+            &self,
+            mut job: ReactorJob,
+        ) -> Result<(), mpsc::TrySendError<()>> {
+            let n = self.senders.len();
+            if n == 0 {
+                return Err(mpsc::TrySendError::Disconnected(()));
+            }
+            let start = (job.conn_id as usize) % n;
+            let mut saw_full = false;
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                match self.senders[idx].try_send(job) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        saw_full = true;
+                        job = returned;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(returned)) => {
+                        job = returned;
+                    }
+                }
+            }
+            if saw_full {
+                Err(mpsc::TrySendError::Full(()))
+            } else {
+                Err(mpsc::TrySendError::Disconnected(()))
+            }
+        }
+    }
+
     pub(crate) struct ReactorFileBody {
         pub file: std::fs::File,
         pub remaining: u64,
@@ -856,7 +902,7 @@ mod imp {
             keep_alive: bool,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             let write_dl = now + self.cfg.write_timeout;
             let Some(conn) = self.conns.get_mut(&token) else {
@@ -880,7 +926,7 @@ mod imp {
             body: &str,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             let bytes = format_error_response_bytes(status, body);
             self.start_writing(token, bytes, None, false, now, stop_flag, job_tx);
@@ -893,7 +939,7 @@ mod imp {
             body: Vec<u8>,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             let Some(conn) = self.conns.get_mut(&token) else {
                 return;
@@ -947,7 +993,7 @@ mod imp {
             chunk: &[u8],
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             enum Step {
                 Continue(Option<Instant>),
@@ -1108,7 +1154,7 @@ mod imp {
             token: u64,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             let pending_bytes = {
                 let Some(conn) = self.conns.get_mut(&token) else {
@@ -1176,7 +1222,7 @@ mod imp {
             keep_alive: bool,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             let can_keep_alive = {
                 let Some(conn) = self.conns.get(&token) else {
@@ -1217,7 +1263,7 @@ mod imp {
             token: u64,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             enum ChunkState {
                 Ready,
@@ -1377,7 +1423,7 @@ mod imp {
             &mut self,
             now: Instant,
             stop_flag: &AtomicBool,
-            job_tx: &mpsc::SyncSender<ReactorJob>,
+            job_tx: &ReactorJobDispatch,
         ) {
             loop {
                 let expired_token = {
@@ -1449,7 +1495,7 @@ mod imp {
         acquire_permit: FAcquire,
         reject_503: FReject,
         is_fatal_accept: fn(&io::Error) -> bool,
-        job_tx: mpsc::SyncSender<ReactorJob>,
+        job_tx: ReactorJobDispatch,
         res_rx: mpsc::Receiver<ReactorResponse>,
         wake_pair: ReactorWakePair,
     ) where
@@ -1940,7 +1986,7 @@ mod imp {
                             );
                         },
                         |_e| false,
-                        job_tx,
+                        ReactorJobDispatch::single(job_tx),
                         res_rx,
                         wake_pair,
                     );
@@ -2452,5 +2498,6 @@ mod imp {
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) use imp::{
-    ReactorConfig, ReactorFileBody, ReactorJob, ReactorResponse, ReactorWakePair, run_http_reactor,
+    ReactorConfig, ReactorFileBody, ReactorJob, ReactorJobDispatch, ReactorResponse,
+    ReactorWakePair, run_http_reactor,
 };

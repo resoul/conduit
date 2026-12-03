@@ -22,7 +22,7 @@ use crate::native::http::{format_error_response_bytes, write_http_response_head_
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use crate::native::http_reactor::ReactorFileBody;
+use crate::native::http_reactor::{ReactorFileBody, ReactorJobDispatch};
 use crate::native::crypto::PasswordHashGate;
 use crate::native::http::{
     HttpClientState, MatchedParams, RouteEntry, RouterServerOptions, RouterState,
@@ -715,13 +715,18 @@ fn serve_http_listener_impl(
     let Ok(wake_pair) = ReactorWakePair::new() else {
         return;
     };
-    let (job_tx, job_rx) = mpsc::sync_channel::<ReactorJob>(workers * 8);
-    let job_rx = Arc::new(Mutex::new(job_rx));
+    let mut job_txs = Vec::with_capacity(workers);
+    let mut job_rxs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (tx, rx) = mpsc::sync_channel::<ReactorJob>(8);
+        job_txs.push(tx);
+        job_rxs.push(rx);
+    }
+    let job_dispatch = ReactorJobDispatch::new(job_txs);
     let (res_tx, res_rx) = mpsc::channel::<ReactorResponse>();
 
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let job_rx = Arc::clone(&job_rx);
+        for job_rx in job_rxs {
             let res_tx = res_tx.clone();
             let waker = wake_pair.waker();
             let routers = routers.clone();
@@ -744,14 +749,7 @@ fn serve_http_listener_impl(
                 worker_vm.host.shared_module = Some(Arc::clone(&mod_worker));
                 worker_vm.host.permissions = worker_perms;
                 worker_vm.host.password_hash_gate = worker_hash_gate;
-                loop {
-                    let job = {
-                        let Ok(guard) = job_rx.lock() else { break };
-                        match guard.recv() {
-                            Ok(job) => job,
-                            Err(_) => break,
-                        }
-                    };
+                while let Ok(job) = job_rx.recv() {
                     let conn_id = job.conn_id;
                     let head_only = job.head_only;
                     let keep_alive = job.keep_alive;
@@ -824,7 +822,7 @@ fn serve_http_listener_impl(
             |ip| ip_limiter.try_acquire(ip),
             send_503_nonblocking,
             is_fatal_accept_error,
-            job_tx,
+            job_dispatch,
             res_rx,
             wake_pair,
         );
@@ -864,11 +862,15 @@ fn serve_http_listener_impl(
     let header_timeout = cfg.header_timeout;
     let body_timeout = cfg.body_timeout;
     let ip_limiter = IpConnLimiter::with_config(workers, cfg.max_conns_per_ip, cfg.trusted_proxies);
-    let (tx, rx) = mpsc::sync_channel::<(TcpStream, IpConnPermit)>(workers * 8);
-    let rx = Arc::new(Mutex::new(rx));
+    let mut txs = Vec::with_capacity(workers);
+    let mut rxs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (tx, rx) = mpsc::sync_channel::<(TcpStream, IpConnPermit)>(8);
+        txs.push(tx);
+        rxs.push(rx);
+    }
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let rx = Arc::clone(&rx);
+        for rx in rxs {
             let routers = routers.clone();
             let http_clients = http_clients.clone();
             let db_pools = db_pools.clone();
@@ -889,14 +891,7 @@ fn serve_http_listener_impl(
                 worker_vm.host.shared_module = Some(Arc::clone(&mod_worker));
                 worker_vm.host.permissions = worker_perms;
                 worker_vm.host.password_hash_gate = worker_hash_gate;
-                loop {
-                    let (stream, permit) = {
-                        let Ok(guard) = rx.lock() else { break };
-                        match guard.recv() {
-                            Ok(conn) => conn,
-                            Err(_) => break,
-                        }
-                    };
+                while let Ok((stream, permit)) = rx.recv() {
                     serve_connection_isolated(
                         &mut worker_vm,
                         &mod_worker,
@@ -933,6 +928,7 @@ fn serve_http_listener_impl(
             None
         };
         let mut backoff_ms = 5u64;
+        let mut next_worker = 0usize;
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
@@ -945,13 +941,32 @@ fn serve_http_listener_impl(
                         send_503_nonblocking(stream);
                         continue;
                     };
-                    match tx.try_send((stream, permit)) {
-                        Ok(()) => {}
-                        Err(mpsc::TrySendError::Full((stream, _permit))) => {
-                            send_503_nonblocking(stream);
-                            continue;
+                    let mut pending = Some((stream, permit));
+                    let mut all_disconnected = true;
+                    let n = txs.len();
+                    for offset in 0..n {
+                        let idx = (next_worker + offset) % n;
+                        let cur = pending.take().unwrap();
+                        match txs[idx].try_send(cur) {
+                            Ok(()) => {
+                                next_worker = (idx + 1) % n;
+                                break;
+                            }
+                            Err(mpsc::TrySendError::Full(returned)) => {
+                                all_disconnected = false;
+                                pending = Some(returned);
+                            }
+                            Err(mpsc::TrySendError::Disconnected(returned)) => {
+                                pending = Some(returned);
+                            }
                         }
-                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                    if let Some((stream, _permit)) = pending {
+                        if all_disconnected {
+                            break;
+                        }
+                        send_503_nonblocking(stream);
+                        continue;
                     }
                 }
                 Err(e)
@@ -976,7 +991,7 @@ fn serve_http_listener_impl(
                 }
             }
         }
-        drop(tx);
+        drop(txs);
         if let Some(w) = watcher {
             watch_done.store(true, Ordering::Release);
             w.thread().unpark();

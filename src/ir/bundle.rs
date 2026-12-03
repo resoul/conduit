@@ -250,6 +250,11 @@ op_codec! {
     125 => StrConcatInt { dst_obj: u16, prefix_obj: u16, src_s: u16 },
     126 => MulAddInt { dst: u16, a: u16, b: u16, c: u16 },
     127 => ModIntConst { dst: u16, a: u16, divisor: u32, magic_idx: u16, shift: u8 },
+    128 => TakeObj { dst_obj: u16, src: u16 },
+    129 => ListAppendObjMove { list_obj: u16, val_obj: u16 },
+    130 => GetFieldStrLen { dst_s: u16, rec_obj: u16, field_idx: u16 },
+    131 => GetFieldListLen { dst_s: u16, rec_obj: u16, field_idx: u16 },
+    132 => AddIntFieldScalar { dst_s: u16, a_s: u16, rec_obj: u16, field_idx: u16 },
 }
 
 fn encode_obj_const(w: &mut Writer, obj: &Obj) -> Result<(), String> {

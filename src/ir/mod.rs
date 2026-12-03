@@ -5,6 +5,7 @@ pub(crate) mod lower_expr;
 pub(crate) mod lower_ext;
 pub(crate) mod lower_loops;
 pub(crate) mod lower_native;
+pub(crate) mod lower_opt;
 pub(crate) mod lower_prealloc;
 
 use std::fmt::Write;
@@ -567,7 +568,7 @@ impl Module {
                         check_o(dst_obj, &ctx)?;
                         check_o(src_obj, &ctx)?;
                     }
-                    Op::MoveObj { dst_obj, src } => {
+                    Op::MoveObj { dst_obj, src } | Op::TakeObj { dst_obj, src } => {
                         check_o(dst_obj, &ctx)?;
                         check_o(src, &ctx)?;
                     }
@@ -585,7 +586,8 @@ impl Module {
                         check_o(list_obj, &ctx)?;
                         check_s(val_s, &ctx)?;
                     }
-                    Op::ListAppendObj { list_obj, val_obj } => {
+                    Op::ListAppendObj { list_obj, val_obj }
+                    | Op::ListAppendObjMove { list_obj, val_obj } => {
                         check_o(list_obj, &ctx)?;
                         check_o(val_obj, &ctx)?;
                     }
@@ -714,8 +716,15 @@ impl Module {
                             check_o(r, &ctx)?;
                         }
                     }
-                    Op::GetFieldScalar { dst_s, rec_obj, .. } => {
+                    Op::GetFieldScalar { dst_s, rec_obj, .. }
+                    | Op::GetFieldStrLen { dst_s, rec_obj, .. }
+                    | Op::GetFieldListLen { dst_s, rec_obj, .. } => {
                         check_s(dst_s, &ctx)?;
+                        check_o(rec_obj, &ctx)?;
+                    }
+                    Op::AddIntFieldScalar { dst_s, a_s, rec_obj, .. } => {
+                        check_s(dst_s, &ctx)?;
+                        check_s(a_s, &ctx)?;
                         check_o(rec_obj, &ctx)?;
                     }
                     Op::GetFieldObj { dst_obj, rec_obj, .. } => {

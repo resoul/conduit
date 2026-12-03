@@ -1,8 +1,9 @@
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use crate::vm::string::VmString;
+use crate::vm::string::{VmString, fx_hash_bytes};
 
 /// Fast non-cryptographic 64-bit hasher seeded once per process for internal maps.
 fn init_fx_hash_seed() -> u64 {
@@ -406,18 +407,42 @@ impl StructData {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn resolve_deferred_obj(obj: &Obj) -> &Obj {
+        match obj {
+            Obj::DeferredField(field) => field.value(),
+            _ => obj,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_deferred_keep_single_map(obj: &Obj) -> &Obj {
+        match obj {
+            Obj::DeferredField(df) if df.as_single_map_entry().is_some() => obj,
+            Obj::DeferredField(df) => df.value(),
+            _ => obj,
+        }
+    }
+
     #[inline(always)]
     pub fn get_obj(&self, idx: usize) -> &Obj {
-        self.raw_obj(idx).resolved()
+        let raw = self.raw_obj(idx);
+        if matches!(raw, Obj::DeferredField(_)) {
+            Self::resolve_deferred_obj(raw)
+        } else {
+            raw
+        }
     }
 
     #[inline(always)]
     pub(crate) fn get_obj_keep_single_map(&self, idx: usize) -> &Obj {
         let raw = self.raw_obj(idx);
-        if matches!(raw, Obj::DeferredField(df) if df.as_single_map_entry().is_some()) {
-            raw
+        if matches!(raw, Obj::DeferredField(_)) {
+            Self::resolve_deferred_keep_single_map(raw)
         } else {
-            raw.resolved()
+            raw
         }
     }
 
@@ -498,11 +523,101 @@ impl PartialEq for StructData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapKey {
     Int(i64),
     Bool(bool),
     Str(Arc<VmString>),
+}
+
+impl Hash for MapKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Int(n) => {
+                0u8.hash(state);
+                n.hash(state);
+            }
+            Self::Bool(b) => {
+                1u8.hash(state);
+                b.hash(state);
+            }
+            Self::Str(s) => {
+                2u8.hash(state);
+                state.write_u64(s.fx_hash());
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum MapKeyRef<'a> {
+    Int(i64),
+    Bool(bool),
+    Str(&'a str),
+}
+
+trait MapKeyLookup {
+    fn as_key_ref(&self) -> MapKeyRef<'_>;
+}
+
+impl MapKeyLookup for MapKey {
+    #[inline]
+    fn as_key_ref(&self) -> MapKeyRef<'_> {
+        match self {
+            MapKey::Int(n) => MapKeyRef::Int(*n),
+            MapKey::Bool(b) => MapKeyRef::Bool(*b),
+            MapKey::Str(s) => MapKeyRef::Str(s.as_str()),
+        }
+    }
+}
+
+impl MapKeyLookup for MapKeyRef<'_> {
+    #[inline]
+    fn as_key_ref(&self) -> MapKeyRef<'_> {
+        *self
+    }
+}
+
+impl PartialEq for dyn MapKeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self.as_key_ref(), other.as_key_ref()) {
+            (MapKeyRef::Int(a), MapKeyRef::Int(b)) => a == b,
+            (MapKeyRef::Bool(a), MapKeyRef::Bool(b)) => a == b,
+            (MapKeyRef::Str(a), MapKeyRef::Str(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for dyn MapKeyLookup + '_ {}
+
+impl Hash for dyn MapKeyLookup + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.as_key_ref() {
+            MapKeyRef::Int(n) => {
+                0u8.hash(state);
+                n.hash(state);
+            }
+            MapKeyRef::Bool(b) => {
+                1u8.hash(state);
+                b.hash(state);
+            }
+            MapKeyRef::Str(s) => {
+                2u8.hash(state);
+                state.write_u64(fx_hash_bytes(s.as_bytes()));
+            }
+        }
+    }
+}
+
+impl<'a> Borrow<dyn MapKeyLookup + 'a> for MapKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn MapKeyLookup + 'a) {
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -643,14 +758,20 @@ impl OrderedMap {
         self.index.get(key).map(|&pos| &self.entries[pos].1)
     }
 
+    #[inline]
     pub(crate) fn get_str(&self, key: &str) -> Option<&MapVal> {
         if self.dense_ints {
             return None;
         }
-        self.entries.iter().find_map(|(entry, val)| match entry {
-            MapKey::Str(name) if name.as_str() == key => Some(val),
-            _ => None,
-        })
+        if self.index.is_empty() {
+            return self.entries.iter().find_map(|(entry, val)| match entry {
+                MapKey::Str(name) if name.as_str() == key => Some(val),
+                _ => None,
+            });
+        }
+        self.index
+            .get(&MapKeyRef::Str(key) as &dyn MapKeyLookup)
+            .map(|&pos| &self.entries[pos].1)
     }
 
     #[inline]
@@ -1017,5 +1138,27 @@ mod layout_tests {
         }
         assert_eq!(map.entries().len(), 16);
         assert_eq!(map.get_str("k12"), Some(&MapVal::Scalar(12)));
+    }
+
+    #[test]
+    fn ordered_map_get_str_uses_index_on_large_and_linear_on_small() {
+        let mut small = OrderedMap::new();
+        small.set(MapKey::Str(Arc::new(VmString::from("a"))), MapVal::Scalar(1));
+        small.set(MapKey::Str(Arc::new(VmString::from("b"))), MapVal::Scalar(2));
+        assert!(small.index.is_empty());
+        assert_eq!(small.get_str("b"), Some(&MapVal::Scalar(2)));
+        assert_eq!(small.get_str("missing"), None);
+
+        let mut large = OrderedMap::new();
+        for i in 0..32 {
+            large.set(
+                MapKey::Str(Arc::new(VmString::from(format!("field_{i}")))),
+                MapVal::Scalar(i as u64),
+            );
+        }
+        assert!(!large.index.is_empty());
+        assert_eq!(large.get_str("field_0"), Some(&MapVal::Scalar(0)));
+        assert_eq!(large.get_str("field_31"), Some(&MapVal::Scalar(31)));
+        assert_eq!(large.get_str("unknown"), None);
     }
 }

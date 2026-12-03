@@ -363,10 +363,11 @@ impl Vm {
 
     #[inline(always)]
     fn push_frame(&mut self, frame: CallFrame) -> Result<(), RuntimeError> {
-        let Some(slot) = self.frames.get_mut(self.frame_depth) else {
+        if self.frame_depth >= MAX_CALL_DEPTH {
             return Err(exec_cold::err_call_depth());
-        };
-        *slot = frame;
+        }
+        // SAFETY: `self.frame_depth < MAX_CALL_DEPTH`, matching `self.frames.len()`.
+        unsafe { *self.frames.get_unchecked_mut(self.frame_depth) = frame };
         self.frame_depth += 1;
         Ok(())
     }
@@ -377,7 +378,8 @@ impl Vm {
             return None;
         }
         self.frame_depth -= 1;
-        Some(self.frames[self.frame_depth])
+        // SAFETY: `self.frame_depth` was strictly above `base_depth` and `< MAX_CALL_DEPTH`.
+        Some(unsafe { *self.frames.get_unchecked(self.frame_depth) })
     }
 
     #[inline(always)]

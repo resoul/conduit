@@ -102,7 +102,7 @@ fn rebase_leaf(op: Op, params: u16, return_src: u16, base: u16, dst: u16) -> Opt
     }
 }
 
-fn jump_target(op: Op) -> Option<u32> {
+pub(crate) fn jump_target(op: Op) -> Option<u32> {
     match op {
         Op::Jump { target }
         | Op::JumpIfFalse { target, .. }
@@ -144,6 +144,7 @@ fn op_reads_scalar(op: Op, reg: u16, records: &[RecordDesc]) -> bool {
         | Op::ScalarToStr { src_s: src, .. }
         | Op::BoxScalar { src_s: src, .. }
         | Op::ListContainsScalar { val_s: src, .. }
+        | Op::AddIntFieldScalar { a_s: src, .. }
         | Op::ReturnScalar { src }
         | Op::CallSelfIntImm { src, .. } => src == reg,
         Op::AddInt { a, b, .. }
@@ -582,8 +583,10 @@ impl<'a> ModuleCompiler<'a> {
         let num_objs = lowerer.max_o.max(lowerer.obj_params_count);
         let scalar_params = lowerer.scalar_params_count;
         let obj_params = lowerer.obj_params_count;
-        let mut ops = lowerer.ops.into_boxed_slice();
+        let mut ops = lowerer.ops;
         thread_scalar_enum_jumps(&mut ops, &self.module.records);
+        super::lower_opt::optimize_function_ops(&mut ops, num_scalars, num_objs, &self.module);
+        let ops = ops.into_boxed_slice();
 
         Ok(FunctionProto {
             name: name.to_string(),
