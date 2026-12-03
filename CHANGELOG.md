@@ -7,6 +7,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-03
+
+### Added
+
+* **Linear-Time Regular Expressions (`cdt.regex`, Thompson NFA / PikeVM, zero external dependencies)**:
+  * Added `src/native/regex.rs` implementing a bounded, ReDoS-immune O(N * M) regex compiler and PikeVM (`SCHEMA_REGEX`, `SCHEMA_REGEX_MATCH`, `SCHEMA_REGEX_ERROR`, `Obj::Regex`, `EXT_REGEX_OP = 53`).
+  * Added `regex.compile(pattern) -> Regex | RegexError` and `Regex` methods `.is_match(text)`, `.find(text) -> Match?`, `.find_all(text) -> [Match]`, `.captures(text) -> [String?]?`, `.replace(text, rep)`, `.replace_all(text, rep)`, and `.split(text) -> [String]`.
+  * Supports literals, `.`, `^`, `$`, `\b`/`\B`, classes `[...]` / `[^...]`, shorthands (`\d`/`\D`/`\w`/`\W`/`\s`/`\S`), quantifiers `*`, `+`, `?`, `{m,n}` (greedy and lazy), alternation `|`, and `(...)` / `(?:...)` groups with compile-time bounds (`8 KiB` pattern, depth `64`, `64` captures, `4096` NFA states).
+  * Integrated `regex` into `cdt.validation` (`ValOpKind::Regex`, `CompiledValidationRule::Regex`, `@validation.regex("...")` compile-time checking, `validation.regex(val, pattern)`, `.cdtb` bundle serialization tag `14`, and OpenAPI JSON Schema `"pattern"` emission).
+* **`.env` Loader (`cdt.env`) & File Utilities (`cdt.fs`)**:
+  * Added `env.load_dotenv(path?: String, override_existing?: Bool) -> Map<String, String> | EnvError` (`EXT_ENV_LOAD_DOTENV = 54`) supporting `#` comments, `export KEY=VAL`, single/double quotes (`\n`, `\r`, `\t`), `Permissions::check_read`, and `override_existing = false` default policy.
+  * Added `fs.glob(pattern)`, `fs.walk(dir, max_depth?)`, `fs.temp_dir()`, `fs.create_temp_file(prefix?)`, and `fs.create_temp_dir(prefix?)` (`FS_GLOB`, `FS_WALK`, `FS_TEMP_DIR`, `FS_CREATE_TEMP_FILE`, `FS_CREATE_TEMP_DIR`) with deterministic sorted traversal, `(dev, ino)` symlink cycle detection, safe prefix validation, and runtime sandbox enforcement (`Permissions`).
+  * Added ReDoS stress tests, parser/matcher fuzz tests, E2E + `.cdtb` bundle tests, sandbox permission tests, `docs/src/library/regex.md`, updated `docs/src/library/{index,env,fs,validation}.md`, `docs/src/SUMMARY.md`, and `src/lsp_docs.rs`.
+
+### Changed
+
+* **Consolidated Multi-Module Examples (`examples/`)**:
+  * Reorganized `examples/` into 3 multi-module application projects (`examples/web_app`, `examples/worker_queue`, `examples/cli_tool`) covering `0.3.6`–`0.3.7` capabilities (`http.Cookie`, `req.form()`, `req.multipart()`, `cdt.regex`, `@validation.regex`, `env.load_dotenv`, `fs.glob`/`fs.walk`/`fs.copy`/`fs.create_temp_dir`, `app` lifecycle, `cdt.db`, `cdt.redis`, `worker` pools, and `cli` DSL) plus a dedicated `examples/testing/` project demonstrating `conduit test` patterns, and updated `tests/cli_e2e.rs` and `docs/src/library/app.md` references.
+
+### Performance
+
+* **Regex Validation, NFA Matching & HTTP Request/Response Hot Paths**:
+  * Precompiled `@validation.regex` into `CompiledValidationRule::Regex` (including `.cdtb` reload) and added an 8-slot thread-local LRU cache for dynamic `validation.regex(...)`.
+  * Optimized `cdt.regex` Thompson NFA matching with start-anchor early exit (`^`), literal-prefix scan jump, reusable `SpanThread`/`SpanScratch` buffers for span/`find_all`, and a 2-char `(cur_char, peek_after)` window eliminating per-character iterator cloning.
+  * Replaced boxed `DeferredField::Init` closures in `RawHttpRequest::into_request_obj` with typed zero-box `DeferredField` variants (`LossyUtf8`, `HttpHeaders`, `HttpQuery`), shared empty body/string singletons, allocation-free raw lookups for `req.header`, `req.query_param`, `req.cookie`/`cookies`, and `req.form`/`multipart` (`Content-Type` + zero-copy body slice).
+  * Added `HEADERS_JSON_UTF8` static header singleton and zero-`std::fmt` HTTP response header formatting (`static_ct_wire_bytes` pointer fast path into a stack buffer).
+
 ## [0.3.6] - 2026-12-02
 
 ### Added

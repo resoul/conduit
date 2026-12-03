@@ -82,6 +82,7 @@ Any other non-empty string returns `env.EnvError`.
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
 | `env.load<T>` | `() -> T \| env.EnvError` | Loads environment variables into struct `T` using `@env` annotations and defaults. |
+| `env.load_dotenv` | `(path?: String, override_existing?: Bool) -> Map<String, String> \| env.EnvError` | Reads and parses a `.env` file (default `".env"`; supports `#` comments, `export KEY=VAL`, quotes, `\n`/`\t`), enforces `Permissions::check_read`, and populates process env vars (`override_existing` defaults to `false`). |
 | `env.get` | `(name: String) -> String?` | Returns the value of environment variable `name`, or `empty` if unset. |
 | `env.require` | `(name: String) -> String \| env.EnvError` | Returns the value of environment variable `name`, or `EnvError` if unset or empty. |
 | `env.args` | `() -> [String]` | Returns the process command-line arguments. |

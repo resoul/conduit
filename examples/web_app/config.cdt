@@ -1,0 +1,39 @@
+import * as cache from "cdt.cache"
+import * as env from "cdt.env"
+import * as validation from "cdt.validation"
+
+export const STATE_CACHE = "web_app_state"
+
+export config WebConfig {
+    jwt_secret: String @env("JWT_SECRET") @validation.min_len(32)
+    email: String @env("AUTH_EMAIL") @validation.email
+    password_hash: String @env("AUTH_PASSWORD_HASH") @validation.not_empty
+    role: String @env("AUTH_ROLE") @validation.one_of("admin", "member") = "member"
+    service_name: String @env("SERVICE_NAME") @validation.regex("^[a-z][a-z0-9-]{1,31}$") = "web-app"
+    port: Int @env("PORT") @validation.range(1024, 65535) = 8080
+}
+
+export config ServiceConfig {
+    service_name: String @env("SERVICE_NAME") @validation.regex("^[a-z][a-z0-9-]{1,31}$") = "web-app"
+    port: Int @env("PORT") @validation.range(1024, 65535) = 8080
+}
+
+export struct ErrReply {
+    code: String
+}
+
+export struct Claims {
+    sub: String
+    role: String
+    iat: Int? = nil
+    exp: Int? = nil
+}
+
+export func active_work_dir() -> String {
+    cfg := cache.open(STATE_CACHE)
+    return cfg.get("dir") ?? "/tmp/conduit_web_app_live"
+}
+
+export func load_dotenv_file(dotenv_path: String) -> Map<String, String> | env.EnvError {
+    return env.load_dotenv(dotenv_path, false)
+}

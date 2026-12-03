@@ -53,3 +53,10 @@ Flushing does not guarantee durable storage on disk.
 
 For streaming producers, call `write_lines` with successive batches instead of
 collecting the entire output in memory.
+
+## Glob, Walk, and Temporary Paths
+
+- `fs.glob(pattern: String) -> [String] | FsError`: expands `*`, `**`, and `?` patterns in sorted deterministic order, checking read permissions (`--allow-read`) and skipping symlink cycles.
+- `fs.walk(dir: String, max_depth?: Int) -> [String] | FsError`: traverses `dir` deterministically up to `max_depth` levels (omitted / `< 0` walks up to `256` levels; `0` returns `[]`), detecting symlink cycles via `(dev, ino)` and enforcing read permissions on every entry.
+- `fs.temp_dir() -> String`: returns the OS temporary directory after verifying read permission.
+- `fs.create_temp_file(prefix?: String) -> String | FsError` / `fs.create_temp_dir(prefix?: String) -> String | FsError`: atomically creates a unique temporary file (`0600` on Unix) or directory (`0700` on Unix) inside the OS temp directory (default prefix `"conduit-"`), rejecting path separators or `..` in `prefix` and verifying write permissions (`--allow-write`).

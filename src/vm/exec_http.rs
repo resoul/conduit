@@ -26,19 +26,58 @@ use crate::native::http_reactor::ReactorFileBody;
 use crate::native::crypto::PasswordHashGate;
 use crate::native::http::{
     HttpClientState, MatchedParams, RouteEntry, RouterServerOptions, RouterState,
-    StaticFileBody, format_503_response_bytes, header_key, http_client_bytes_request_checked,
-    http_client_pooled_request_with_options_checked, http_client_request_checked,
-    http_client_request_with_timeout_checked, make_http_client_obj, make_http_error,
-    make_response_obj, make_response_with_body_obj, make_router_obj, resolve_client_url,
-    resolve_static_file_checked, route_prefix_matches, write_http_response_ext_with_cookies,
+    StaticFileBody, extract_raw_header_str, format_503_response_bytes, header_key,
+    http_client_bytes_request_checked, http_client_pooled_request_with_options_checked,
+    http_client_request_checked, http_client_request_with_timeout_checked, lookup_raw_query_param,
+    make_http_client_obj, make_http_error, make_response_obj, make_response_with_body_obj,
+    make_router_obj, resolve_client_url, resolve_static_file_checked, route_prefix_matches,
+    write_http_response_ext_with_cookies,
 };
 use crate::native::http_forms::{
-    cookie_with_bool, cookie_with_max_age, cookie_with_str, extract_request_body_bytes,
-    format_clear_cookie_header, format_set_cookie_header, lookup_request_cookie,
-    lookup_response_cookie, make_cookie_obj, multipart_fields_all, parse_multipart_form,
-    parse_request_cookies_map, parse_response_cookies_map, parse_urlencoded_form,
-    parse_urlencoded_form_all, response_with_set_cookie,
+    cookie_with_bool, cookie_with_max_age, cookie_with_str, find_header_str,
+    format_clear_cookie_header, format_set_cookie_header, lookup_raw_request_cookie,
+    lookup_request_cookie, lookup_response_cookie, make_cookie_obj, multipart_fields_all,
+    parse_multipart_form_ct, parse_raw_request_cookies_map, parse_request_cookies_map,
+    parse_response_cookies_map, parse_urlencoded_form_all_ct, parse_urlencoded_form_ct,
+    request_body_slice, response_with_set_cookie,
 };
+
+#[inline]
+fn lookup_header_map(map: &OrderedMap, key: &str) -> Option<Obj> {
+    let lower = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(key.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    };
+    map.get_str(&lower)
+        .or_else(|| {
+            map.entries.iter().find_map(|(k, v)| match k {
+                MapKey::Str(ks) if ks.as_str().eq_ignore_ascii_case(key) => Some(v),
+                _ => None,
+            })
+        })
+        .and_then(|v| match v {
+            MapVal::Obj(o) => Some(o.clone()),
+            _ => None,
+        })
+}
+
+#[inline]
+fn request_content_type<'a>(rec: &'a StructData) -> Option<std::borrow::Cow<'a, str>> {
+    match rec.raw_obj(3) {
+        Obj::DeferredField(df) => {
+            if let Some(raw) = df.as_raw_http_headers() {
+                return extract_raw_header_str(raw, "content-type");
+            }
+            match df.value() {
+                Obj::Map(m) => find_header_str(m.as_ref(), "content-type").map(std::borrow::Cow::Borrowed),
+                _ => None,
+            }
+        }
+        Obj::Map(m) => find_header_str(m.as_ref(), "content-type").map(std::borrow::Cow::Borrowed),
+        _ => None,
+    }
+}
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -1787,18 +1826,33 @@ impl Vm {
                     _ => 5,
                 };
                 let found = match rec.raw_obj(field_idx) {
-                    Obj::DeferredField(df) if aux != HTTP_REQ_HEADER => {
-                        if let Some((ek, ev)) = df.as_single_map_entry() {
+                    Obj::DeferredField(df) => {
+                        if aux == HTTP_REQ_HEADER
+                            && let Some(raw_headers) = df.as_raw_http_headers()
+                        {
+                            extract_raw_header_str(raw_headers, key.as_str())
+                                .map(|s| Obj::str(s.as_ref()))
+                        } else if aux == HTTP_REQ_QUERY_PARAM
+                            && let Some(raw_query) = df.as_raw_http_query()
+                        {
+                            lookup_raw_query_param(raw_query, key.as_str()).map(Obj::str)
+                        } else if aux != HTTP_REQ_HEADER
+                            && let Some((ek, ev)) = df.as_single_map_entry()
+                        {
                             if ek.as_str() == key.as_str() {
                                 Some(ev.clone())
                             } else {
                                 None
                             }
                         } else if let Obj::Map(map) = df.value() {
-                            map.get(&MapKey::Str(key)).and_then(|v| match v {
-                                MapVal::Obj(o) => Some(o.clone()),
-                                _ => None,
-                            })
+                            if aux == HTTP_REQ_HEADER {
+                                lookup_header_map(map, key.as_str())
+                            } else {
+                                map.get(&MapKey::Str(key)).and_then(|v| match v {
+                                    MapVal::Obj(o) => Some(o.clone()),
+                                    _ => None,
+                                })
+                            }
                         } else {
                             None
                         }
@@ -1806,22 +1860,7 @@ impl Vm {
                     _ => match rec.get_obj(field_idx) {
                         Obj::Map(map) => {
                             if aux == HTTP_REQ_HEADER {
-                                let lower = if key.bytes().any(|b| b.is_ascii_uppercase()) {
-                                    std::borrow::Cow::Owned(key.as_str().to_ascii_lowercase())
-                                } else {
-                                    std::borrow::Cow::Borrowed(key.as_str())
-                                };
-                                map.get_str(&lower)
-                                    .or_else(|| {
-                                        map.entries.iter().find_map(|(k, v)| match k {
-                                            MapKey::Str(ks) if ks.as_str().eq_ignore_ascii_case(key.as_str()) => Some(v),
-                                            _ => None,
-                                        })
-                                    })
-                                    .and_then(|v| match v {
-                                        MapVal::Obj(o) => Some(o.clone()),
-                                        _ => None,
-                                    })
+                                lookup_header_map(map, key.as_str())
                             } else {
                                 map.get(&MapKey::Str(key)).and_then(|v| match v {
                                     MapVal::Obj(o) => Some(o.clone()),
@@ -2439,22 +2478,33 @@ impl Vm {
                 if rec.schema_id != SCHEMA_HTTP_REQUEST {
                     return Err(err_msg("Expected http.Request"));
                 }
-                let out = match rec.get_obj(3) {
-                    Obj::Map(hdrs) => {
+                let out = match rec.raw_obj(3) {
+                    Obj::DeferredField(df) if df.as_raw_http_headers().is_some() => {
+                        let raw_hdrs = df.as_raw_http_headers().unwrap();
                         if aux == HTTP_REQ_COOKIES {
-                            parse_request_cookies_map(hdrs)
+                            parse_raw_request_cookies_map(raw_hdrs)
                         } else {
                             let name = self.sys_str(o_base, c, "Request.cookie()")?;
-                            lookup_request_cookie(hdrs, name.as_str())
+                            lookup_raw_request_cookie(raw_hdrs, name.as_str())
                         }
                     }
-                    _ => {
-                        if aux == HTTP_REQ_COOKIES {
-                            Obj::Map(Arc::new(OrderedMap::new()))
-                        } else {
-                            Obj::Empty
+                    _ => match rec.get_obj(3) {
+                        Obj::Map(hdrs) => {
+                            if aux == HTTP_REQ_COOKIES {
+                                parse_request_cookies_map(hdrs)
+                            } else {
+                                let name = self.sys_str(o_base, c, "Request.cookie()")?;
+                                lookup_request_cookie(hdrs, name.as_str())
+                            }
                         }
-                    }
+                        _ => {
+                            if aux == HTTP_REQ_COOKIES {
+                                Obj::Map(Arc::new(OrderedMap::new()))
+                            } else {
+                                Obj::Empty
+                            }
+                        }
+                    },
                 };
                 self.objs[o_base + a as usize] = out;
             }
@@ -2465,15 +2515,12 @@ impl Vm {
                 if rec.schema_id != SCHEMA_HTTP_REQUEST {
                     return Err(err_msg("Expected http.Request"));
                 }
-                let hdrs = match rec.get_obj(3) {
-                    Obj::Map(m) => Some(m.as_ref()),
-                    _ => None,
-                };
-                let body = extract_request_body_bytes(rec);
+                let ct = request_content_type(rec);
+                let body = request_body_slice(rec);
                 let parsed = if aux == HTTP_REQ_FORM {
-                    parse_urlencoded_form(hdrs, &body)
+                    parse_urlencoded_form_ct(ct.as_deref(), &body)
                 } else {
-                    parse_urlencoded_form_all(hdrs, &body)
+                    parse_urlencoded_form_all_ct(ct.as_deref(), &body)
                 };
                 self.objs[o_base + a as usize] = match parsed {
                     Ok(v) | Err(v) => v,
@@ -2494,13 +2541,10 @@ impl Vm {
                 let out = if raw_max_bytes <= 0 || raw_max_parts <= 0 {
                     make_http_error("invalid_multipart", "Multipart limits must be positive")
                 } else {
-                    let hdrs = match rec.get_obj(3) {
-                        Obj::Map(m) => Some(m.as_ref()),
-                        _ => None,
-                    };
-                    let body = extract_request_body_bytes(rec);
-                    match parse_multipart_form(
-                        hdrs,
+                    let ct = request_content_type(rec);
+                    let body = request_body_slice(rec);
+                    match parse_multipart_form_ct(
+                        ct.as_deref(),
                         &body,
                         raw_max_bytes as usize,
                         raw_max_parts as usize,
@@ -3904,5 +3948,159 @@ mod tests {
         stop_flag.store(true, Ordering::Release);
         wake_socket_addr(addr);
         srv_thread.join().unwrap();
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_hot_paths_v037() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_ms<F: FnMut()>(mut f: F) -> f64 {
+            f(); // warmup
+            let mut runs = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                f();
+                runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            runs.sort_by(|a, b| a.total_cmp(b));
+            runs[2]
+        }
+
+        // W1: 50,000 iterations of validation.check with @validation.regex
+        let w1_src = r#"
+            import * as validation from "cdt.validation"
+            struct Signup { slug: String @validation.regex("^[a-z0-9-]{3,16}$") }
+            export func bench_val() -> Int {
+                var ok = 0
+                var i = 0
+                s := Signup(slug: "user-01")
+                while i < 50000 {
+                    switch validation.check(s) {
+                        case Signup(_): ok = ok + 1
+                        case validation.ValidationError(_):
+                    }
+                    i = i + 1
+                }
+                return ok
+            }
+        "#;
+        let w1_mod = crate::frontend::compile_source(w1_src).unwrap();
+        let w1_fid = w1_mod.func_id("bench_val").unwrap();
+        let mut w1_vm = Vm::new();
+        let w1_ms = median_ms(|| {
+            let res = w1_vm.call(&w1_mod, w1_fid, &[], &[]).unwrap();
+            assert_eq!(res, ExecResult::Scalar(50_000));
+        });
+
+        // W2: 500 scans over ~32 KiB log buffer (start-anchored fail, literal prefix, find_all)
+        let mut log_buf = String::with_capacity(34 * 1024);
+        for i in 0..512usize {
+            if i == 500 {
+                log_buf.push_str("2026-12-03T12:00:00Z ERROR [code=42] request timed out at worker\n");
+            } else {
+                log_buf.push_str("2026-12-03T12:00:00Z INFO handled GET /api/v1/items in 12 ms\n");
+            }
+        }
+        let re_anch = crate::native::regex::compile_regex(r"^WARN: (\d+)").unwrap();
+        let re_pref = crate::native::regex::compile_regex(r"ERROR \[code=(\d+)\]").unwrap();
+        let re_nums = crate::native::regex::compile_regex(r"\d{2,4}").unwrap();
+        let w2_ms = median_ms(|| {
+            let mut acc = 0usize;
+            for _ in 0..500 {
+                if re_anch.is_match(&log_buf) {
+                    acc += 1;
+                }
+                if let Some((s, e)) = re_pref.find(&log_buf) {
+                    acc += e - s;
+                }
+                acc += re_nums.find_all(&log_buf).len();
+            }
+            black_box(acc);
+        });
+
+        // W3: 50,000 incoming RawHttpRequest::into_request_obj + Router dispatch reading header/cookie/query
+        let w3_src = r#"
+            import * as http from "cdt.http"
+            export func setup_bench() -> http.Router {
+                r := http.router()
+                r.get("/api/items", (req: http.Request) -> http.Response => {
+                    _auth := req.header("authorization") ?? ""
+                    _sid := req.cookie("sid") ?? ""
+                    _page := req.query_param("page") ?? ""
+                    return http.ok_json(_page)
+                })
+                return r
+            }
+        "#;
+        let w3_mod = crate::frontend::compile_source(w3_src).unwrap();
+        let w3_fid = w3_mod.func_id("setup_bench").unwrap();
+        let mut w3_vm = Vm::new();
+        let Obj::Record(r_rec) = w3_vm.call_obj(&w3_mod, w3_fid, &[], &[]).unwrap() else {
+            panic!("expected Router");
+        };
+        let w3_rid = r_rec.get_scalar(0) as usize;
+        let raw_hdrs = vec![
+            (header_key("host"), b"api.example.com".to_vec()),
+            (header_key("user-agent"), b"conduit-bench/1.0".to_vec()),
+            (header_key("accept"), b"application/json".to_vec()),
+            (header_key("authorization"), b"Bearer tok_123456".to_vec()),
+            (header_key("cookie"), b"sid=s9988; prefs=dark".to_vec()),
+            (header_key("x-request-id"), b"req-123".to_vec()),
+            (header_key("x-forwarded-for"), b"10.0.0.5".to_vec()),
+            (header_key("connection"), b"keep-alive".to_vec()),
+        ];
+        let get_m = Arc::new(VmString::from("GET"));
+        let w3_ms = median_ms(|| {
+            let mut acc = 0usize;
+            for _ in 0..50_000 {
+                let raw = crate::native::http::RawHttpRequest {
+                    method: Arc::clone(&get_m),
+                    path: "/api/items".to_string(),
+                    query: "page=2&limit=20".to_string(),
+                    headers: raw_hdrs.clone(),
+                    body: Vec::new(),
+                    keep_alive: true,
+                };
+                let req_obj = raw.into_request_obj();
+                let Ok(DispatchedHttpResponse::Obj(resp)) =
+                    w3_vm.dispatch_router_request_inner(&w3_mod, 0, 0, w3_rid, req_obj, false)
+                else {
+                    panic!("dispatch failed");
+                };
+                if let Ok((st, _, _)) = w3_vm.extract_response_fields(&resp) {
+                    acc += st as usize;
+                }
+            }
+            black_box(acc);
+        });
+
+        // W4: 50,000 http.ok_json response build + HTTP/1.1 wire header serialization
+        let payload = Obj::str(r#"{"ok":true,"id":42}"#);
+        let w4_ms = median_ms(|| {
+            let mut out = Vec::with_capacity(256);
+            let mut bytes = 0usize;
+            for _ in 0..50_000 {
+                let resp = make_response_with_body_obj(
+                    200,
+                    payload.clone(),
+                    Some("application/json; charset=utf-8"),
+                );
+                let (st, body, hdrs) = w3_vm.extract_response_fields(&resp).unwrap();
+                let cookies = w3_vm.extract_response_set_cookies(&resp);
+                out.clear();
+                write_http_response_ext_with_cookies(
+                    &mut out, st, body, hdrs, cookies, true, false,
+                )
+                .unwrap();
+                bytes += out.len();
+            }
+            black_box(bytes);
+        });
+
+        println!(
+            "BENCH_V037 W1_val_regex_ms={w1_ms:.2} W2_regex_scan_ms={w2_ms:.2} W3_http_req_ms={w3_ms:.2} W4_http_wire_ms={w4_ms:.2}"
+        );
     }
 }

@@ -105,6 +105,57 @@ impl Checker<'_> {
                 }
                 Ok(Type::union(vec![Type::Int, fs_err]))
             }
+            "glob" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                    return Err("fs.glob(pattern: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("fs.glob expects String, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![Type::List(Box::new(Type::String)), fs_err]))
+            }
+            "walk" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !(1..=2).contains(&args.len()) {
+                    return Err(
+                        "fs.walk(dir: String, max_depth?: Int) expects 1 or 2 arguments"
+                            .to_string(),
+                    );
+                }
+                let (d_slice, depth_slice) = args.split_at_mut(1);
+                self.check_expr(&mut d_slice[0], Some(&Type::String))?;
+                if d_slice[0].ty != Type::String {
+                    return Err(format!("fs.walk dir expects String, got {}", d_slice[0].ty));
+                }
+                if let Some(arg) = depth_slice.get_mut(0) {
+                    self.check_expr(arg, Some(&Type::Int))?;
+                    if arg.ty != Type::Int {
+                        return Err(format!("fs.walk max_depth expects Int, got {}", arg.ty));
+                    }
+                }
+                Ok(Type::union(vec![Type::List(Box::new(Type::String)), fs_err]))
+            }
+            "temp_dir" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !args.is_empty() {
+                    return Err("fs.temp_dir() takes 0 arguments".to_string());
+                }
+                Ok(Type::String)
+            }
+            "create_temp_file" | "create_temp_dir" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() > 1 {
+                    return Err(format!(
+                        "fs.{}(prefix?: String) expects 0 or 1 String argument",
+                        sym
+                    ));
+                }
+                if let Some(arg) = args.get_mut(0) {
+                    self.check_expr(arg, Some(&Type::String))?;
+                    if arg.ty != Type::String {
+                        return Err(format!("fs.{} prefix expects String, got {}", sym, arg.ty));
+                    }
+                }
+                Ok(Type::union(vec![Type::String, fs_err]))
+            }
             other => Err(format!("Unknown cdt.fs symbol '{}'", other)),
         }
     }

@@ -884,6 +884,9 @@ impl<'a> SchemaRegistry<'a> {
                         JsonVal::Arr(vals.iter().cloned().map(JsonVal::Str).collect()),
                     ));
                 }
+                CompiledValidationRule::Regex { pattern, .. } => {
+                    pairs.push(("pattern".to_string(), JsonVal::Str(pattern.clone())));
+                }
                 CompiledValidationRule::UserFunc { .. } => {}
             }
         }

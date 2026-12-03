@@ -261,7 +261,7 @@ pub fn response_with_set_cookie(resp: &Obj, set_cookie_header: String) -> Result
 }
 
 #[inline]
-fn find_header_str<'a>(headers: &'a OrderedMap, target_lower: &str) -> Option<&'a str> {
+pub(crate) fn find_header_str<'a>(headers: &'a OrderedMap, target_lower: &str) -> Option<&'a str> {
     if let Some(MapVal::Obj(Obj::Str(v))) = headers.get_str(target_lower) {
         return Some(v.as_str());
     }
@@ -289,20 +289,9 @@ fn parse_cookie_pair(raw: &str) -> Option<(&str, &str)> {
     Some((name, val))
 }
 
-fn collect_request_cookie_pairs(headers: &OrderedMap) -> Vec<(&str, &str)> {
-    let Some(header_val) = find_header_str(headers, "cookie") else {
-        return Vec::new();
-    };
-    header_val
-        .split(';')
-        .filter_map(parse_cookie_pair)
-        .collect()
-}
-
-pub fn parse_request_cookies_map(headers: &OrderedMap) -> Obj {
-    let pairs = collect_request_cookie_pairs(headers);
-    let mut map = OrderedMap::with_capacity(pairs.len());
-    for (k, v) in pairs {
+fn parse_cookie_header_map(header_val: &str) -> Obj {
+    let mut map = OrderedMap::new();
+    for (k, v) in header_val.split(';').filter_map(parse_cookie_pair) {
         map.set(
             MapKey::Str(Arc::new(VmString::from(k))),
             MapVal::Obj(Obj::str(v)),
@@ -311,15 +300,42 @@ pub fn parse_request_cookies_map(headers: &OrderedMap) -> Obj {
     Obj::Map(Arc::new(map))
 }
 
-pub fn lookup_request_cookie(headers: &OrderedMap, name: &str) -> Obj {
-    let pairs = collect_request_cookie_pairs(headers);
+fn lookup_cookie_in_header(header_val: &str, name: &str) -> Obj {
     let mut found = None;
-    for (k, v) in pairs {
+    for (k, v) in header_val.split(';').filter_map(parse_cookie_pair) {
         if k == name {
             found = Some(v);
         }
     }
     found.map(Obj::str).unwrap_or(Obj::Empty)
+}
+
+pub fn parse_request_cookies_map(headers: &OrderedMap) -> Obj {
+    match find_header_str(headers, "cookie") {
+        Some(header_val) => parse_cookie_header_map(header_val),
+        None => Obj::Map(Arc::new(OrderedMap::new())),
+    }
+}
+
+pub fn lookup_request_cookie(headers: &OrderedMap, name: &str) -> Obj {
+    match find_header_str(headers, "cookie") {
+        Some(header_val) => lookup_cookie_in_header(header_val, name),
+        None => Obj::Empty,
+    }
+}
+
+pub(crate) fn parse_raw_request_cookies_map(headers: &[(Arc<VmString>, Vec<u8>)]) -> Obj {
+    match crate::native::http::extract_raw_header_str(headers, "cookie") {
+        Some(header_val) => parse_cookie_header_map(&header_val),
+        None => Obj::Map(Arc::new(OrderedMap::new())),
+    }
+}
+
+pub(crate) fn lookup_raw_request_cookie(headers: &[(Arc<VmString>, Vec<u8>)], name: &str) -> Obj {
+    match crate::native::http::extract_raw_header_str(headers, "cookie") {
+        Some(header_val) => lookup_cookie_in_header(&header_val, name),
+        None => Obj::Empty,
+    }
 }
 
 fn collect_response_cookie_pairs(resp_rec: &StructData) -> Vec<(&str, &str)> {
@@ -372,23 +388,25 @@ pub fn lookup_response_cookie(resp_rec: &StructData, name: &str) -> Obj {
     found.map(Obj::str).unwrap_or(Obj::Empty)
 }
 
-pub fn extract_request_body_bytes(req_rec: &StructData) -> Vec<u8> {
+pub(crate) fn request_body_slice<'a>(req_rec: &'a StructData) -> std::borrow::Cow<'a, [u8]> {
     match req_rec.get_obj(6) {
-        Obj::Bytes(bytes) => bytes.as_ref().clone(),
+        Obj::Bytes(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
         _ => match req_rec.get_obj(2) {
-            Obj::Str(s) => s.as_bytes().to_vec(),
-            _ => Vec::new(),
+            Obj::Str(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+            _ => std::borrow::Cow::Borrowed(&[]),
         },
     }
 }
 
-fn parse_urlencoded_pairs(
-    headers: Option<&OrderedMap>,
+pub fn extract_request_body_bytes(req_rec: &StructData) -> Vec<u8> {
+    request_body_slice(req_rec).into_owned()
+}
+
+fn parse_urlencoded_pairs_with_ct(
+    content_type: Option<&str>,
     body: &[u8],
 ) -> Result<Vec<(String, String)>, Obj> {
-    if let Some(hdrs) = headers
-        && let Some(ct) = find_header_str(hdrs, "content-type")
-    {
+    if let Some(ct) = content_type {
         let media = ct.split(';').next().unwrap_or("").trim();
         if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             return Err(make_http_error(
@@ -428,8 +446,8 @@ fn parse_urlencoded_pairs(
     Ok(out)
 }
 
-pub fn parse_urlencoded_form(headers: Option<&OrderedMap>, body: &[u8]) -> Result<Obj, Obj> {
-    let pairs = parse_urlencoded_pairs(headers, body)?;
+pub(crate) fn parse_urlencoded_form_ct(content_type: Option<&str>, body: &[u8]) -> Result<Obj, Obj> {
+    let pairs = parse_urlencoded_pairs_with_ct(content_type, body)?;
     let mut map = OrderedMap::with_capacity(pairs.len());
     for (k, v) in pairs {
         map.set(
@@ -440,9 +458,20 @@ pub fn parse_urlencoded_form(headers: Option<&OrderedMap>, body: &[u8]) -> Resul
     Ok(Obj::Map(Arc::new(map)))
 }
 
-pub fn parse_urlencoded_form_all(headers: Option<&OrderedMap>, body: &[u8]) -> Result<Obj, Obj> {
-    let pairs = parse_urlencoded_pairs(headers, body)?;
+pub(crate) fn parse_urlencoded_form_all_ct(
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<Obj, Obj> {
+    let pairs = parse_urlencoded_pairs_with_ct(content_type, body)?;
     Ok(build_fields_all_map(pairs))
+}
+
+pub fn parse_urlencoded_form(headers: Option<&OrderedMap>, body: &[u8]) -> Result<Obj, Obj> {
+    parse_urlencoded_form_ct(headers.and_then(|h| find_header_str(h, "content-type")), body)
+}
+
+pub fn parse_urlencoded_form_all(headers: Option<&OrderedMap>, body: &[u8]) -> Result<Obj, Obj> {
+    parse_urlencoded_form_all_ct(headers.and_then(|h| find_header_str(h, "content-type")), body)
 }
 
 fn build_fields_all_map(pairs: Vec<(String, String)>) -> Obj {
@@ -485,14 +514,8 @@ pub fn sanitize_upload_filename(raw: &str) -> String {
     }
 }
 
-fn extract_multipart_boundary(headers: Option<&OrderedMap>) -> Result<Vec<u8>, Obj> {
-    let Some(hdrs) = headers else {
-        return Err(make_http_error(
-            "invalid_content_type",
-            "Missing Content-Type header for multipart/form-data",
-        ));
-    };
-    let Some(ct) = find_header_str(hdrs, "content-type") else {
+fn extract_multipart_boundary_ct(content_type: Option<&str>) -> Result<Vec<u8>, Obj> {
+    let Some(ct) = content_type else {
         return Err(make_http_error(
             "invalid_content_type",
             "Missing Content-Type header for multipart/form-data",
@@ -640,6 +663,20 @@ pub fn parse_multipart_form(
     max_bytes: usize,
     max_parts: usize,
 ) -> Result<Obj, Obj> {
+    parse_multipart_form_ct(
+        headers.and_then(|h| find_header_str(h, "content-type")),
+        body,
+        max_bytes,
+        max_parts,
+    )
+}
+
+pub(crate) fn parse_multipart_form_ct(
+    content_type: Option<&str>,
+    body: &[u8],
+    max_bytes: usize,
+    max_parts: usize,
+) -> Result<Obj, Obj> {
     if max_bytes == 0 || max_parts == 0 {
         return Err(make_http_error(
             "invalid_multipart",
@@ -656,7 +693,7 @@ pub fn parse_multipart_form(
             ),
         ));
     }
-    let boundary = extract_multipart_boundary(headers)?;
+    let boundary = extract_multipart_boundary_ct(content_type)?;
     let mut dash_boundary = Vec::with_capacity(2 + boundary.len());
     dash_boundary.extend_from_slice(b"--");
     dash_boundary.extend_from_slice(&boundary);

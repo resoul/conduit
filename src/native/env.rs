@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::vm::Permissions;
-use crate::vm::value::{Obj, SCHEMA_ENV_ERROR, StructData};
+use crate::vm::string::VmString;
+use crate::vm::value::{MapKey, MapVal, Obj, OrderedMap, SCHEMA_ENV_ERROR, StructData};
+
+static DOTENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvFieldKind {
@@ -232,4 +235,197 @@ pub fn generate_env_example(checked: &crate::frontend::check::CheckedProgram) ->
         return Err("No config blocks or structs with @env annotations found".to_string());
     }
     Ok(sections.join("\n\n"))
+}
+
+fn strip_unquoted_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &raw[..i];
+        }
+    }
+    raw
+}
+
+fn parse_quoted_value(rest: &str, quote: char) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    let mut closed = false;
+    let mut close_byte = rest.len();
+    let mut escaped = false;
+
+    for (idx, ch) in &mut chars {
+        if quote == '"' {
+            if escaped {
+                match ch {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                closed = true;
+                close_byte = idx + 1;
+                break;
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '\'' {
+            closed = true;
+            close_byte = idx + 1;
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        return Err("Trailing backslash in double-quoted value".to_string());
+    }
+    if !closed {
+        return Err(format!("Unterminated {} quote in .env value", quote));
+    }
+    let tail = rest[close_byte..].trim();
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return Err(format!("Unexpected trailing characters '{}' after quoted value", tail));
+    }
+    Ok(out)
+}
+
+/// Parses `.env` file contents into `(KEY, VALUE)` pairs.
+pub fn parse_dotenv(content: &str) -> Result<Vec<(String, String)>, (usize, String)> {
+    let text = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let mut pairs = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = if let Some(after) = trimmed.strip_prefix("export")
+            && after.chars().next().is_some_and(|c| c == ' ' || c == '\t')
+        {
+            after.trim_start()
+        } else {
+            trimmed
+        };
+        let Some((raw_key, raw_val)) = body.split_once('=') else {
+            return Err((line_no, "Expected KEY=VALUE entry".to_string()));
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || key.bytes().any(|b| b == b'\0' || b.is_ascii_whitespace() || b == b'=')
+        {
+            return Err((line_no, format!("Invalid environment key '{}'", key)));
+        }
+        let val_start = raw_val.trim_start();
+        let value = if let Some(inner) = val_start.strip_prefix('"') {
+            parse_quoted_value(inner, '"').map_err(|m| (line_no, m))?
+        } else if let Some(inner) = val_start.strip_prefix('\'') {
+            parse_quoted_value(inner, '\'').map_err(|m| (line_no, m))?
+        } else {
+            strip_unquoted_comment(val_start).trim_end().to_string()
+        };
+        if value.contains('\0') {
+            return Err((line_no, format!("NUL byte not permitted in value for '{}'", key)));
+        }
+        pairs.push((key.to_string(), value));
+    }
+    Ok(pairs)
+}
+
+/// Loads `.env` entries after checking read permission, applying them to the process environment.
+pub fn exec_load_dotenv_checked(
+    path: &str,
+    override_existing: bool,
+    permissions: &Permissions,
+) -> Result<Obj, String> {
+    permissions.check_read(path)?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(make_env_error(
+                path,
+                format!("Failed to read '{}': {}", path, e),
+            ));
+        }
+    };
+    let pairs = match parse_dotenv(&content) {
+        Ok(p) => p,
+        Err((line, msg)) => {
+            return Ok(make_env_error(
+                path,
+                format!("{}:{}: {}", path, line, msg),
+            ));
+        }
+    };
+    let _guard = DOTENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = OrderedMap::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        if override_existing || std::env::var_os(&k).is_none() {
+            // SAFETY: Process env mutation is serialized across Conduit threads under `DOTENV_LOCK`
+            // and both `k` and `v` are validated to be free of `'='` (in `k`) and NUL bytes.
+            unsafe {
+                std::env::set_var(&k, &v);
+            }
+        }
+        map.set(
+            MapKey::Str(Arc::new(VmString::from(k))),
+            MapVal::Obj(Obj::str(v)),
+        );
+    }
+    Ok(Obj::Map(Arc::new(map)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_parsing_quotes_comments_and_override_policy() {
+        let raw = "\u{FEFF}\n# header\nPLAIN=hello # inline comment\nexport QUOTED=\"line1\\nline2\\t\\\"ok\\\"\"\nSINGLE='keep \\n literal # hash'\nEMPTY=\n";
+        let pairs = parse_dotenv(raw).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("PLAIN".to_string(), "hello".to_string()),
+                ("QUOTED".to_string(), "line1\nline2\t\"ok\"".to_string()),
+                ("SINGLE".to_string(), "keep \\n literal # hash".to_string()),
+                ("EMPTY".to_string(), String::new()),
+            ]
+        );
+        assert!(parse_dotenv("BAD_LINE_WITHOUT_EQ").is_err());
+        assert!(parse_dotenv("UNCLOSED=\"abc").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("conduit_dotenv_test_{}.env", std::process::id()));
+        std::fs::write(&tmp, "CDT_DOTENV_K1=from_file\nCDT_DOTENV_K2=\"v2\"\n").unwrap();
+        let path_str = tmp.to_str().unwrap();
+
+        {
+            let _g = DOTENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            // SAFETY: Protected by `DOTENV_LOCK` in unit test.
+            unsafe {
+                std::env::set_var("CDT_DOTENV_K1", "preexisting");
+                std::env::remove_var("CDT_DOTENV_K2");
+            }
+        }
+
+        let res1 = exec_load_dotenv_checked(path_str, false, &Permissions::allow_all()).unwrap();
+        assert!(matches!(res1, Obj::Map(_)));
+        assert_eq!(std::env::var("CDT_DOTENV_K1").unwrap(), "preexisting");
+        assert_eq!(std::env::var("CDT_DOTENV_K2").unwrap(), "v2");
+
+        let _res2 = exec_load_dotenv_checked(path_str, true, &Permissions::allow_all()).unwrap();
+        assert_eq!(std::env::var("CDT_DOTENV_K1").unwrap(), "from_file");
+        std::fs::remove_file(&tmp).unwrap();
+    }
 }

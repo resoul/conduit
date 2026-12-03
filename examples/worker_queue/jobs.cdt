@@ -1,0 +1,69 @@
+import * as crypto from "cdt.crypto"
+import * as fs from "cdt.fs"
+import * as path from "cdt.path"
+import * as regex from "cdt.regex"
+import * as time from "cdt.time"
+import * as validation from "cdt.validation"
+
+export struct Job {
+    id: String @validation.uuid
+    kind: String @validation.one_of("email", "webhook", "report")
+    tag: String @validation.regex("^[a-z0-9_-]{2,24}$") = "default"
+    created_at: String @validation.not_empty
+}
+
+export enum JobPayload {
+    SendEmail(to: String, subject: String),
+    Webhook(url: String, retries: Int = 3),
+    ScanFile(file_path: String),
+    Heartbeat,
+}
+
+export func describe_payload(p: JobPayload) -> String {
+    switch p {
+        case JobPayload.SendEmail(to, subject):
+            return "email->{to}:{subject}"
+        case JobPayload.Webhook(url, retries):
+            return "webhook->{url}(retries={retries})"
+        case JobPayload.ScanFile(file_path):
+            return "scan->{file_path}"
+        case JobPayload.Heartbeat:
+            return "heartbeat"
+    }
+}
+
+export func make_job(kind: String, tag: String = "default") -> Job | time.TimeError | validation.ValidationError {
+    now := time.now()?
+    ts := now.to_iso()?
+    raw := Job(id: crypto.uuid_v4(), kind: kind, tag: tag, created_at: ts)
+    return validation.check(raw)?
+}
+
+export func redact_secrets(text: String) -> String | regex.RegexError {
+    re := regex.compile("token=[A-Za-z0-9_-]+")?
+    return re.replace_all(text, "token=***")
+}
+
+export func extract_ticket_ids(text: String) -> [String] | regex.RegexError {
+    re := regex.compile("[A-Z]{2,5}-[0-9]+")?
+    matches := re.find_all(text)
+    var out: [String] = []
+    for m in matches {
+        out.append(m.text)
+    }
+    return out
+}
+
+export func archive_matching_files(src_dir: String, dst_dir: String, glob_name: String) -> [String] | fs.FsError {
+    fs.mkdir_all(dst_dir)?
+    matches := fs.glob(path.join(src_dir, glob_name))?
+    var archived: [String] = []
+    for src in matches {
+        if fs.is_file(src) {
+            base := path.basename(src)
+            fs.copy(src, path.join(dst_dir, base))?
+            archived.append(base)
+        }
+    }
+    return archived
+}

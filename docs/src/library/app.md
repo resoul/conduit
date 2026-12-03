@@ -110,4 +110,4 @@ test "headless lifecycle starts and drains cleanly" {
 
 During shutdown (or `svc.stop()`), the coordinator stops accepting new HTTP requests and scheduler ticks, waits up to `shutdown` for active `spawn` and declarative `worker` tasks to finish, and executes `on stop` hooks in reverse declaration order (`LIFO`).
 
-See `examples/app_service/` in the repository for a complete runnable project combining `config`, `router`, `schedule`, `app`, and `conduit test`.
+See `examples/web_app/` for a complete runnable project combining `config`, `router`, `schedule`, `app`, cookies/uploads, and `cdt.db`, and `examples/testing/` for `conduit test` lifecycle test examples.

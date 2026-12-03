@@ -4,14 +4,16 @@ use std::sync::Arc;
 
 use crate::ir::Module;
 use crate::native::fs::{
-    FS_APPEND_TEXT, FS_COPY, FS_EACH_LINE, FS_EXISTS, FS_IS_DIR, FS_IS_FILE, FS_LIST_DIR,
-    FS_MKDIR_ALL, FS_OPEN_APPEND, FS_OPEN_READ, FS_OPEN_WRITE, FS_READ_LINES, FS_READ_TEXT,
-    FS_READER_CLOSE, FS_READER_READ_CHUNK, FS_READER_READ_LINE, FS_REMOVE, FS_RENAME, FS_SIZE,
-    FS_WRITE_ATOMIC, FS_WRITE_TEXT, FS_WRITER_CLOSE, FS_WRITER_FLUSH, FS_WRITER_WRITE,
-    FS_WRITER_WRITE_LINE, FS_WRITER_WRITE_LINES, append_text, copy_file, io_err_obj, list_dir, make_fs_error,
-    make_reader_handle, make_writer_handle, mkdir_all, open_buf_reader, open_buf_writer, read_lines,
-    read_text, reader_read_chunk, reader_read_line, remove_path, rename_path, size, write_atomic,
-    write_text,
+    FS_APPEND_TEXT, FS_COPY, FS_CREATE_TEMP_DIR, FS_CREATE_TEMP_FILE, FS_EACH_LINE, FS_EXISTS,
+    FS_GLOB, FS_IS_DIR, FS_IS_FILE, FS_LIST_DIR, FS_MKDIR_ALL, FS_OPEN_APPEND, FS_OPEN_READ,
+    FS_OPEN_WRITE, FS_READ_LINES, FS_READ_TEXT, FS_READER_CLOSE, FS_READER_READ_CHUNK,
+    FS_READER_READ_LINE, FS_REMOVE, FS_RENAME, FS_SIZE, FS_TEMP_DIR, FS_WALK, FS_WRITE_ATOMIC,
+    FS_WRITE_TEXT, FS_WRITER_CLOSE, FS_WRITER_FLUSH, FS_WRITER_WRITE, FS_WRITER_WRITE_LINE,
+    FS_WRITER_WRITE_LINES, append_text, copy_file, create_temp_dir_checked,
+    create_temp_file_checked, glob_paths_checked, io_err_obj, list_dir, make_fs_error,
+    make_reader_handle, make_writer_handle, mkdir_all, open_buf_reader, open_buf_writer,
+    read_lines, read_text, reader_read_chunk, reader_read_line, remove_path, rename_path, size,
+    temp_dir_checked, walk_dir_checked, write_atomic, write_text,
 };
 use crate::vm::exec_cold::err_msg;
 use crate::vm::value::{ListStorage, Obj, SCHEMA_FS_READER, SCHEMA_FS_WRITER};
@@ -152,6 +154,28 @@ impl Vm {
                     None => Obj::Empty,
                 };
                 self.objs[o_base + a as usize] = res;
+            }
+            FS_GLOB => {
+                let pattern = self.extract_str(o_base, b, "fs.glob()")?;
+                self.objs[o_base + a as usize] =
+                    glob_paths_checked(pattern.as_str(), &self.host.permissions)
+                        .map_err(|e| err_msg(&e))?;
+            }
+            FS_TEMP_DIR => {
+                self.objs[o_base + a as usize] =
+                    temp_dir_checked(&self.host.permissions).map_err(|e| err_msg(&e))?;
+            }
+            FS_CREATE_TEMP_FILE => {
+                let prefix = self.extract_str(o_base, b, "fs.create_temp_file()")?;
+                self.objs[o_base + a as usize] =
+                    create_temp_file_checked(prefix.as_str(), &self.host.permissions)
+                        .map_err(|e| err_msg(&e))?;
+            }
+            FS_CREATE_TEMP_DIR => {
+                let prefix = self.extract_str(o_base, b, "fs.create_temp_dir()")?;
+                self.objs[o_base + a as usize] =
+                    create_temp_dir_checked(prefix.as_str(), &self.host.permissions)
+                        .map_err(|e| err_msg(&e))?;
             }
             _ => return Err(err_msg("Unknown FS unary sub-op")),
         }
@@ -341,6 +365,13 @@ impl Vm {
                 }
                 self.clear_obj_range(child_o, used_objs);
                 self.objs[o_base + a as usize] = Obj::boxed_int(count);
+            }
+            FS_WALK => {
+                let dir = self.extract_str(o_base, b, "fs.walk()")?;
+                let max_depth = self.scalars[s_base + c as usize] as i64;
+                self.objs[o_base + a as usize] =
+                    walk_dir_checked(dir.as_str(), max_depth, &self.host.permissions)
+                        .map_err(|e| err_msg(&e))?;
             }
             _ => return Err(err_msg("Unknown FS binary sub-op")),
         }

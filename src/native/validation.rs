@@ -29,6 +29,7 @@ pub enum ValOpKind {
     OneOf = 12,
     RangeInt = 13,
     RangeFloat = 14,
+    Regex = 15,
 }
 
 impl ValOpKind {
@@ -49,6 +50,7 @@ impl ValOpKind {
             12 => Some(Self::OneOf),
             13 => Some(Self::RangeInt),
             14 => Some(Self::RangeFloat),
+            15 => Some(Self::Regex),
             _ => None,
         }
     }
@@ -69,6 +71,10 @@ pub enum CompiledValidationRule {
     OneOf(Vec<String>),
     RangeInt(i64, i64),
     RangeFloat(f64, f64),
+    Regex {
+        pattern: String,
+        compiled: Arc<crate::native::regex::CompiledRegex>,
+    },
     UserFunc {
         func_name: String,
         func_id: u32,
@@ -470,6 +476,10 @@ impl Vm {
                     f64::from_bits(bounds.get_scalar(1)),
                 )
             }
+            ValOpKind::Regex => check_regex_obj(
+                &self.objs[o_base + a_reg as usize],
+                &self.objs[o_base + b_reg as usize],
+            ),
         };
         self.objs[o_base + dst_obj as usize] = out;
         Ok(())
@@ -734,6 +744,19 @@ impl Vm {
             },
             CompiledValidationRule::MinObj(b) => Ok(check_obj_len_bound(obj_val, *b, true)),
             CompiledValidationRule::MaxObj(b) => Ok(check_obj_len_bound(obj_val, *b, false)),
+            CompiledValidationRule::Regex { pattern, compiled } => match obj_val {
+                Obj::Str(s) => {
+                    if compiled.is_match(s.as_str()) {
+                        Ok(Obj::Empty)
+                    } else {
+                        Ok(make_issue(
+                            "regex",
+                            format!("Value does not match pattern '{}'", pattern),
+                        ))
+                    }
+                }
+                _ => Ok(make_issue("regex.type", "Expected String argument for regex validator")),
+            },
             CompiledValidationRule::UserFunc {
                 func_id,
                 extra_scalars,
@@ -796,6 +819,53 @@ impl Vm {
 }
 
 #[inline]
+pub fn check_regex_str(val: &str, pattern: &str) -> Obj {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static REGEX_CACHE: RefCell<Vec<(String, Arc<crate::native::regex::CompiledRegex>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    let cached: Result<Arc<crate::native::regex::CompiledRegex>, String> = REGEX_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if let Some(pos) = guard.iter().position(|(p, _)| p == pattern) {
+            if pos + 1 < guard.len() {
+                let entry = guard.remove(pos);
+                guard.push(entry);
+            }
+            return Ok(Arc::clone(&guard.last().unwrap().1));
+        }
+        let compiled = Arc::new(
+            crate::native::regex::compile_regex(pattern).map_err(|e| e.message)?,
+        );
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((pattern.to_string(), Arc::clone(&compiled)));
+        Ok(compiled)
+    });
+
+    match cached {
+        Ok(re) => {
+            if re.is_match(val) {
+                Obj::Empty
+            } else {
+                make_issue("regex", format!("Value does not match pattern '{}'", pattern))
+            }
+        }
+        Err(msg) => make_issue("regex.invalid", msg),
+    }
+}
+
+pub fn check_regex_obj(val: &Obj, pattern: &Obj) -> Obj {
+    match (val, pattern) {
+        (Obj::Str(s), Obj::Str(p)) => check_regex_str(s.as_str(), p.as_str()),
+        _ => make_issue("regex.type", "Expected String arguments for regex validator"),
+    }
+}
+
+#[inline]
 pub fn box_scalar_val(raw: u64, kind: u8) -> Obj {
     match kind {
         0 => Obj::boxed_int(raw as i64),
@@ -812,6 +882,7 @@ pub fn is_type_tag_match(obj: &Obj, expected_tag: u32) -> bool {
         crate::vm::value::SCHEMA_BYTES_TAG => matches!(obj, Obj::Bytes(_)),
         SCHEMA_LIST_TAG => matches!(obj, Obj::List(_)),
         SCHEMA_MAP_TAG => matches!(obj, Obj::Map(_)),
+        crate::vm::value::SCHEMA_REGEX => matches!(obj, Obj::Regex(_)),
         id => matches!(obj, Obj::Record(r) if r.schema_id == id),
     }
 }

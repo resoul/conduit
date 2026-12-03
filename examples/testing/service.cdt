@@ -1,0 +1,122 @@
+import * as cache from "cdt.cache"
+import * as chan from "cdt.chan"
+import * as http from "cdt.http"
+import * as regex from "cdt.regex"
+import * as validation from "cdt.validation"
+
+export const TEST_CACHE = "testing_example_state"
+
+export config ServiceConfig {
+    name: String @env("TESTING_SERVICE_NAME") @validation.not_empty = "orders"
+    port: Int @env("PORT") @validation.range(1024, 65535) = 8080
+}
+
+export struct Order {
+    code: String @validation.regex("^[A-Z]{2}-[0-9]{4}$")
+    customer_email: String @validation.email
+    amount_cents: Int @validation.range(1, 100000)
+}
+
+export struct OrderReply {
+    accepted: Bool
+    code: String
+    total_cents: Int
+}
+
+export struct ErrReply {
+    code: String
+}
+
+export func apply_discount(amount_cents: Int, percent: Int) -> Int {
+    if percent <= 0 {
+        return amount_cents
+    }
+    if percent >= 100 {
+        return 0
+    }
+    return amount_cents - (amount_cents * percent) / 100
+}
+
+export func mask_token(text: String) -> String | regex.RegexError {
+    re := regex.compile("tok_[A-Za-z0-9]+")?
+    return re.replace_all(text, "tok_***")
+}
+
+func read_form_user(req: http.Request) -> String | http.HttpError {
+    fields := req.form()?
+    return fields.get("user") ?? ""
+}
+
+func health_handler(_req: http.Request) -> http.Response {
+    return http.text("ok")
+}
+
+func create_order_handler(_req: http.Request, body: Order) -> http.Response {
+    total := apply_discount(body.amount_cents, 10)
+    return http.status_json(201, OrderReply(
+        accepted: true,
+        code: body.code,
+        total_cents: total,
+    ))
+}
+
+func session_handler(req: http.Request) -> http.Response {
+    var user = ""
+    switch read_form_user(req) {
+        case http.HttpError(e):
+            return http.status_json(400, ErrReply(code: e.message))
+        case String(v):
+            user = v
+    }
+    if user.trim().is_empty() {
+        return http.status_json(422, ErrReply(code: "missing_user"))
+    }
+    c := http.cookie("uid", user).path("/").max_age(3600).http_only(true)
+    resp := http.text("signed_in:{user}")
+    switch resp.set_cookie(c) {
+        case http.Response(r):
+            return r
+        case http.HttpError(e):
+            return http.status_json(500, ErrReply(code: e.message))
+    }
+}
+
+export router OrderApi "Order service API" {
+    get "/health" => health_handler
+    post "/orders" => create_order_handler
+    post "/session" => session_handler
+}
+
+export func build_order_router() -> http.Router {
+    return http.build<OrderApi>()
+}
+
+export worker DoubleWorker(n: Int, out: chan.Chan<Int>) concurrency 2 {
+    out.send(n * 2)
+}
+
+export func append_step(step: String) -> Void {
+    state := cache.open(TEST_CACHE)
+    prev := state.get("steps") ?? ""
+    var next = step
+    if prev != "" {
+        next = "{prev},{step}"
+    }
+    _s := state.set("steps", next)
+}
+
+export func init_hook() -> Void {
+    append_step("init")
+}
+
+export func ready_hook() -> Void {
+    append_step("ready")
+}
+
+export func flush_hook() -> Void {
+    append_step("flush")
+}
+
+export func cleanup_hook() -> Void {
+    append_step("cleanup")
+}

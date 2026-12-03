@@ -1,39 +1,16 @@
 import * as chan from "cdt.chan"
-import * as crypto from "cdt.crypto"
 import * as env from "cdt.env"
 import * as lock from "cdt.lock"
 import * as redis from "cdt.redis"
 import * as time from "cdt.time"
 import * as validation from "cdt.validation"
+import { Job, JobPayload, describe_payload, make_job } from "./jobs"
 
-export struct Job {
-    id: String @validation.uuid
-    kind: String @validation.one_of("email", "webhook", "report")
-    created_at: String @validation.not_empty
-}
-
-export enum JobPayload {
-    SendEmail(to: String, subject: String),
-    Webhook(url: String, retries: Int = 3),
-    Heartbeat
-}
-
-export func describe_payload(p: JobPayload) -> String {
-    switch p {
-        case JobPayload.SendEmail(to, subject):
-            return "email->{to}:{subject}"
-        case JobPayload.Webhook(url, retries):
-            return "webhook->{url}(retries={retries})"
-        case JobPayload.Heartbeat:
-            return "heartbeat"
-    }
-}
-
-export worker PayloadWorker(p: JobPayload, results: chan.Chan<String>) {
+worker PayloadWorker(p: JobPayload, results: chan.Chan<String>) {
     results.send(describe_payload(p))
 }
 
-export func run_payload_workers(payloads: [JobPayload]) -> [String] {
+func run_payload_workers(payloads: [JobPayload]) -> [String] {
     jobs := chan.open<JobPayload>(8)
     results := chan.open<String>(8)
 
@@ -54,13 +31,6 @@ export func run_payload_workers(payloads: [JobPayload]) -> [String] {
     return out
 }
 
-export func make_job(kind: String) -> Job | time.TimeError | validation.ValidationError {
-    now := time.now()?
-    ts := now.to_iso()?
-    raw := Job(id: crypto.uuid_v4(), kind: kind, created_at: ts)
-    return validation.check(raw)?
-}
-
 func enqueue_job(r: redis.Client, job: Job) -> Int | redis.RedisError {
     _qlen := r.rpush("jobs:queue", job.id)?
     _added := r.sadd("jobs:kinds", job.kind)?
@@ -69,32 +39,29 @@ func enqueue_job(r: redis.Client, job: Job) -> Int | redis.RedisError {
     return queued.len()
 }
 
-export func main() -> Void | redis.RedisError | lock.LockError | time.TimeError | validation.ValidationError {
+func main() -> Void | redis.RedisError | lock.LockError | time.TimeError | validation.ValidationError {
     url := env.get("REDIS_URL") ?? "redis://:conduit_redis_secret@127.0.0.1:16379/0"
     r := redis.connect(url)?
     defer r.close()
     pong := r.ping()?
     print("Redis connected: {pong}")
 
-    job := make_job("email")?
+    job := make_job("email", "billing-batch")?
     r.set_json("job:latest", job, 300)?
     loaded := r.get_json<Job>("job:latest")?
     switch loaded {
         case Job(j):
-            print("Stored JSON job id={j.id} kind={j.kind}")
+            print("Stored JSON job id={j.id} kind={j.kind} tag={j.tag}")
         case Nil:
             print("Job not found")
     }
 
-    // Queue + Set + Hash helpers under in-process mutex
     q_count := lock.with("worker:enqueue", () => enqueue_job(r, job))?
     print("Queue length: {q_count}")
 
-    // Re-entrant distributed lock (Lua-verified unlock)
     processed := r.with_lock("lock:worker:batch", 5000, () => r.incr("jobs:processed"))?
     print("Processed batch counter under distributed lock: {processed}")
 
-    // Manual distributed lock + extend + unlock
     switch r.lock("lock:worker:manual", 3000) {
         case redis.Lock(lk):
             _ext := lk.extend(6000)?

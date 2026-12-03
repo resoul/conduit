@@ -1601,4 +1601,116 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn sandbox_blocks_dotenv_glob_walk_and_temp_utilities_until_allowed() {
+        let root = unique_temp_dir("fs_env_sandbox");
+        let work = root.join("work");
+        let secret = root.join("secret");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        let work_env = work.join(".env");
+        let secret_env = secret.join(".env");
+        std::fs::write(&work_env, "CDT_SANDBOX_ENV=ok\n").unwrap();
+        std::fs::write(&secret_env, "CDT_SANDBOX_SECRET=no\n").unwrap();
+        std::fs::write(work.join("a.txt"), "1").unwrap();
+
+        let src = r#"
+            import * as env from "cdt.env"
+            import * as fs from "cdt.fs"
+
+            export func run_dotenv(p: String) -> String | env.EnvError {
+                m := env.load_dotenv(p, false)?
+                return m.get("CDT_SANDBOX_ENV") ?? "missing"
+            }
+
+            export func run_glob(pat: String) -> Int | fs.FsError {
+                items := fs.glob(pat)?
+                return items.len()
+            }
+
+            export func run_walk(dir: String) -> Int | fs.FsError {
+                items := fs.walk(dir, 1)?
+                return items.len()
+            }
+
+            export func run_temp_file() -> String | fs.FsError {
+                return fs.create_temp_file("cdt_sb_")
+            }
+
+            export func run_temp_dir() -> String | fs.FsError {
+                return fs.create_temp_dir("cdt_sbd_")
+            }
+
+            export func run_temp_dir_lookup() -> String {
+                return fs.temp_dir()
+            }
+        "#;
+        let module = crate::frontend::compile_source(src).expect("compile sandbox env/fs");
+
+        // Denied sandbox blocks dotenv, glob, walk, temp_dir, create_temp_file, create_temp_dir.
+        let mut denied_vm = crate::vm::Vm::with_permissions(
+            build_from_flags(&["--sandbox"]).unwrap(),
+        );
+        for (fname, arg) in [
+            ("run_dotenv", Obj::str(work_env.to_string_lossy().as_ref())),
+            ("run_glob", Obj::str(format!("{}/*.txt", work.display()))),
+            ("run_walk", Obj::str(work.to_string_lossy().as_ref())),
+        ] {
+            let fid = module.func_id(fname).unwrap();
+            let err = denied_vm.call(&module, fid, &[], &[arg]).unwrap_err();
+            assert!(err.message.contains("Permission denied"), "{fname}: {}", err.message);
+        }
+        for fname in ["run_temp_file", "run_temp_dir", "run_temp_dir_lookup"] {
+            let fid = module.func_id(fname).unwrap();
+            let err = denied_vm.call(&module, fid, &[], &[]).unwrap_err();
+            assert!(err.message.contains("Permission denied"), "{fname}: {}", err.message);
+        }
+
+        // Scoped permissions allow work/ & temp_dir(), while still blocking secret/.
+        let tmp_base = std::env::temp_dir();
+        let scoped = build_from_flags(&[
+            &format!("--allow-read={}", work.display()),
+            &format!("--allow-read={}", tmp_base.display()),
+            &format!("--allow-write={}", tmp_base.display()),
+            &format!("--deny-read={}", secret.display()),
+        ])
+        .unwrap();
+        let mut ok_vm = crate::vm::Vm::with_permissions(scoped);
+
+        let f_dotenv = module.func_id("run_dotenv").unwrap();
+        assert_eq!(
+            ok_vm.call(&module, f_dotenv, &[], &[Obj::str(work_env.to_string_lossy().as_ref())]).unwrap(),
+            crate::vm::ExecResult::Obj(Obj::str("ok"))
+        );
+        assert!(
+            ok_vm.call(&module, f_dotenv, &[], &[Obj::str(secret_env.to_string_lossy().as_ref())]).is_err()
+        );
+
+        let f_glob = module.func_id("run_glob").unwrap();
+        assert_eq!(
+            ok_vm.call(&module, f_glob, &[], &[Obj::str(format!("{}/*.txt", work.display()))]).unwrap(),
+            crate::vm::ExecResult::Obj(Obj::boxed_int(1))
+        );
+        let f_walk = module.func_id("run_walk").unwrap();
+        assert_eq!(
+            ok_vm.call(&module, f_walk, &[], &[Obj::str(work.to_string_lossy().as_ref())]).unwrap(),
+            crate::vm::ExecResult::Obj(Obj::boxed_int(2))
+        );
+
+        let f_tf = module.func_id("run_temp_file").unwrap();
+        let crate::vm::ExecResult::Obj(Obj::Str(tf_path)) = ok_vm.call(&module, f_tf, &[], &[]).unwrap() else {
+            panic!("expected created temp file path");
+        };
+        assert!(std::path::Path::new(tf_path.as_str()).is_file());
+        let _ = std::fs::remove_file(tf_path.as_str());
+
+        let f_td = module.func_id("run_temp_dir").unwrap();
+        let crate::vm::ExecResult::Obj(Obj::Str(td_path)) = ok_vm.call(&module, f_td, &[], &[]).unwrap() else {
+            panic!("expected created temp dir path");
+        };
+        assert!(std::path::Path::new(td_path.as_str()).is_dir());
+        let _ = std::fs::remove_dir_all(td_path.as_str());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

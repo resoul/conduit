@@ -23,6 +23,11 @@ use crate::native::log::{
     set_log_level,
 };
 use crate::native::math::eval_math_op;
+use crate::native::regex::{
+    REGEX_CAPTURES, REGEX_COMPILE, REGEX_FIND, REGEX_FIND_ALL, REGEX_IS_MATCH, REGEX_REPLACE,
+    REGEX_REPLACE_ALL, REGEX_SPLIT, compile_regex_obj, regex_captures_obj, regex_find_all_obj,
+    regex_find_obj, regex_split_obj,
+};
 use crate::native::url::{
     URL_DECODE, URL_DECODE_QUERY, URL_ENCODE, URL_ENCODE_QUERY, URL_PARSE, decode_query_str,
     encode_query_map, percent_decode, percent_encode, url_parse,
@@ -431,6 +436,67 @@ impl Vm {
                 self.objs[o_base + a as usize] = Obj::str(get_log_level());
             }
             _ => return Err(err_msg("Unknown log sub-op")),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exec_regex_op(
+        &mut self,
+        s_base: usize,
+        o_base: usize,
+        aux: u8,
+        a: u16,
+        b: u16,
+        c: u16,
+    ) -> Result<(), RuntimeError> {
+        if aux == REGEX_COMPILE {
+            let pat = self.sys_str(o_base, b, "regex.compile()")?;
+            self.objs[o_base + a as usize] = compile_regex_obj(pat.as_str());
+            return Ok(());
+        }
+        let re = match &self.objs[o_base + b as usize] {
+            Obj::Regex(r) => Arc::clone(r),
+            _ => return Err(err_msg("Expected cdt.regex.Regex handle")),
+        };
+        match aux {
+            REGEX_IS_MATCH => {
+                let text = self.sys_str(o_base, c, "Regex.is_match()")?;
+                self.scalars[s_base + a as usize] = u64::from(re.is_match(text.as_str()));
+            }
+            REGEX_FIND => {
+                let text = self.sys_str(o_base, c, "Regex.find()")?;
+                self.objs[o_base + a as usize] = regex_find_obj(&re, text.as_str());
+            }
+            REGEX_FIND_ALL => {
+                let text = self.sys_str(o_base, c, "Regex.find_all()")?;
+                self.objs[o_base + a as usize] = regex_find_all_obj(&re, text.as_str());
+            }
+            REGEX_CAPTURES => {
+                let text = self.sys_str(o_base, c, "Regex.captures()")?;
+                self.objs[o_base + a as usize] = regex_captures_obj(&re, text.as_str());
+            }
+            REGEX_REPLACE | REGEX_REPLACE_ALL => {
+                let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
+                    return Err(err_msg("Expected packed Regex.replace() arguments"));
+                };
+                let Obj::Str(text) = packed.get_obj(0) else {
+                    return Err(err_msg("Expected String text in Regex.replace()"));
+                };
+                let Obj::Str(rep) = packed.get_obj(1) else {
+                    return Err(err_msg("Expected String replacement in Regex.replace()"));
+                };
+                let out = if aux == REGEX_REPLACE {
+                    re.replace(text.as_str(), rep.as_str())
+                } else {
+                    re.replace_all(text.as_str(), rep.as_str())
+                };
+                self.objs[o_base + a as usize] = Obj::str(out);
+            }
+            REGEX_SPLIT => {
+                let text = self.sys_str(o_base, c, "Regex.split()")?;
+                self.objs[o_base + a as usize] = regex_split_obj(&re, text.as_str());
+            }
+            _ => return Err(err_msg("Unknown regex sub-op")),
         }
         Ok(())
     }

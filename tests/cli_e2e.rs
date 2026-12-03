@@ -331,7 +331,7 @@ fn cli_check_pretty_multi_error_and_imported_file_diagnostics() {
 
 #[test]
 fn auth_api_serve_requires_a_strong_configured_jwt_secret() {
-    let main = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/auth_api/main.cdt");
+    let main = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/web_app/main.cdt");
     for secret in [None, Some(""), Some("short")] {
         let mut cmd = Command::new(conduit_bin());
         cmd.arg("run").arg(&main).args(["--", "serve"])
@@ -354,8 +354,8 @@ fn auth_api_serve_requires_a_strong_configured_jwt_secret() {
 #[test]
 fn cli_routes_and_openapi_commands() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let auth_main = manifest_dir.join("examples/auth_api/main.cdt");
-    let cli_http_main = manifest_dir.join("examples/cli_http/main.cdt");
+    let auth_main = manifest_dir.join("examples/web_app/main.cdt");
+    let cli_http_main = manifest_dir.join("examples/cli_tool/main.cdt");
 
     let routes_auth = Command::new(conduit_bin())
         .args(["routes", auth_main.to_str().unwrap()])

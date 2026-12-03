@@ -27,6 +27,7 @@
 - [cdt.cli](library/cli.md)
 - [cdt.fs: reading and buffered writing](library/fs.md)
 - [cdt.path](library/path.md)
+- [cdt.regex](library/regex.md)
 - [cdt.process](library/process.md)
 - [cdt.crypto](library/crypto.md)
 - [cdt.url](library/url.md)

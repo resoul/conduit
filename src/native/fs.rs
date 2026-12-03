@@ -1,8 +1,11 @@
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::vm::Permissions;
 
 use crate::vm::value::{
     ListStorage, Obj, SCHEMA_FS_ERROR, SCHEMA_FS_READER, SCHEMA_FS_WRITER, StructData,
@@ -28,6 +31,10 @@ pub const FS_READER_READ_LINE: u8 = 12;
 pub const FS_READER_CLOSE: u8 = 13;
 pub const FS_WRITER_FLUSH: u8 = 14;
 pub const FS_WRITER_CLOSE: u8 = 15;
+pub const FS_GLOB: u8 = 16;
+pub const FS_TEMP_DIR: u8 = 17;
+pub const FS_CREATE_TEMP_FILE: u8 = 18;
+pub const FS_CREATE_TEMP_DIR: u8 = 19;
 
 // EXT_FS_BINARY aux codes
 pub const FS_WRITE_TEXT: u8 = 0;
@@ -40,6 +47,7 @@ pub const FS_WRITER_WRITE_LINE: u8 = 6;
 pub const FS_READER_READ_CHUNK: u8 = 7;
 pub const FS_EACH_LINE: u8 = 8;
 pub const FS_WRITER_WRITE_LINES: u8 = 9;
+pub const FS_WALK: u8 = 10;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -358,6 +366,417 @@ pub fn reader_read_chunk(reader: &mut BufReader<File>, max_bytes: usize) -> Obj 
     }
 }
 
+const MAX_WALK_DEPTH: usize = 256;
+
+#[cfg(unix)]
+type DirKey = (u64, u64);
+#[cfg(not(unix))]
+type DirKey = PathBuf;
+
+fn dir_key_for_meta(path: &Path, meta: &fs::Metadata) -> Option<DirKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        fs::canonicalize(path).ok()
+    }
+}
+
+#[allow(clippy::clone_on_copy)]
+fn enter_visited_dir(
+    visited: &mut HashSet<DirKey>,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Option<DirKey> {
+    let key = dir_key_for_meta(path, meta)?;
+    if visited.insert(key.clone()) {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn match_glob_segment(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn sorted_dir_entries(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        out.push((name, entry.path()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn format_rel_path(path: &Path, strip_dot: bool) -> String {
+    let raw = path.to_string_lossy();
+    if strip_dot
+        && let Some(stripped) = raw.strip_prefix("./").or_else(|| raw.strip_prefix(".\\"))
+    {
+        return stripped.to_string();
+    }
+    raw.into_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_glob_rec(
+    cur_dir: &Path,
+    pat_segs: &[String],
+    seg_idx: usize,
+    strip_dot: bool,
+    depth: usize,
+    visited: &mut HashSet<DirKey>,
+    out: &mut BTreeSet<String>,
+    permissions: &Permissions,
+) -> Result<(), Result<Obj, String>> {
+    if seg_idx >= pat_segs.len() {
+        return Ok(());
+    }
+    if depth > MAX_WALK_DEPTH {
+        return Ok(());
+    }
+    let cur_str = cur_dir.to_string_lossy();
+    permissions.check_read(cur_str.as_ref()).map_err(Err)?;
+
+    if pat_segs[seg_idx] == "**" {
+        if seg_idx + 1 < pat_segs.len() {
+            walk_glob_rec(
+                cur_dir,
+                pat_segs,
+                seg_idx + 1,
+                strip_dot,
+                depth,
+                visited,
+                out,
+                permissions,
+            )?;
+        }
+        let Ok(entries) = sorted_dir_entries(cur_dir) else {
+            return Ok(());
+        };
+        for (_name, path) in entries {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if seg_idx + 1 == pat_segs.len() {
+                    let s = format_rel_path(&path, strip_dot);
+                    permissions.check_read(&s).map_err(Err)?;
+                    out.insert(s);
+                }
+                if let Some(key) = enter_visited_dir(visited, &path, &meta) {
+                    walk_glob_rec(
+                        &path,
+                        pat_segs,
+                        seg_idx,
+                        strip_dot,
+                        depth + 1,
+                        visited,
+                        out,
+                        permissions,
+                    )?;
+                    visited.remove(&key);
+                }
+            } else if seg_idx + 1 == pat_segs.len() {
+                let s = format_rel_path(&path, strip_dot);
+                permissions.check_read(&s).map_err(Err)?;
+                out.insert(s);
+            }
+        }
+        return Ok(());
+    }
+
+    let Ok(entries) = sorted_dir_entries(cur_dir) else {
+        return Ok(());
+    };
+    let pat_seg = &pat_segs[seg_idx];
+    for (name, path) in entries {
+        if !match_glob_segment(pat_seg, &name) {
+            continue;
+        }
+        if seg_idx + 1 == pat_segs.len() {
+            if fs::symlink_metadata(&path).is_ok() {
+                let s = format_rel_path(&path, strip_dot);
+                permissions.check_read(&s).map_err(Err)?;
+                out.insert(s);
+            }
+        } else if let Ok(meta) = fs::metadata(&path)
+            && meta.is_dir()
+            && let Some(key) = enter_visited_dir(visited, &path, &meta)
+        {
+            walk_glob_rec(
+                &path,
+                pat_segs,
+                seg_idx + 1,
+                strip_dot,
+                depth + 1,
+                visited,
+                out,
+                permissions,
+            )?;
+            visited.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+/// Expands `*`, `**`, and `?` file glob patterns deterministically while guarding permissions and symlink cycles.
+pub fn glob_paths_checked(pattern: &str, permissions: &Permissions) -> Result<Obj, String> {
+    if pattern.is_empty() || pattern.contains('\0') {
+        return Ok(make_fs_error("invalid_input", pattern, "Invalid glob pattern"));
+    }
+    let normalized = pattern.replace('\\', "/");
+    let has_leading_slash = normalized.starts_with('/');
+    let had_dot_prefix = normalized.starts_with("./");
+    let raw_parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_parts.is_empty() {
+        permissions.check_read(pattern)?;
+        return Ok(Obj::List(ListStorage::Obj(Arc::new(Vec::new()))));
+    }
+
+    let first_wild = raw_parts
+        .iter()
+        .position(|s| s.contains('*') || s.contains('?'))
+        .unwrap_or(raw_parts.len());
+
+    let mut base_dir = PathBuf::new();
+    if has_leading_slash {
+        base_dir.push("/");
+    }
+    for part in &raw_parts[..first_wild] {
+        base_dir.push(part);
+    }
+    let strip_dot = if first_wild == 0 && !has_leading_slash {
+        base_dir.push(".");
+        !had_dot_prefix
+    } else {
+        false
+    };
+
+    let base_str = base_dir.to_string_lossy().into_owned();
+    permissions.check_read(&base_str)?;
+
+    if first_wild == raw_parts.len() {
+        let mut items = Vec::new();
+        if fs::symlink_metadata(&base_dir).is_ok() {
+            items.push(Obj::str(pattern));
+        }
+        return Ok(Obj::List(ListStorage::Obj(Arc::new(items))));
+    }
+
+    let Ok(base_meta) = fs::metadata(&base_dir) else {
+        return Ok(Obj::List(ListStorage::Obj(Arc::new(Vec::new()))));
+    };
+    if !base_meta.is_dir() {
+        return Ok(Obj::List(ListStorage::Obj(Arc::new(Vec::new()))));
+    }
+
+    let pat_segs: Vec<String> = raw_parts[first_wild..]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut visited = HashSet::new();
+    if let Some(k) = dir_key_for_meta(&base_dir, &base_meta) {
+        visited.insert(k);
+    }
+    let mut matches = BTreeSet::new();
+    if let Err(res) = walk_glob_rec(
+        &base_dir,
+        &pat_segs,
+        0,
+        strip_dot,
+        0,
+        &mut visited,
+        &mut matches,
+        permissions,
+    ) {
+        return res;
+    }
+
+    let objs: Vec<Obj> = matches.into_iter().map(Obj::str).collect();
+    Ok(Obj::List(ListStorage::Obj(Arc::new(objs))))
+}
+
+fn walk_dir_rec(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<DirKey>,
+    out: &mut Vec<Obj>,
+    permissions: &Permissions,
+) -> Result<(), Result<Obj, String>> {
+    if depth >= max_depth {
+        return Ok(());
+    }
+    let dir_str = dir.to_string_lossy();
+    permissions.check_read(dir_str.as_ref()).map_err(Err)?;
+    let entries = sorted_dir_entries(dir).map_err(|e| Ok(io_err_obj(dir_str.as_ref(), &e)))?;
+    for (_name, path) in entries {
+        let p_str = path.to_string_lossy().into_owned();
+        permissions.check_read(&p_str).map_err(Err)?;
+        out.push(Obj::str(&p_str));
+        if depth + 1 < max_depth
+            && let Ok(meta) = fs::metadata(&path)
+            && meta.is_dir()
+            && let Some(key) = enter_visited_dir(visited, &path, &meta)
+        {
+            walk_dir_rec(&path, depth + 1, max_depth, visited, out, permissions)?;
+            visited.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+/// Recursively lists entries under `dir` in sorted deterministic order up to `max_depth` (`< 0` = unbounded up to 256).
+pub fn walk_dir_checked(
+    dir: &str,
+    max_depth: i64,
+    permissions: &Permissions,
+) -> Result<Obj, String> {
+    permissions.check_read(dir)?;
+    let root = Path::new(dir);
+    let meta = match fs::metadata(root) {
+        Ok(m) => m,
+        Err(e) => return Ok(io_err_obj(dir, &e)),
+    };
+    if !meta.is_dir() {
+        return Ok(make_fs_error("invalid_input", dir, "Path is not a directory"));
+    }
+    if max_depth == 0 {
+        return Ok(Obj::List(ListStorage::Obj(Arc::new(Vec::new()))));
+    }
+    let limit = if max_depth < 0 {
+        MAX_WALK_DEPTH
+    } else {
+        (max_depth as usize).min(MAX_WALK_DEPTH)
+    };
+    let mut visited = HashSet::new();
+    if let Some(k) = dir_key_for_meta(root, &meta) {
+        visited.insert(k);
+    }
+    let mut out = Vec::new();
+    match walk_dir_rec(root, 0, limit, &mut visited, &mut out, permissions) {
+        Ok(()) => Ok(Obj::List(ListStorage::Obj(Arc::new(out)))),
+        Err(res) => res,
+    }
+}
+
+/// Returns the OS temporary directory path after verifying read permission.
+pub fn temp_dir_checked(permissions: &Permissions) -> Result<Obj, String> {
+    let dir = std::env::temp_dir();
+    let s = dir.to_string_lossy().into_owned();
+    permissions.check_read(&s)?;
+    Ok(Obj::str(s))
+}
+
+fn validate_temp_prefix(prefix: &str) -> Result<(), Obj> {
+    if prefix.contains(['/', '\\', '\0']) || prefix.contains("..") {
+        return Err(make_fs_error(
+            "invalid_input",
+            prefix,
+            "Temporary name prefix cannot contain path separators or '..'",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically creates a unique temporary file in `std::env::temp_dir()` after verifying write permission.
+pub fn create_temp_file_checked(prefix: &str, permissions: &Permissions) -> Result<Obj, String> {
+    if let Err(err) = validate_temp_prefix(prefix) {
+        return Ok(err);
+    }
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{}{}_{}.tmp", prefix, pid, seq));
+        let cand_str = candidate.to_string_lossy().into_owned();
+        permissions.check_write(&cand_str)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(_) => return Ok(Obj::str(cand_str)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Ok(io_err_obj(&cand_str, &e)),
+        }
+    }
+    Ok(make_fs_error(
+        "already_exists",
+        &base.to_string_lossy(),
+        "Failed to allocate unique temporary file",
+    ))
+}
+
+/// Atomically creates a unique temporary directory in `std::env::temp_dir()` after verifying write permission.
+pub fn create_temp_dir_checked(prefix: &str, permissions: &Permissions) -> Result<Obj, String> {
+    if let Err(err) = validate_temp_prefix(prefix) {
+        return Ok(err);
+    }
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{}{}_{}", prefix, pid, seq));
+        let cand_str = candidate.to_string_lossy().into_owned();
+        permissions.check_write(&cand_str)?;
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                }
+                return Ok(Obj::str(cand_str));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Ok(io_err_obj(&cand_str, &e)),
+        }
+    }
+    Ok(make_fs_error(
+        "already_exists",
+        &base.to_string_lossy(),
+        "Failed to allocate unique temporary directory",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +822,59 @@ mod tests {
         assert!(matches!(error, Obj::Record(ref rec)
             if rec.schema_id == SCHEMA_FS_ERROR && rec.get_obj(0) == &Obj::str("invalid_input")));
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn glob_walk_and_temp_utilities_handle_cycles_and_depth() {
+        let perms = Permissions::allow_all();
+        let Obj::Str(root_s) = create_temp_dir_checked("cdt_fs_u_", &perms).unwrap() else {
+            panic!("expected temp dir");
+        };
+        let root = PathBuf::from(root_s.as_str());
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("top.cdt"), "1").unwrap();
+        fs::write(root.join("a/one.cdt"), "2").unwrap();
+        fs::write(root.join("a/b/two.cdt"), "3").unwrap();
+        fs::write(root.join("a/b/skip.txt"), "4").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&root, root.join("a/loop_root"));
+        }
+
+        let pat = format!("{}/**/*.cdt", root.display());
+        let Obj::List(ListStorage::Obj(matched)) = glob_paths_checked(&pat, &perms).unwrap() else {
+            panic!("expected glob list");
+        };
+        let names: Vec<&str> = matched
+            .iter()
+            .filter_map(|o| match o {
+                Obj::Str(s) => Path::new(s.as_str()).file_name()?.to_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["two.cdt", "one.cdt", "top.cdt"]);
+
+        let Obj::List(ListStorage::Obj(walk_1)) = walk_dir_checked(root.to_str().unwrap(), 1, &perms).unwrap() else {
+            panic!("expected walk list");
+        };
+        assert_eq!(walk_1.len(), 2); // `a` and `top.cdt`
+
+        let Obj::List(ListStorage::Obj(walk_all)) = walk_dir_checked(root.to_str().unwrap(), -1, &perms).unwrap() else {
+            panic!("expected walk list");
+        };
+        assert!(walk_all.len() >= 5);
+
+        let Obj::Str(td) = temp_dir_checked(&perms).unwrap() else {
+            panic!("expected temp_dir");
+        };
+        assert!(!td.is_empty());
+
+        let Obj::Str(tf) = create_temp_file_checked("cdt_tmp_", &perms).unwrap() else {
+            panic!("expected temp file");
+        };
+        assert!(Path::new(tf.as_str()).is_file());
+        fs::remove_file(tf.as_str()).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

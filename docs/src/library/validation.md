@@ -144,6 +144,9 @@ Output:
 #### `uuid(value: String) -> Void | validation.Issue`
 - Validates canonical 36-character UUID format (`8-4-4-4-12` ASCII hex). Usable as `@validation.uuid`.
 
+#### `regex(value: String, pattern: String) -> Void | validation.Issue`
+- Validates `value` against a linear-time `cdt.regex` pattern (`issue.code == "regex"`). Supports compile-time checked `@validation.regex("...")` annotations on `String` fields and exports JSON Schema `"pattern"` in `conduit openapi`.
+
 #### `check(value: T) -> T | validation.ValidationError`
 - Performs explicit recursive validation of a value against all declared field annotations.
 

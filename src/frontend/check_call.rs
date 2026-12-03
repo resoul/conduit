@@ -87,6 +87,7 @@ impl<'a> Checker<'a> {
             "cdt.cli" => self.check_cli_call(sym, type_args, args, named_args),
             "cdt.fs" => self.check_fs_call(sym, type_args, args, named_args),
             "cdt.path" => self.check_path_call(sym, type_args, args, named_args),
+            "cdt.regex" => self.check_regex_call(sym, type_args, args, named_args),
             "cdt.process" => self.check_process_call(sym, type_args, args, named_args),
             "cdt.crypto" => self.check_crypto_call(sym, type_args, args, named_args),
             "cdt.url" => self.check_url_call(sym, type_args, args, named_args),

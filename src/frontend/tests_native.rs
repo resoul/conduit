@@ -4708,3 +4708,191 @@ fn cdt_http_cookies_forms_multipart_and_bundle_e2e() {
     assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
     assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
 }
+
+#[test]
+fn cdt_regex_validation_and_bundle_e2e() {
+    let src = r##"
+        import * as regex from "cdt.regex"
+        import * as validation from "cdt.validation"
+        import * as http from "cdt.http"
+
+        struct Signup {
+            slug: String @validation.regex("^[a-z0-9-]{3,16}$")
+        }
+
+        func signup(req: http.Request, body: Signup) -> http.Response {
+            return http.text(body.slug)
+        }
+
+        router Api {
+            post "/signup" => signup
+        }
+
+        export func run_regex() -> String | regex.RegexError | IndexError {
+            var bad_err = ""
+            switch regex.compile("[unclosed") {
+                case regex.Regex(_r):
+                    bad_err = "unexpected_ok"
+                case regex.RegexError(e):
+                    bad_err = e.kind
+            }
+
+            re := regex.compile("^(\\w+):(\\d+)$")?
+            is_m := re.is_match("item:42")
+            not_m := re.is_match("bad")
+
+            digits := regex.compile("\\d+")?
+            var found = "none"
+            switch digits.find("a12b34") {
+                case regex.Match(m):
+                    found = "{m.text}:{m.start}:{m.end}"
+                case nil:
+                    found = "nil"
+            }
+            all_count := digits.find_all("a12b34c5").len()
+
+            caps := re.captures("key:99") ?? [String?]()
+            c0 := (caps[0]?) ?? "none"
+            c1 := (caps[1]?) ?? "none"
+            c2 := (caps[2]?) ?? "none"
+            caps_str := "{c0}|{c1}|{c2}"
+
+            rep1 := digits.replace("x1y22z", "#")
+            rep_all := digits.replace_all("x1y22z", "#")
+            sep := regex.compile("\\s*,\\s*")?
+            parts_len := sep.split("a , b, c").len()
+
+            val_ok := validation.check(Signup(slug: "user-01"))
+            var val_ok_tag = "err"
+            switch val_ok {
+                case Signup(_s):
+                    val_ok_tag = "ok"
+                case validation.ValidationError(_e):
+                    val_ok_tag = "fail"
+            }
+            var val_bad_code = "none"
+            switch validation.check(Signup(slug: "BAD!")) {
+                case Signup(_s):
+                    val_bad_code = "ok"
+                case validation.ValidationError(e):
+                    switch e.issues[0] {
+                        case validation.Violation(v):
+                            val_bad_code = v.code
+                        case IndexError(_ie):
+                            val_bad_code = "idx"
+                    }
+            }
+            var direct_code = "none"
+            switch validation.regex("BAD", "^[a-z]+$") {
+                case validation.Issue(iss):
+                    direct_code = iss.code
+                case _:
+                    direct_code = "ok"
+            }
+
+            return "{bad_err}|{is_m}:{not_m}|{found}:{all_count}|{caps_str}|{rep1}|{rep_all}|{parts_len}|{val_ok_tag}:{val_bad_code}:{direct_code}"
+        }
+    "##;
+
+    let (prog, checked) = crate::frontend::check_source(src).expect("check regex program");
+    let openapi = crate::openapi::generate_openapi_json(
+        &prog,
+        &checked,
+        "Regex API",
+        "0.3.7",
+        None,
+        None,
+    )
+    .expect("generate OpenAPI JSON");
+    assert!(
+        openapi.contains(r#""pattern": "^[a-z0-9-]{3,16}$""#),
+        "Expected regex pattern in OpenAPI schema: {openapi}"
+    );
+
+    let module = crate::ir::lower::compile_program(&prog, &checked).expect("compile regex program");
+    module.validate().unwrap();
+    let fid = module.func_id("run_regex").unwrap();
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    let expected = Obj::str(
+        "syntax_error|true:false|12:1:3:3|key:99|key|99|x#y22z|x#y#z|3|ok:regex:regex",
+    );
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    // Invalid regex in @validation.regex is rejected at compile time.
+    let bad_attr = r#"
+        import * as validation from "cdt.validation"
+        struct Bad { x: String @validation.regex("[abc") }
+        func main() -> Void {}
+    "#;
+    assert!(crate::frontend::compile_source(bad_attr).is_err());
+}
+
+#[test]
+fn cdt_env_dotenv_and_fs_utils_e2e() {
+    let base = std::env::temp_dir().join(format!("conduit_env_fs_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("sub")).unwrap();
+    let env_file = base.join("app.env");
+    std::fs::write(
+        &env_file,
+        "# comment\nexport E2E_DOTENV_A=\"alpha\\nbeta\"\nE2E_DOTENV_B='raw#1'\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("top.cdt"), "a").unwrap();
+    std::fs::write(base.join("sub/nested.cdt"), "b").unwrap();
+    std::fs::write(base.join("sub/skip.txt"), "c").unwrap();
+
+    let env_path = env_file.to_string_lossy().replace('\\', "\\\\");
+    let glob_pat = format!("{}/**/*.cdt", base.to_string_lossy()).replace('\\', "\\\\");
+    let walk_dir = base.to_string_lossy().replace('\\', "\\\\");
+
+    let src = format!(
+        r#"
+        import * as env from "cdt.env"
+        import * as fs from "cdt.fs"
+
+        export func run_utils() -> String | env.EnvError | fs.FsError {{
+            loaded := env.load_dotenv("{env_path}", true)?
+            a_len := (loaded.get("E2E_DOTENV_A") ?? "").len()
+            b_val := env.require("E2E_DOTENV_B")?
+
+            globs := fs.glob("{glob_pat}")?
+            glob_len := globs.len()
+            w1 := fs.walk("{walk_dir}", 1)?
+            w1_len := w1.len()
+            wall := fs.walk("{walk_dir}")?
+            wall_len := wall.len()
+
+            td := fs.temp_dir()
+            tf := fs.create_temp_file("cdt_e2e_")?
+            tdir := fs.create_temp_dir("cdt_e2ed_")?
+            tf_ok := fs.is_file(tf)
+            tdir_ok := fs.is_dir(tdir)
+            _r1 := fs.remove(tf)
+            _r2 := fs.remove(tdir)
+            td_nonempty := td.len() > 0
+
+            return "{{a_len}}:{{b_val}}|{{glob_len}}:{{w1_len}}:{{wall_len}}|{{td_nonempty}}:{{tf_ok}}:{{tdir_ok}}"
+        }}
+        "#
+    );
+
+    let module = crate::frontend::compile_source(&src).expect("compile env dotenv + fs utils");
+    let fid = module.func_id("run_utils").unwrap();
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    // W1 has `app.env`, `sub`, `top.cdt` (3); walk all also includes `sub/nested.cdt` and `sub/skip.txt` (5).
+    let expected = Obj::str("10:raw#1|2:3:5|true:true:true");
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

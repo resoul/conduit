@@ -226,6 +226,8 @@ pub const EXT_REDIS_OP: u8 = 49;
 pub const EXT_SPAWN: u8 = 50;
 pub const EXT_CHAN_OP: u8 = 51;
 pub const EXT_APP_OP: u8 = 52;
+pub const EXT_REGEX_OP: u8 = 53;
+pub const EXT_ENV_LOAD_DOTENV: u8 = 54;
 
 #[cfg(test)]
 mod tests {

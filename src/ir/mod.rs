@@ -886,7 +886,8 @@ impl Module {
                             Some(
                                 crate::native::validation::ValOpKind::MinDyn
                                 | crate::native::validation::ValOpKind::MaxDyn
-                                | crate::native::validation::ValOpKind::OneOf,
+                                | crate::native::validation::ValOpKind::OneOf
+                                | crate::native::validation::ValOpKind::Regex,
                             ) => {
                                 check_o(a_reg, &ctx)?;
                                 check_o(b_reg, &ctx)?;
@@ -988,17 +989,25 @@ impl Module {
                                 }
                             }
                             EXT_FS_UNARY => {
+                                if aux > 19 {
+                                    return Err(format!("Invalid fs unary aux {}", aux));
+                                }
                                 if matches!(aux, 2..=4) {
                                     check_s(a, &ctx)?;
                                 } else {
                                     check_o(a, &ctx)?;
                                 }
-                                check_o(b, &ctx)?;
+                                if aux != 17 {
+                                    check_o(b, &ctx)?;
+                                }
                             }
                             EXT_FS_BINARY => {
+                                if aux > 10 {
+                                    return Err(format!("Invalid fs binary aux {}", aux));
+                                }
                                 check_o(a, &ctx)?;
                                 check_o(b, &ctx)?;
-                                if aux == 7 {
+                                if matches!(aux, 7 | 10) {
                                     check_s(c, &ctx)?;
                                 } else {
                                     check_o(c, &ctx)?;
@@ -1446,6 +1455,28 @@ impl Module {
                                 }
                                 _ => return Err(format!("Invalid app aux {}", aux)),
                             },
+                            crate::vm::opcode::EXT_REGEX_OP => match aux {
+                                0 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                1 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                2..=7 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid regex aux {}", aux)),
+                            },
+                            crate::vm::opcode::EXT_ENV_LOAD_DOTENV => {
+                                check_o(a, &ctx)?;
+                                check_o(b, &ctx)?;
+                                check_s(c, &ctx)?;
+                            }
                             _ => return Err(format!("Invalid ExtOp kind {}", kind)),
                         }
                     }

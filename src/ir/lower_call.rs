@@ -242,6 +242,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.cli" => self.lower_cli_call(sym, type_args, args, named_args),
             "cdt.fs" => self.lower_fs_call(sym, args, named_args),
             "cdt.path" => self.lower_path_call(sym, args),
+            "cdt.regex" => self.lower_regex_call(sym, args, named_args),
             "cdt.process" => self.lower_process_call(sym, args, named_args),
             "cdt.crypto" => self.lower_crypto_call(sym, args, named_args),
             "cdt.url" => self.lower_url_call(sym, args, named_args),
@@ -682,6 +683,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.cache") =>
             {
                 self.lower_cache_scalar_method(target, method, args)
+            }
+            (Type::Custom(tid), "is_match")
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.regex") =>
+            {
+                self.lower_regex_scalar_method(target, method, args)
             }
             (
                 Type::Generic { type_id: tid, .. },

@@ -2,6 +2,7 @@ import { EnvError } from "cdt.env"
 import * as fs from "cdt.fs"
 import * as http from "cdt.http"
 import { DecodeError, EncodeError } from "cdt.json"
+import * as regex from "cdt.regex"
 import { TimeError } from "cdt.time"
 import * as url from "cdt.url"
 import { ValidationError } from "cdt.validation"
@@ -10,7 +11,7 @@ import { DEFAULT_MIN_SCORE, load_config } from "./config"
 import { process_events } from "./pipeline"
 import { run_self_test, serve_demo } from "./server"
 
-export cli CdtCurl "Zero-dependency HTTP/1.1 client, demo server & Conduit showcase" {
+export cli CdtCurl "Zero-dependency HTTP/1.1 client, demo server, regex grep & Conduit CLI showcase" {
     flag verbose "v" "Enable structured request logging"
     flag include_headers "i" "Include response status and headers"
     flag json_log "j" "Emit JSON request summary"
@@ -38,7 +39,9 @@ export cli CdtCurl "Zero-dependency HTTP/1.1 client, demo server & Conduit showc
     cmd serve "Start the demo HTTP/1.1 router server" {
         opt addr: String "a" "Bind address" = "0.0.0.0:8080"
     } => handle_serve
-    cmd check "Validate environment configuration" => handle_check
+    cmd check "Validate environment configuration" {
+        opt env_file: String "e" "Optional .env file path" = ".env"
+    } => handle_check
     cmd events "Process JSON events through a filter/map/sum pipeline" {
         opt min_score: Int "m" "Override MIN_SCORE threshold" = -1
         opt file: String "f" "Path to JSON events file" = "events.json"
@@ -46,6 +49,10 @@ export cli CdtCurl "Zero-dependency HTTP/1.1 client, demo server & Conduit showc
     cmd stream "Stream lines from a text file" {
         opt file: String "f" "Path to text file" = "notes.txt"
     } => handle_stream
+    cmd grep "Search files matching a glob with a linear-time cdt.regex pattern" {
+        arg pattern: String "Regular expression pattern"
+        arg glob_expr: String "File glob pattern (e.g. examples/cli_tool/*.txt)"
+    } => handle_grep
 }
 
 func pick_mode(app: CdtCurl) -> OutputMode {
@@ -87,8 +94,8 @@ func handle_serve(c: CdtCurl_serve) -> Void | http.HttpError {
     return
 }
 
-func handle_check(_c: CdtCurl_check) -> Void | EnvError | ValidationError {
-    cfg := load_config()?
+func handle_check(c: CdtCurl_check) -> Void | EnvError | ValidationError {
+    cfg := load_config(c.env_file)?
     print("config ok: env={cfg.app_env}, min_score={cfg.min_score} (default={DEFAULT_MIN_SCORE}), tag={cfg.tag}")
     return
 }
@@ -109,6 +116,31 @@ func handle_stream(c: CdtCurl_stream) -> Void | fs.FsError {
     lines := fs.read_lines(c.file)?
     for line in lines {
         print("line: {line}")
+    }
+    return
+}
+
+export func grep_glob(pattern: String, glob_expr: String) -> [String] | regex.RegexError | fs.FsError {
+    re := regex.compile(pattern)?
+    files := fs.glob(glob_expr)?
+    var hits: [String] = []
+    for fpath in files {
+        if fs.is_file(fpath) {
+            lines := fs.read_lines(fpath)?
+            for line in lines {
+                if re.is_match(line) {
+                    hits.append("{fpath}: {line}")
+                }
+            }
+        }
+    }
+    return hits
+}
+
+func handle_grep(c: CdtCurl_grep) -> Void | regex.RegexError | fs.FsError {
+    hits := grep_glob(c.pattern, c.glob_expr)?
+    for hit in hits {
+        print(hit)
     }
     return
 }

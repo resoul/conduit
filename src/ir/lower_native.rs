@@ -10,11 +10,16 @@ use crate::native::crypto::{
     CRYPTO_RAND_INT, CRYPTO_SHA256, CRYPTO_UUID_V4, CRYPTO_VERIFY_PASSWORD,
 };
 use crate::native::fs::{
-    FS_APPEND_TEXT, FS_COPY, FS_EACH_LINE, FS_EXISTS, FS_IS_DIR, FS_IS_FILE, FS_LIST_DIR,
-    FS_MKDIR_ALL, FS_OPEN_APPEND, FS_OPEN_READ, FS_OPEN_WRITE, FS_READ_LINES, FS_READ_TEXT,
-    FS_READER_CLOSE, FS_READER_READ_CHUNK, FS_READER_READ_LINE, FS_REMOVE, FS_RENAME, FS_SIZE,
-    FS_WRITE_ATOMIC, FS_WRITE_TEXT, FS_WRITER_CLOSE, FS_WRITER_FLUSH, FS_WRITER_WRITE,
-    FS_WRITER_WRITE_LINE, FS_WRITER_WRITE_LINES,
+    FS_APPEND_TEXT, FS_COPY, FS_CREATE_TEMP_DIR, FS_CREATE_TEMP_FILE, FS_EACH_LINE, FS_EXISTS,
+    FS_GLOB, FS_IS_DIR, FS_IS_FILE, FS_LIST_DIR, FS_MKDIR_ALL, FS_OPEN_APPEND, FS_OPEN_READ,
+    FS_OPEN_WRITE, FS_READ_LINES, FS_READ_TEXT, FS_READER_CLOSE, FS_READER_READ_CHUNK,
+    FS_READER_READ_LINE, FS_REMOVE, FS_RENAME, FS_SIZE, FS_TEMP_DIR, FS_WALK, FS_WRITE_ATOMIC,
+    FS_WRITE_TEXT, FS_WRITER_CLOSE, FS_WRITER_FLUSH, FS_WRITER_WRITE, FS_WRITER_WRITE_LINE,
+    FS_WRITER_WRITE_LINES,
+};
+use crate::native::regex::{
+    REGEX_CAPTURES, REGEX_COMPILE, REGEX_FIND, REGEX_FIND_ALL, REGEX_IS_MATCH, REGEX_REPLACE,
+    REGEX_REPLACE_ALL, REGEX_SPLIT,
 };
 use crate::native::path::{
     PATH_BASENAME, PATH_DIRNAME, PATH_EXT, PATH_IS_ABS, PATH_JOIN, PATH_JOIN_ALL, PATH_NORMALIZE,
@@ -28,11 +33,11 @@ use crate::native::url::{URL_DECODE, URL_DECODE_QUERY, URL_ENCODE, URL_ENCODE_QU
 use crate::native::validation::ValOpKind;
 use crate::vm::opcode::{
     EXT_APP_OP, EXT_CLI_HELP, EXT_CLI_PARSE, EXT_CLI_PARSE_ARGS, EXT_CRYPTO_OP, EXT_ENV_ARGS,
-    EXT_ENV_GET, EXT_ENV_LOAD, EXT_ENV_REQUIRE, EXT_FS_BINARY, EXT_FS_UNARY, EXT_LIST_FIRST,
-    EXT_LIST_LAST, EXT_LIST_SORT, EXT_MAP_ENTRIES, EXT_MAP_GET, EXT_MAP_KEYS, EXT_MAP_REMOVE,
-    EXT_MAP_VALUES, EXT_PATH_OP, EXT_PROCESS_OP, EXT_STR_SPLIT, EXT_STR_TO_FLOAT, EXT_STR_TO_INT,
-    EXT_TIME_OP, EXT_URL_OP, EXT_CSV_OP, EXT_DB_OP, EXT_CRON_OP, EXT_MATH_OP, EXT_LOG_OP,
-    EXT_HTTP_OP, Op,
+    EXT_ENV_GET, EXT_ENV_LOAD, EXT_ENV_LOAD_DOTENV, EXT_ENV_REQUIRE, EXT_FS_BINARY, EXT_FS_UNARY,
+    EXT_LIST_FIRST, EXT_LIST_LAST, EXT_LIST_SORT, EXT_MAP_ENTRIES, EXT_MAP_GET, EXT_MAP_KEYS,
+    EXT_MAP_REMOVE, EXT_MAP_VALUES, EXT_PATH_OP, EXT_PROCESS_OP, EXT_REGEX_OP, EXT_STR_SPLIT,
+    EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, EXT_URL_OP, EXT_CSV_OP, EXT_DB_OP,
+    EXT_CRON_OP, EXT_MATH_OP, EXT_LOG_OP, EXT_HTTP_OP, Op,
 };
 use crate::vm::value::{
     SCHEMA_APP_ERROR, SCHEMA_APP_HANDLE, SCHEMA_BOXED_BOOL, SCHEMA_BOXED_FLOAT, SCHEMA_BOXED_INT,
@@ -45,7 +50,8 @@ use crate::vm::value::{
     SCHEMA_INDEX_ERROR, SCHEMA_JSON_DECODE_ERROR, SCHEMA_JSON_ENCODE_ERROR, SCHEMA_JWT_ERROR,
     SCHEMA_KEY_ERROR, SCHEMA_LIST_TAG, SCHEMA_LOCK_ERROR, SCHEMA_LOCK_GUARD, SCHEMA_MAP_TAG,
     SCHEMA_PARSE_ERROR, SCHEMA_PROCESS_ERROR, SCHEMA_PROCESS_OUTPUT, SCHEMA_REDIS_CLIENT,
-    SCHEMA_REDIS_ERROR, SCHEMA_REDIS_LOCK, SCHEMA_STR_TAG, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
+    SCHEMA_REDIS_ERROR, SCHEMA_REDIS_LOCK, SCHEMA_REGEX, SCHEMA_REGEX_ERROR, SCHEMA_REGEX_MATCH,
+    SCHEMA_STR_TAG, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
     SCHEMA_TIME_INSTANT, SCHEMA_TIME_TIMESTAMP, SCHEMA_URL, SCHEMA_URL_ERROR,
     SCHEMA_VALIDATION_ERROR, SCHEMA_VALIDATION_ISSUE, SCHEMA_VALIDATION_VIOLATION,
 };
@@ -124,6 +130,9 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.redis", "RedisError") => Ok(SCHEMA_REDIS_ERROR),
                 ("cdt.redis", "Client") => Ok(SCHEMA_REDIS_CLIENT),
                 ("cdt.redis", "Lock") => Ok(SCHEMA_REDIS_LOCK),
+                ("cdt.regex", "Regex") => Ok(SCHEMA_REGEX),
+                ("cdt.regex", "Match") => Ok(SCHEMA_REGEX_MATCH),
+                ("cdt.regex", "RegexError") => Ok(SCHEMA_REGEX_ERROR),
                 _ => Err(format!("Unsupported native type '{}' in switch pattern", tid)),
             },
             _ => Err(format!("Unsupported type '{}' in switch pattern", tid)),
@@ -272,6 +281,18 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(dst_obj)
             }
+            "regex" => {
+                let a_reg = self.lower_obj(&args[0])?;
+                let b_reg = self.lower_obj(&args[1])?;
+                let dst_obj = self.alloc_temp_o();
+                self.ops.push(Op::ValidationOp {
+                    kind: ValOpKind::Regex as u8,
+                    dst_obj,
+                    a_reg,
+                    b_reg,
+                });
+                Ok(dst_obj)
+            }
             "range" => {
                 let a_reg = self.lower_scalar(&args[0])?;
                 let lo_reg = self.lower_scalar(&args[1])?;
@@ -406,6 +427,32 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     a: dst_obj,
                     b: plan_idx as u16,
                     c: 0,
+                });
+                Ok(dst_obj)
+            }
+            "load_dotenv" => {
+                let path_o = if let Some(arg) = args.first() {
+                    self.lower_obj(arg)?
+                } else {
+                    let s_idx = self.mc.intern_str(".env")?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: s_idx });
+                    r
+                };
+                let override_s = if let Some(arg) = args.get(1) {
+                    self.lower_scalar(arg)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool { dst: r, val: false });
+                    r
+                };
+                let dst_obj = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_ENV_LOAD_DOTENV,
+                    aux: 0,
+                    a: dst_obj,
+                    b: path_o,
+                    c: override_s,
                 });
                 Ok(dst_obj)
             }
@@ -705,6 +752,72 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     a: dst_o,
                     b,
                     c,
+                });
+                Ok(dst_o)
+            }
+            "glob" => {
+                let b = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_FS_UNARY,
+                    aux: FS_GLOB,
+                    a: dst_o,
+                    b,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "walk" => {
+                let b = self.lower_obj(&args[0])?;
+                let c = if let Some(arg) = args.get(1) {
+                    self.lower_scalar(arg)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.load_int_into(r, -1)?;
+                    r
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_FS_BINARY,
+                    aux: FS_WALK,
+                    a: dst_o,
+                    b,
+                    c,
+                });
+                Ok(dst_o)
+            }
+            "temp_dir" => {
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_FS_UNARY,
+                    aux: FS_TEMP_DIR,
+                    a: dst_o,
+                    b: 0,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "create_temp_file" | "create_temp_dir" => {
+                let aux = if sym == "create_temp_file" {
+                    FS_CREATE_TEMP_FILE
+                } else {
+                    FS_CREATE_TEMP_DIR
+                };
+                let b = if let Some(arg) = args.first() {
+                    self.lower_obj(arg)?
+                } else {
+                    let s_idx = self.mc.intern_str("conduit-")?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: s_idx });
+                    r
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_FS_UNARY,
+                    aux,
+                    a: dst_o,
+                    b,
+                    c: 0,
                 });
                 Ok(dst_o)
             }
@@ -2072,6 +2185,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.chan"
         {
             return self.lower_chan_method(&tid.name, target, method, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.regex"
+        {
+            return self.lower_regex_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.time"
@@ -3586,6 +3704,131 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             c: 0,
         });
         Ok(a)
+    }
+
+    pub(crate) fn lower_regex_call(
+        &mut self,
+        sym: &str,
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        match sym {
+            "RegexError" => self.lower_native_record(SCHEMA_REGEX_ERROR, &["kind", "message"], args, named_args),
+            "Match" => {
+                let get_expr = |idx: usize, name: &str| -> &Expr {
+                    if !named_args.is_empty() {
+                        &named_args.iter().find(|n| n.name == name).unwrap().value
+                    } else {
+                        &args[idx]
+                    }
+                };
+                let text_o = self.lower_obj(get_expr(0, "text"))?;
+                let start_s = self.lower_scalar(get_expr(1, "start"))?;
+                let end_s = self.lower_scalar(get_expr(2, "end"))?;
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_REGEX_MATCH,
+                    scalar_regs: Box::new([start_s, end_s]),
+                    obj_regs: Box::new([text_o]),
+                })?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord { dst_obj: dst_o, desc_idx });
+                Ok(dst_o)
+            }
+            "compile" => {
+                let pat_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_REGEX_OP,
+                    aux: REGEX_COMPILE,
+                    a: dst_o,
+                    b: pat_o,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            other => Err(format!("Unsupported cdt.regex symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn lower_regex_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        if type_name != "Regex" {
+            return Err(format!("Unsupported cdt.regex method '{}.{}()'", type_name, method));
+        }
+        let re_o = self.lower_obj(target)?;
+        match method {
+            "find" | "find_all" | "captures" | "split" => {
+                let aux = match method {
+                    "find" => REGEX_FIND,
+                    "find_all" => REGEX_FIND_ALL,
+                    "captures" => REGEX_CAPTURES,
+                    _ => REGEX_SPLIT,
+                };
+                let text_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_REGEX_OP,
+                    aux,
+                    a: dst_o,
+                    b: re_o,
+                    c: text_o,
+                });
+                Ok(dst_o)
+            }
+            "replace" | "replace_all" => {
+                let aux = if method == "replace" {
+                    REGEX_REPLACE
+                } else {
+                    REGEX_REPLACE_ALL
+                };
+                let text_o = self.lower_obj(&args[0])?;
+                let rep_o = self.lower_obj(&args[1])?;
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_REGEX,
+                    scalar_regs: Box::new([]),
+                    obj_regs: Box::new([text_o, rep_o]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord { dst_obj: packed, desc_idx });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_REGEX_OP,
+                    aux,
+                    a: dst_o,
+                    b: re_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            _ => Err(format!("Unsupported Regex obj method '.{}()'", method)),
+        }
+    }
+
+    pub(crate) fn lower_regex_scalar_method(
+        &mut self,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        if method != "is_match" {
+            return Err(format!("Unsupported Regex scalar method '.{}()'", method));
+        }
+        let re_o = self.lower_obj(target)?;
+        let text_o = self.lower_obj(&args[0])?;
+        let dst_s = self.alloc_temp_s();
+        self.ops.push(Op::ExtOp {
+            kind: EXT_REGEX_OP,
+            aux: REGEX_IS_MATCH,
+            a: dst_s,
+            b: re_o,
+            c: text_o,
+        });
+        Ok(dst_s)
     }
 }
 

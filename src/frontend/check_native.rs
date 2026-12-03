@@ -30,13 +30,13 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         name: "cdt.validation",
         fns: &[
             "min", "max", "email", "check", "min_len", "max_len", "not_empty", "range",
-            "one_of", "url", "uuid",
+            "one_of", "url", "uuid", "regex",
         ],
         types: &["Issue", "Violation", "ValidationError"],
     },
     NativeModuleSpec {
         name: "cdt.env",
-        fns: &["get", "require", "args", "load"],
+        fns: &["get", "require", "args", "load", "load_dotenv"],
         types: &["EnvError"],
     },
     NativeModuleSpec {
@@ -49,7 +49,8 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         fns: &[
             "read_text", "write_text", "append_text", "write_atomic", "read_lines", "each_line",
             "exists", "is_file", "is_dir", "size", "list_dir", "mkdir_all", "remove", "copy",
-            "rename", "open_read", "open_write", "open_append",
+            "rename", "open_read", "open_write", "open_append", "glob", "walk", "temp_dir",
+            "create_temp_file", "create_temp_dir",
         ],
         types: &["FsError", "Reader", "Writer"],
     },
@@ -60,6 +61,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
             "with_ext", "safe_join",
         ],
         types: &[],
+    },
+    NativeModuleSpec {
+        name: "cdt.regex",
+        fns: &["compile"],
+        types: &["Regex", "Match", "RegexError"],
     },
     NativeModuleSpec {
         name: "cdt.process",
@@ -417,6 +423,7 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
             "cdt.cache" => name == "CacheError",
             "cdt.redis" => name == "RedisError",
             "cdt.app" => name == "AppError",
+            "cdt.regex" => name == "RegexError",
             _ => false,
         },
         Type::Custom(TypeId {
@@ -587,6 +594,11 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
         ("cdt.redis", "RedisError", "message") => Ok((Type::String, 1)),
         ("cdt.redis", "Lock", "key") => Ok((Type::String, 0)),
         ("cdt.redis", "Lock", "token") => Ok((Type::String, 1)),
+        ("cdt.regex", "Match", "text") => Ok((Type::String, 0)),
+        ("cdt.regex", "Match", "start") => Ok((Type::Int, 0)),
+        ("cdt.regex", "Match", "end") => Ok((Type::Int, 1)),
+        ("cdt.regex", "RegexError", "kind") => Ok((Type::String, 0)),
+        ("cdt.regex", "RegexError", "message") => Ok((Type::String, 1)),
         _ => Err(format!("Type '{}' has no field '{}'", tid, field)),
     }
 }
@@ -839,6 +851,27 @@ impl<'a> Checker<'a> {
                 }
                 Ok(Type::union(vec![Type::Void, issue]))
             }
+            "regex" => {
+                if !named_args.is_empty() || args.len() != 2 {
+                    return Err("validation.regex(val, pattern) expects 2 String arguments".to_string());
+                }
+                let (v_slice, p_slice) = args.split_at_mut(1);
+                self.check_expr(&mut v_slice[0], Some(&Type::String))?;
+                if v_slice[0].ty != Type::String {
+                    return Err(format!(
+                        "validation.regex expects String value, got {}",
+                        v_slice[0].ty
+                    ));
+                }
+                self.check_expr(&mut p_slice[0], Some(&Type::String))?;
+                if p_slice[0].ty != Type::String {
+                    return Err(format!(
+                        "validation.regex expects String pattern, got {}",
+                        p_slice[0].ty
+                    ));
+                }
+                Ok(Type::union(vec![Type::Void, issue]))
+            }
             "min" | "max" => {
                 if !named_args.is_empty() || args.len() != 2 {
                     return Err(format!("validation.{}(val, bound) expects 2 arguments", func));
@@ -1041,6 +1074,12 @@ impl<'a> Checker<'a> {
             (ModuleId::Native(ref m), _, _) if m == "cdt.redis" => {
                 self.check_redis_method(&tid.name, method, type_args, args)
             }
+            (ModuleId::Native(ref m), _, _) if m == "cdt.regex" => {
+                if !type_args.is_empty() {
+                    return Err(format!("Method '.{}()' does not accept type arguments", method));
+                }
+                self.check_regex_method(&tid.name, method, args)
+            }
             (ModuleId::Native(ref m), "Timestamp", "unix_seconds" | "unix_milliseconds")
                 if m == "cdt.time" =>
             {
@@ -1152,7 +1191,139 @@ impl<'a> Checker<'a> {
                 ensure_env_load_plan(self.checked, &tid.name)?;
                 Ok(Type::union(vec![target_ty, env_err]))
             }
+            "load_dotenv" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() > 2 {
+                    return Err(
+                        "env.load_dotenv(path?: String, override_existing?: Bool) expects 0 to 2 arguments"
+                            .to_string(),
+                    );
+                }
+                if let Some(arg) = args.get_mut(0) {
+                    self.check_expr(arg, Some(&Type::String))?;
+                    if arg.ty != Type::String {
+                        return Err(format!("env.load_dotenv path expects String, got {}", arg.ty));
+                    }
+                }
+                if let Some(arg) = args.get_mut(1) {
+                    self.check_expr(arg, Some(&Type::Bool))?;
+                    if arg.ty != Type::Bool {
+                        return Err(format!(
+                            "env.load_dotenv override_existing expects Bool, got {}",
+                            arg.ty
+                        ));
+                    }
+                }
+                Ok(Type::union(vec![
+                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                    env_err,
+                ]))
+            }
             other => Err(format!("Unknown cdt.env symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_regex_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        let re_ty = Type::Custom(TypeId::native("cdt.regex", "Regex"));
+        let match_ty = Type::Custom(TypeId::native("cdt.regex", "Match"));
+        let re_err = Type::Custom(TypeId::native("cdt.regex", "RegexError"));
+        match sym {
+            "RegexError" => {
+                if !type_args.is_empty() {
+                    return Err("RegexError does not accept type arguments".to_string());
+                }
+                check_fields_ctor(
+                    self,
+                    "RegexError",
+                    &[("kind", Type::String), ("message", Type::String)],
+                    args,
+                    named_args,
+                    re_err,
+                )
+            }
+            "Match" => {
+                if !type_args.is_empty() {
+                    return Err("Match does not accept type arguments".to_string());
+                }
+                check_fields_ctor(
+                    self,
+                    "Match",
+                    &[("text", Type::String), ("start", Type::Int), ("end", Type::Int)],
+                    args,
+                    named_args,
+                    match_ty,
+                )
+            }
+            "compile" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                    return Err("regex.compile(pattern: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("regex.compile expects String, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![re_ty, re_err]))
+            }
+            other => Err(format!("Unknown cdt.regex symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_regex_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        if type_name != "Regex" {
+            return Err(format!("Type 'regex.{}' has no method '.{}()'", type_name, method));
+        }
+        let match_ty = Type::Custom(TypeId::native("cdt.regex", "Match"));
+        match method {
+            "is_match" | "find" | "find_all" | "captures" | "split" => {
+                if args.len() != 1 {
+                    return Err(format!("Regex.{}(text: String) expects 1 String argument", method));
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Regex.{} expects String, got {}", method, args[0].ty));
+                }
+                match method {
+                    "is_match" => Ok(Type::Bool),
+                    "find" => Ok(Type::Optional(Box::new(match_ty))),
+                    "find_all" => Ok(Type::List(Box::new(match_ty))),
+                    "captures" => Ok(Type::Optional(Box::new(Type::List(Box::new(
+                        Type::Optional(Box::new(Type::String)),
+                    ))))),
+                    _ => Ok(Type::List(Box::new(Type::String))),
+                }
+            }
+            "replace" | "replace_all" => {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "Regex.{}(text: String, rep: String) expects 2 String arguments",
+                        method
+                    ));
+                }
+                let (a0, a1) = args.split_at_mut(1);
+                self.check_expr(&mut a0[0], Some(&Type::String))?;
+                if a0[0].ty != Type::String {
+                    return Err(format!("Regex.{} text expects String, got {}", method, a0[0].ty));
+                }
+                self.check_expr(&mut a1[0], Some(&Type::String))?;
+                if a1[0].ty != Type::String {
+                    return Err(format!(
+                        "Regex.{} replacement expects String, got {}",
+                        method, a1[0].ty
+                    ));
+                }
+                Ok(Type::String)
+            }
+            _ => Err(format!("Type 'regex.Regex' has no method '.{}()'", method)),
         }
     }
 }

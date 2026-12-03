@@ -1,6 +1,8 @@
+import * as app from "cdt.app"
 import * as cache from "cdt.cache"
 import * as cron from "cdt.cron"
 import * as crypto from "cdt.crypto"
+import * as db from "cdt.db"
 import * as env from "cdt.env"
 import * as fs from "cdt.fs"
 import * as http from "cdt.http"
@@ -12,57 +14,43 @@ import * as path from "cdt.path"
 import * as process from "cdt.process"
 import * as time from "cdt.time"
 import * as validation from "cdt.validation"
+import { Claims, ErrReply, STATE_CACHE, ServiceConfig, WebConfig, active_work_dir, load_dotenv_file } from "./config"
+import { run_db_demo } from "./db"
+import { form_login_handler, logout_handler, session_handler, upload_handler } from "./uploads"
 
-export struct LoginRequest {
+struct LoginRequest {
     email: String @validation.email
     password: String @validation.min_len(6)
 }
 
-export config AuthConfig {
-    jwt_secret: String @env("JWT_SECRET") @validation.min_len(32)
-    email: String @env("AUTH_EMAIL") @validation.email
-    password_hash: String @env("AUTH_PASSWORD_HASH") @validation.not_empty
-    role: String @env("AUTH_ROLE") @validation.one_of("admin", "member") = "member"
+struct AuditNote {
+    text: String @validation.not_empty @validation.max_len(120) @validation.regex("^[A-Za-z0-9 .,_-]+$")
 }
 
-export struct Claims {
-    sub: String
-    role: String
-    iat: Int? = nil
-    exp: Int? = nil
-}
-
-export struct AuditNote {
-    text: String @validation.not_empty @validation.max_len(120)
-}
-
-export struct TokenReply {
+struct TokenReply {
     token: String
     expires_in: Int
 }
 
-export struct MeReply {
+struct MeReply {
     user: String
     role: String
     profile: String
 }
 
-export struct NoteReply {
+struct NoteReply {
     saved: Bool
     timestamp: String
 }
 
-export struct ErrReply {
-    code: String
-}
-
-func active_work_dir() -> String {
-    cfg := cache.open("auth_api_state")
-    return cfg.get("dir") ?? "/tmp/conduit_auth_api_live"
+struct HealthReply {
+    status: String
+    service: String
+    ticks: Int
 }
 
 func max_login_attempts() -> Int {
-    cfg := cache.open("auth_api_state")
+    cfg := cache.open(STATE_CACHE)
     raw := cfg.get("rate_limit") ?? "10"
     switch raw.to_int() {
         case Int(n):
@@ -70,6 +58,27 @@ func max_login_attempts() -> Int {
         case ParseError(_):
             return 10
     }
+}
+
+func read_counter(name: String) -> Int {
+    state := cache.open(STATE_CACHE)
+    raw := state.get(name) ?? "0"
+    switch raw.to_int() {
+        case Int(n):
+            return n
+        case ParseError(_):
+            return 0
+    }
+}
+
+func record_lifecycle(step: String) -> Void {
+    state := cache.open(STATE_CACHE)
+    prev := state.get("lifecycle") ?? ""
+    var next = step
+    if prev != "" {
+        next = "{prev},{step}"
+    }
+    _s := state.set("lifecycle", next)
 }
 
 func extract_bearer(req: http.Request) -> String? {
@@ -89,7 +98,7 @@ func require_jwt(req: http.Request) -> Claims | http.Response {
     if tok.is_empty() {
         return http.status_json(401, ErrReply(code: "missing_bearer_token"))
     }
-    cfg := cache.open("auth_api_state")
+    cfg := cache.open(STATE_CACHE)
     secret := cfg.get("jwt_secret") ?? ""
     switch jwt.verify<Claims>(tok, secret, 0, true) {
         case Claims(claims):
@@ -99,8 +108,17 @@ func require_jwt(req: http.Request) -> Claims | http.Response {
     }
 }
 
+func health_handler(_req: http.Request) -> http.Response {
+    state := cache.open(STATE_CACHE)
+    return http.ok_json(HealthReply(
+        status: state.get("status") ?? "ready",
+        service: state.get("service_name") ?? "web-app",
+        ticks: read_counter("ticks"),
+    ))
+}
+
 func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
-    rl := cache.open("auth_api_rate", 1000)
+    rl := cache.open("web_app_rate", 1000)
     limit := max_login_attempts()
     switch rl.incr("rate:login", 1, 60000) {
         case Int(hits):
@@ -111,7 +129,7 @@ func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
             return http.status_json(500, ErrReply(code: e.message))
     }
 
-    cfg := cache.open("auth_api_state")
+    cfg := cache.open(STATE_CACHE)
     email := cfg.get("email") ?? ""
     hash := cfg.get("password_hash") ?? ""
     password_ok := crypto.verify_password(body.password, hash)
@@ -123,7 +141,7 @@ func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
     switch jwt.sign(Claims(sub: email, role: role), secret, 3600) {
         case String(tok):
             spawn {
-                tel := cache.open("auth_api_telemetry")
+                tel := cache.open("web_app_telemetry")
                 _s := tel.set("last_user", email)
                 _n := tel.incr("logins_total", 1)
             }
@@ -134,7 +152,7 @@ func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
 }
 
 func me_handler(_req: http.Request, claims: Claims) -> http.Response {
-    profiles := cache.open("auth_api_profiles", 500)
+    profiles := cache.open("web_app_profiles", 500)
     p_key := "profile:{claims.sub}"
     prof_res := profiles.get_or_set(p_key, 30000, () => "plan=pro;verified=true")
     switch prof_res {
@@ -177,7 +195,7 @@ func note_handler(_req: http.Request, body: AuditNote, _claims: Claims) -> http.
     }
 
     wal_path := path.join(dir, "sessions.wal")
-    switch cache.open_file("auth_api_wal", wal_path) {
+    switch cache.open_file("web_app_wal", wal_path) {
         case cache.Cache(w):
             switch w.set("last_note", body.text, 60000) {
                 case cache.CacheError(e):
@@ -197,71 +215,114 @@ func compact_sessions() -> Void | cache.CacheError {
     if !fs.exists(wal_path) {
         return
     }
-    w := cache.open_file("auth_api_wal", wal_path)?
+    w := cache.open_file("web_app_wal", wal_path)?
     _live := w.compact()?
     return
 }
 
 func on_auth_start() -> Void | cache.CacheError {
-    tel := cache.open("auth_api_telemetry")
+    tel := cache.open("web_app_telemetry")
     tel.set("boot_status", "started")?
     return
 }
 
 func on_auth_stop() -> Void | cache.CacheError {
-    tel := cache.open("auth_api_telemetry")
+    tel := cache.open("web_app_telemetry")
     tel.set("boot_status", "stopped")?
     return
 }
 
-export router AuthApi "JWT + Cache + File Lock Auth API" {
+router AuthApi "Full-stack Conduit web service (JWT, cookies, forms, uploads, cache, lifecycle)" {
     on_start => on_auth_start
     on_stop => on_auth_stop
     cors "*"
+    get "/health" => health_handler
     post "/auth/login" => login_handler
+    post "/auth/form-login" => form_login_handler
+    get "/auth/session" => session_handler
+    post "/auth/logout" => logout_handler
     group "/api" {
         guard require_jwt {
             get "/me" => me_handler
             post "/notes" => note_handler
+            post "/uploads" => upload_handler
         }
     }
 }
 
-export job CompactSessions interval 60s {
+func heartbeat_tick() -> Void {
+    state := cache.open(STATE_CACHE)
+    _n := state.incr("ticks", 1)
+}
+
+schedule WebJobs {
+    interval 40ms => heartbeat_tick
+}
+
+job CompactSessions interval 60s {
     _res := compact_sessions()
 }
 
-export func build_auth_router() -> http.Router {
+func init_resources() -> Void {
+    state := cache.open(STATE_CACHE)
+    _s1 := state.set("status", "ready")
+    _s2 := state.set("service_name", "web-app")
+    record_lifecycle("init")
+    log.info("WebService initialized")
+}
+
+func open_metrics() -> Void {
+    record_lifecycle("metrics_ready")
+}
+
+func flush_metrics() -> Void {
+    record_lifecycle("metrics_flushed")
+}
+
+func cleanup_resources() -> Void {
+    state := cache.open(STATE_CACHE)
+    _s := state.set("status", "stopped")
+    record_lifecycle("cleanup")
+    log.info("WebService stopped cleanly")
+}
+
+app WebService {
+    config ServiceConfig
+    http AuthApi on "0.0.0.0:8080"
+    schedule WebJobs
+    shutdown 5s
+    on start => init_resources
+    on start => open_metrics
+    on stop => flush_metrics
+    on stop => cleanup_resources
+}
+
+func build_auth_router() -> http.Router {
     return http.build<AuthApi>()
 }
 
-export func setup_state(work_dir: String, limit: Int, auth: AuthConfig) -> Void | cache.CacheError {
-    cfg := cache.open("auth_api_state")
+func setup_state(work_dir: String, limit: Int, auth: WebConfig) -> Void | cache.CacheError {
+    cfg := cache.open(STATE_CACHE)
     cfg.set("jwt_secret", auth.jwt_secret)?
     cfg.set("email", auth.email)?
     cfg.set("password_hash", auth.password_hash)?
     cfg.set("role", auth.role)?
+    cfg.set("service_name", auth.service_name)?
     cfg.set("dir", work_dir)?
+    cfg.set("status", "ready")?
     limit_str := limit.to_string()
     cfg.set("rate_limit", limit_str)?
-    cache.open("auth_api_rate", 1000).clear()?
-    cache.open("auth_api_profiles", 500).clear()?
-    _dropped := cache.drop("auth_api_wal")
+    cache.open("web_app_rate", 1000).clear()?
+    cache.open("web_app_profiles", 500).clear()?
+    _dropped := cache.drop("web_app_wal")
     return
 }
 
-export func run_self_test() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError | json.DecodeError {
-    pid := process.pid()
-    dir := path.join("/tmp", "conduit_auth_api_self_{pid}")
-    let_clean := fs.remove(dir)
-    switch let_clean {
-        case fs.FsError(_):
-        case Void:
-    }
-    fs.mkdir_all(dir)?
+func run_self_test() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError | json.DecodeError {
+    dir := fs.create_temp_dir("conduit_web_app_self_")?
     secret := crypto.random_bytes_hex(32)?
     hash := crypto.hash_password("hunter2")?
-    setup_state(dir, 5, AuthConfig(jwt_secret: secret, email: "ada@conduit.dev", password_hash: hash))?
+    setup_state(dir, 5, WebConfig(jwt_secret: secret, email: "ada@conduit.dev", password_hash: hash))?
 
     r := build_auth_router()
     empty := Map<String, String>()
@@ -277,11 +338,7 @@ export func run_self_test() -> Void | fs.FsError | cache.CacheError | crypto.Cry
     ))
     print("POST /auth/login (invalid): status={r_bad.status}")
 
-    // 2. Unauthenticated call rejected (401)
-    r_unauth := r.dispatch(http.Request(method: "GET", path: "/api/me", body: "", headers: empty, query: empty, params: empty))
-    print("GET /api/me (no token): status={r_unauth.status}")
-
-    // 3. Valid login issues HS256 JWT
+    // 2. Valid login issues HS256 JWT
     r_login := r.dispatch(http.Request(
         method: "POST",
         path: "/auth/login",
@@ -292,51 +349,44 @@ export func run_self_test() -> Void | fs.FsError | cache.CacheError | crypto.Cry
     ))
     print("POST /auth/login (valid): status={r_login.status}")
 
-    // 4. Use the token returned by login on both protected routes
     reply := json.decode<TokenReply>(r_login.body)?
     auth_h := Map.from([("Authorization", "Bearer {reply.token}")])
 
     r_me := r.dispatch(http.Request(method: "GET", path: "/api/me", body: "", headers: auth_h, query: empty, params: empty))
     print("GET /api/me (authed): status={r_me.status} body={r_me.body}")
 
-    r_note := r.dispatch(http.Request(
-        method: "POST",
-        path: "/api/notes",
-        body: "{\"text\":\"rotated keys cleanly\"}",
-        headers: auth_h,
-        query: empty,
-        params: empty,
-    ))
-    print("POST /api/notes: status={r_note.status} body={r_note.body}")
+    // 3. Form login + cookie roundtrip
+    form_h := Map.from([("Content-Type", "application/x-www-form-urlencoded")])
+    r_form := r.dispatch(http.Request(method: "POST", path: "/auth/form-login", body: "email=ada%40conduit.dev", headers: form_h, query: empty, params: empty))
+    form_sid := r_form.cookie("sid") ?? "none"
+    print("POST /auth/form-login: status={r_form.status} cookie={form_sid}")
 
-    // 5. WAL reload + Snapshot save/load + Cron validation check
-    wal_path := path.join(dir, "sessions.wal")
-    snap_path := path.join(dir, "sessions.snap.json")
-    w := cache.open_file("auth_api_wal", wal_path)?
-    saved := w.save(snap_path)?
-    _dropped := cache.drop("auth_api_wal")
+    // 4. Multipart file upload saved inside temp workspace
+    mp_h := Map.from([
+        ("Authorization", "Bearer {reply.token}"),
+        ("Content-Type", "multipart/form-data; boundary=BOUND"),
+    ])
+    mp_body := "--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nAvatar\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hello.txt\"\r\nContent-Type: text/plain\r\n\r\nhello conduit\r\n--BOUND--\r\n"
+    r_up := r.dispatch(http.Request(method: "POST", path: "/api/uploads", body: mp_body, headers: mp_h, query: empty, params: empty))
+    print("POST /api/uploads: status={r_up.status} body={r_up.body}")
 
-    w_reloaded := cache.open_file("auth_api_wal", wal_path)?
-    live := w_reloaded.compact()?
-    note_val := w_reloaded.get("last_note") ?? ""
-
-    snap_dst := cache.open("auth_api_snap_check")
-    loaded := snap_dst.load(snap_path)?
     cron_ok := cron.validate("*/5 * * * *")
-    print("WAL+Snapshot+Cron: saved={saved} loaded={loaded} compact_live={live} note={note_val} cron_ok={cron_ok}")
+    print("cron_ok={cron_ok}")
 
-    _d1 := cache.drop("auth_api_wal")
-    _d2 := cache.drop("auth_api_snap_check")
+    _d := cache.drop("web_app_wal")
     fs.remove(dir)?
     return
 }
 
-func load_live_auth() -> AuthConfig | env.EnvError | validation.ValidationError {
-    auth := env.load<AuthConfig>()?
+func load_live_auth() -> WebConfig | env.EnvError | validation.ValidationError {
+    if fs.exists(".env") {
+        _loaded := load_dotenv_file(".env")
+    }
+    auth := env.load<WebConfig>()?
     return validation.check(auth)?
 }
 
-export func main() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError | json.DecodeError | http.HttpError {
+func main() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError | json.DecodeError | http.HttpError | app.AppError | env.EnvError | db.DbError | validation.ValidationError | time.TimeError {
     args := env.args()
     var i = 0
     while i < args.len() {
@@ -345,8 +395,8 @@ export func main() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError 
                 if arg == "serve" {
                     addr := env.get("BIND_ADDR") ?? "127.0.0.1:8080"
                     switch load_live_auth() {
-                        case AuthConfig(auth):
-                            setup_state("/tmp/conduit_auth_api_live", 100, auth)?
+                        case WebConfig(auth):
+                            setup_state("/tmp/conduit_web_app_live", 100, auth)?
                         case env.EnvError(e):
                             log.warn("Missing or invalid environment variable: {e.name}")
                             process.exit(1)
@@ -360,6 +410,11 @@ export func main() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError 
                     }
                     print("AuthApi listening on http://{addr}")
                     http.serve<AuthApi>(addr)?
+                    return
+                }
+                if arg == "db" {
+                    dsn := env.require("DATABASE_URL")?
+                    run_db_demo(dsn)?
                     return
                 }
             case _:

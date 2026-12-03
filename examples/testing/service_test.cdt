@@ -1,0 +1,153 @@
+import * as app from "cdt.app"
+import * as cache from "cdt.cache"
+import * as chan from "cdt.chan"
+import * as env from "cdt.env"
+import * as fs from "cdt.fs"
+import * as http from "cdt.http"
+import * as path from "cdt.path"
+import * as time from "cdt.time"
+import * as validation from "cdt.validation"
+import {
+    DoubleWorker,
+    Order,
+    ServiceConfig,
+    TEST_CACHE,
+    apply_discount,
+    build_order_router,
+    cleanup_hook,
+    flush_hook,
+    init_hook,
+    mask_token,
+    ready_hook,
+} from "./service"
+
+app HeadlessApp {
+    config ServiceConfig
+    shutdown 2s
+    on start => init_hook
+    on start => ready_hook
+    on stop => flush_hook
+    on stop => cleanup_hook
+}
+
+test "unit functions and assertions" {
+    assert_eq(apply_discount(1000, 15), 850)
+    assert_eq(apply_discount(500, 0), 500)
+    assert_eq(apply_discount(500, 100), 0)
+    assert(apply_discount(1000, 10) < 1000)
+}
+
+test "validation attributes and error-union inspection" {
+    valid := validation.check(Order(
+        code: "OR-1024",
+        customer_email: "ada@conduit.dev",
+        amount_cents: 2500,
+    ))?
+    assert_eq(valid.code, "OR-1024")
+
+    var issues = 0
+    switch validation.check(Order(code: "bad", customer_email: "not-email", amount_cents: 0)) {
+        case validation.ValidationError(err):
+            issues = err.issues.len()
+        case Order(_):
+            issues = 0
+    }
+    assert_eq(issues, 3)
+}
+
+test "regex helper masks bearer-like tokens linearly" {
+    masked := mask_token("hdr tok_abc123 and tok_xyz9")?
+    assert_eq(masked, "hdr tok_*** and tok_***")
+}
+
+test "http router dispatch, validation 422, forms, and cookies" {
+    r := build_order_router()
+    empty := Map<String, String>()
+
+    // 1. Health check
+    health := r.dispatch(http.Request(method: "GET", path: "/health", body: "", headers: empty, query: empty, params: empty))
+    assert_eq(health.status, 200)
+    assert_eq(health.body, "ok")
+
+    // 2. Typed JSON contract: valid 201 and invalid 422
+    created := r.dispatch(http.Request(
+        method: "POST",
+        path: "/orders",
+        body: "{\"code\":\"AB-4200\",\"customer_email\":\"ada@conduit.dev\",\"amount_cents\":1000}",
+        headers: empty,
+        query: empty,
+        params: empty,
+    ))
+    assert_eq(created.status, 201)
+    assert(created.body.contains("\"total_cents\":900"))
+
+    rejected := r.dispatch(http.Request(
+        method: "POST",
+        path: "/orders",
+        body: "{\"code\":\"bad\",\"customer_email\":\"ada@conduit.dev\",\"amount_cents\":1000}",
+        headers: empty,
+        query: empty,
+        params: empty,
+    ))
+    assert_eq(rejected.status, 422)
+
+    // 3. URL-encoded form submission + HttpOnly cookie assertion
+    form_hdrs := Map.from([("Content-Type", "application/x-www-form-urlencoded")])
+    signed := r.dispatch(http.Request(
+        method: "POST",
+        path: "/session",
+        body: "user=ada",
+        headers: form_hdrs,
+        query: empty,
+        params: empty,
+    ))
+    assert_eq(signed.status, 200)
+    assert_eq(signed.body, "signed_in:ada")
+    assert_eq(signed.cookie("uid") ?? "", "ada")
+}
+
+test "isolated temp directory, fs.glob, and .env dotenv loading" {
+    dir := fs.create_temp_dir("conduit_testing_ex_")?
+    defer fs.remove(dir)
+
+    env_path := path.join(dir, ".env")
+    fs.write_text(env_path, "TESTING_EXAMPLE_MODE=staging\n")?
+    loaded := env.load_dotenv(env_path)?
+    assert_eq(loaded.get("TESTING_EXAMPLE_MODE") ?? "", "staging")
+
+    fs.write_text(path.join(dir, "a.txt"), "one")?
+    fs.write_text(path.join(dir, "b.txt"), "two")?
+    txt_files := fs.glob(path.join(dir, "*.txt"))?
+    assert_eq(txt_files.len(), 2)
+}
+
+test "channels, worker pools, and headless app LIFO lifecycle" {
+    // Worker pool + bounded channel
+    in_ch := chan.open<Int>(4)
+    out_ch := chan.open<Int>(4)
+    spawn {
+        in_ch.send(3)
+        in_ch.send(7)
+        in_ch.close()
+    }
+    done_count := DoubleWorker(in_ch, out_ch)
+    out_ch.close()
+    assert_eq(done_count, 2)
+
+    var sum = 0
+    for v in out_ch {
+        sum = sum + v
+    }
+    assert_eq(sum, 20)
+
+    // Headless app start/stop runs start hooks in order and stop hooks in LIFO order
+    _drop := cache.drop(TEST_CACHE)
+    svc := app.start<HeadlessApp>()?
+    assert(svc.is_running())
+    time.sleep(20)?
+    svc.stop()?
+    assert(!svc.is_running())
+
+    steps := cache.open(TEST_CACHE).get("steps") ?? ""
+    assert_eq(steps, "init,ready,cleanup,flush")
+}

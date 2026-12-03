@@ -25,6 +25,7 @@ All standard libraries reside in the reserved `cdt.*` namespace.
 | [cdt.cli](cli.md) | `cdt.cli` | Typed CLI parser & dispatcher (`cli { ... => handler }`, `cli.dispatch<T>()`, `@cli.*`), subcommands, and `--help`. |
 | [cdt.fs](fs.md) | `cdt.fs` | Fast basic and buffered streaming file I/O (`read_text`, `write_atomic`, `each_line`, `Reader`, `Writer`). |
 | [cdt.path](path.md) | `cdt.path` | Cross-platform lexical path manipulation (`join`, `dirname`, `basename`, `ext`, `stem`, `normalize`). |
+| [cdt.regex](regex.md) | `cdt.regex` | Zero-dependency linear-time Thompson NFA regular expressions (`compile`, `is_match`, `find`, `captures`, `replace_all`, `split`) immune to ReDoS. |
 | [cdt.process](process.md) | `cdt.process` | External command execution (`run`, `status`, `pipe`), working directory (`cwd`, `set_cwd`), `pid`, and `exit`. |
 | [cdt.crypto](crypto.md) | `cdt.crypto` | Hardware-accelerated SHA-256/HMAC, PBKDF2-SHA256 password hashing, SIMD Base64, Hex, and OS-backed CSPRNG (`uuid_v4`, `random_int`). |
 | [cdt.url](url.md) | `cdt.url` | URL parser (`Url`), RFC 3986 percent-encoding, and query-string encoding/decoding. |

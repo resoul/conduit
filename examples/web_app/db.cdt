@@ -1,7 +1,6 @@
+import * as crypto from "cdt.crypto"
 import * as db from "cdt.db"
 import { text } from "cdt.db"
-import * as crypto from "cdt.crypto"
-import * as env from "cdt.env"
 import * as time from "cdt.time"
 import * as validation from "cdt.validation"
 
@@ -9,6 +8,7 @@ import * as validation from "cdt.validation"
 export struct User {
     id: Int @db.pk @db.auto = 0
     email: String @db.unique @db.index @validation.email
+    handle: String @validation.regex("^[a-z0-9_]{3,24}$") = "user_01"
     pw_hash: String @validation.not_empty
     active: Bool = true
     bio: String? = nil
@@ -21,7 +21,7 @@ migration 1 "create_users" {
 
 migration 2 "seed_admin" {
     up {
-        db.insert<User>(User(email: "admin@example.com", pw_hash: "seeded", bio: "System administrator"))?
+        db.insert<User>(User(email: "admin@example.com", handle: "admin_01", pw_hash: "seeded", bio: "System administrator"))?
     }
     down {
         db.exec("DELETE FROM users WHERE email = ?", [text("admin@example.com")])?
@@ -35,8 +35,7 @@ query FindActiveUsers(conn: db.Connection, max_rows: Int = 20) -> [User] {
     limit max_rows
 }
 
-export func main() -> Void | db.DbError | crypto.CryptoError | env.EnvError | validation.ValidationError | time.TimeError {
-    dsn := env.require("DATABASE_URL")?
+export func run_db_demo(dsn: String) -> Void | db.DbError | crypto.CryptoError | validation.ValidationError | time.TimeError {
     conn := db.connect(dsn)?
     defer conn.close()
     applied := conn.migrate()?
@@ -47,16 +46,16 @@ export func main() -> Void | db.DbError | crypto.CryptoError | env.EnvError | va
     print("[{ts}] Connected to {d}, applied {applied} migration(s)")
 
     pw_hash := crypto.hash_password("hunter2")?
-    alice := validation.check(User(email: "alice@example.com", pw_hash: pw_hash))?
+    alice := validation.check(User(email: "alice@example.com", handle: "alice_dev", pw_hash: pw_hash))?
     conn.insert<User>(alice)?
 
-    // Demonstrate find_by<T>, update<T>, and query_one<T>
     matches := conn.find_by<User>("email", "alice@example.com")?
     switch matches.first() {
         case User(found):
             _updated := conn.update<User>(User(
                 id: found.id,
                 email: found.email,
+                handle: found.handle,
                 pw_hash: found.pw_hash,
                 active: found.active,
                 bio: "Updated via conn.update<User>",
@@ -65,26 +64,24 @@ export func main() -> Void | db.DbError | crypto.CryptoError | env.EnvError | va
     }
 
     one := conn.query_one<User>(
-        "SELECT id, email, pw_hash, active, bio FROM users WHERE email = ?",
+        "SELECT id, email, handle, pw_hash, active, bio FROM users WHERE email = ?",
         [text("alice@example.com")],
     )?
     switch one {
         case User(u):
             ubio := u.bio ?? ""
-            print("query_one<User>: email={u.email} bio={ubio}")
+            print("query_one<User>: email={u.email} handle={u.handle} bio={ubio}")
         case Nil:
             print("query_one<User>: not found")
     }
 
-    // Demonstrate transaction rollback
     conn.begin()?
-    conn.insert<User>(User(email: "temp@example.com", pw_hash: "x", active: false))?
+    conn.insert<User>(User(email: "temp@example.com", handle: "temp_usr", pw_hash: "x", active: false))?
     conn.rollback()?
 
     total := conn.count<User>()?
     print("Total users in table: {total}")
 
-    // Declarative query block + Fluent Query Builder
     active_users := FindActiveUsers(conn)?
     fluent_count := conn.from<User>()
         .where_eq("active", true)

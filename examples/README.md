@@ -1,17 +1,10 @@
 # Conduit Examples
 
-Runnable projects demonstrating the Conduit standard library, DSL blocks, and CLI tooling (`conduit check`, `conduit test`, `conduit routes`, `conduit openapi`, `conduit run`, `conduit db`, `conduit cron`).
+Three multi-module application examples plus a dedicated testing showcase demonstrating the Conduit standard library, DSL blocks, capability sandbox, and CLI tooling (`conduit check`, `conduit test`, `conduit routes`, `conduit openapi`, `conduit run`, `conduit db`, `conduit cron`).
 
-| Example | Highlights | Offline Run / Test |
+| Example | Highlights | Run / Inspect |
 | :--- | :--- | :--- |
-| [cli_http](cli_http/README.md) | `cli` DSL, `config` + `conduit env example`, HTTP/1.1 pooled `http.Client` & `router` (`cors`, `group`, `on_start`/`on_stop`, `@http.query`, `@http.status`), `spawn` + cross-thread `cdt.cache`/`cdt.lock`, `process.pipe`, `conduit routes` & `conduit openapi`, `\|>` pipelines, `@validation.*`, `fs`, `conduit test` | `conduit test cli_http` / `conduit routes cli_http/server.cdt` |
-| [db_service](db_service/README.md) | PostgreSQL & MySQL wire drivers (`cdt.db`), `defer conn.close()`, `@db.*` models (`update`, `count`, `find_by`, `query_one`), `migration`s, PBKDF2 passwords (`cdt.crypto`), `cdt.time` ISO UTC | `conduit test db_service` (plus `docker compose` for live DB) |
-| [auth_api](auth_api/README.md) | Typed `guard` JWT auth (`cdt.jwt`), `on_start`/`on_stop` router hooks, `spawn` async telemetry, `conduit routes` & `conduit openapi`, `cdt.cache` (rate limit, `get_or_set`, WAL `open_file`/`compact`, Snapshot `save`/`load`), OS `cdt.lock`, top-level `job` (`cdt.cron`), `conduit test` | `conduit test auth_api` / `conduit run auth_api/main.cdt` |
-| [redis_worker](redis_worker/README.md) | Zero-dependency RESP2 `cdt.redis` client, `defer r.close()`, declarative `worker` pools & `cdt.chan`, tagged-union data `enum JobPayload`, JSON/List/Set/Hash queues, Lua distributed locks (`lock`, `with_lock`), `@validation.uuid`, `cdt.lock`, `conduit test` | `conduit test redis_worker` (plus `docker compose` for live Redis 7) |
-| [app_service](app_service/README.md) | Declarative `app` service coordinator (`config`, `http`, `schedule`, `shutdown`, `LIFO` `on start`/`on stop`), fail-fast `@validation.*` config checks, programmatic `app.start<T>()`/`stop()`, `conduit test` | `conduit test app_service` / `conduit routes app_service/main.cdt` |
-
-Run all built-in `.cdt` tests across every example at once:
-
-```bash
-conduit test examples
-```
+| [web_app](web_app/README.md) | Declarative `app` (`config`, `http`, `schedule`, `shutdown`, LIFO hooks), JWT `guard` (`cdt.jwt`), cookies/forms/multipart uploads (`http.cookie`, `req.form()`, `req.multipart()`, `path.safe_join`), `.env` loader (`env.load_dotenv`), `@validation.regex`, PostgreSQL & MySQL `cdt.db` models/migrations, WAL `cdt.cache`, OS `cdt.lock`, OpenAPI 3.0.3 | `conduit run web_app/main.cdt` / `conduit openapi web_app/main.cdt` |
+| [worker_queue](worker_queue/README.md) | Zero-dependency RESP2 `cdt.redis` client (`defer r.close()`, Lua distributed locks), declarative `worker` pools & `cdt.chan`, tagged-union `JobPayload`, Thompson NFA `cdt.regex` redaction & capture scanning, `@validation.regex` + `@validation.uuid`, `fs.glob` / `fs.walk` / `fs.copy` | `conduit check worker_queue/main.cdt` (plus `docker compose` for live Redis 7) |
+| [cli_tool](cli_tool/README.md) | `cli` DSL (`CdtCurl`), `.env` + `config` validation (`@validation.regex`), `http.Client` & `DemoApi` (`cors`, `group`, `@http.query`, `@http.status`), `\|>` collection pipelines, `spawn` + `cdt.chan` + `process.pipe`, `cdt.regex` + `fs.glob` (`grep`) | `conduit run cli_tool/main.cdt -- self_test` / `conduit routes cli_tool/main.cdt` |
+| [testing](testing/README.md) | Dedicated `conduit test` guide (`*_test.cdt`): `assert` / `assert_eq`, `ValidationError` matching, `cdt.regex`, in-memory `r.dispatch(...)` HTTP/cookie/form tests, `fs.create_temp_dir` + `defer fs.remove`, `.env` loading, `worker` + `cdt.chan`, headless `app.start`/`stop` | `conduit test testing` (`conduit test examples`) |

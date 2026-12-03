@@ -42,7 +42,7 @@ pub(crate) fn flush_stdout() {
 
 use crate::vm::exec_cold::{err_msg, err_overflow};
 use crate::native::cli::{exec_cli_parse, format_cli_help};
-use crate::native::env::{exec_env_load_checked, make_env_error};
+use crate::native::env::{exec_env_load_checked, exec_load_dotenv_checked, make_env_error};
 use crate::vm::exec_union::list_get_or_index;
 use crate::vm::opcode::{
     EXT_ASSERT, EXT_CACHE_OP, EXT_CHAN_OP, EXT_CLI_HELP, EXT_CLI_PARSE, EXT_CLI_PARSE_ARGS,
@@ -53,8 +53,8 @@ use crate::vm::opcode::{
     EXT_LIST_SORT, EXT_LOCK_OP, EXT_LOG_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES, EXT_MAP_FROM,
     EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET, EXT_MAP_VALUES,
     EXT_MATH_OP, EXT_PATH_OP, EXT_PIPELINE_REDUCE, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_PROCESS_OP,
-    EXT_REDIS_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
-    EXT_STR_TO_INT, EXT_TIME_OP, EXT_URL_OP, EXT_APP_OP,
+    EXT_REDIS_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
+    EXT_STR_TO_INT, EXT_TIME_OP, EXT_URL_OP, EXT_APP_OP, EXT_ENV_LOAD_DOTENV,
 };
 use crate::vm::value::{
     ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_BOXED_BOOL, SCHEMA_BOXED_FLOAT,
@@ -229,6 +229,18 @@ impl Vm {
                 self.objs[o_base + a as usize] =
                     exec_env_load_checked(plan, &self.host.permissions).map_err(|e| err_msg(&e))?;
             }
+            EXT_ENV_LOAD_DOTENV => {
+                let Obj::Str(path) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected String path in env.load_dotenv()"));
+                };
+                let override_existing = self.scalars[s_base + c as usize] != 0;
+                self.objs[o_base + a as usize] = exec_load_dotenv_checked(
+                    path.as_str(),
+                    override_existing,
+                    &self.host.permissions,
+                )
+                .map_err(|e| err_msg(&e))?;
+            }
             EXT_CLI_PARSE => {
                 let plan = module
                     .cli_plans
@@ -387,6 +399,9 @@ impl Vm {
             }
             EXT_CHAN_OP => {
                 self.exec_chan_op(s_base, o_base, aux, a, b, c)?;
+            }
+            EXT_REGEX_OP => {
+                self.exec_regex_op(s_base, o_base, aux, a, b, c)?;
             }
             EXT_SPAWN => {
                 struct SpawnGuard(Arc<crate::vm::SpawnTracker>);

@@ -394,6 +394,7 @@ fn encode_val_rule(w: &mut Writer, rule: &CompiledValidationRule) -> Result<(), 
         }
         CompiledValidationRule::RangeInt(lo, hi) => { w.u8(12); w.i64(*lo); w.i64(*hi); }
         CompiledValidationRule::RangeFloat(lo, hi) => { w.u8(13); w.f64(*lo); w.f64(*hi); }
+        CompiledValidationRule::Regex { pattern, .. } => { w.u8(14); w.str(pattern); }
     }
     Ok(())
 }
@@ -421,6 +422,15 @@ fn decode_val_rule(r: &mut Reader<'_>) -> Result<CompiledValidationRule, String>
         11 => CompiledValidationRule::OneOf(r.vec(Reader::str)?),
         12 => CompiledValidationRule::RangeInt(r.i64()?, r.i64()?),
         13 => CompiledValidationRule::RangeFloat(r.f64()?, r.f64()?),
+        14 => {
+            let pattern = r.str()?;
+            let re = crate::native::regex::compile_regex(&pattern)
+                .map_err(|e| format!("Invalid regex pattern '{}' in bundle: {}", pattern, e.message))?;
+            CompiledValidationRule::Regex {
+                pattern,
+                compiled: std::sync::Arc::new(re),
+            }
+        }
         tag => return Err(format!("Invalid ValidationRule tag {} in bundle", tag)),
     })
 }

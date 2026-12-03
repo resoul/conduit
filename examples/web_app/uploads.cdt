@@ -1,0 +1,102 @@
+import * as fs from "cdt.fs"
+import * as http from "cdt.http"
+import * as path from "cdt.path"
+import { Claims, ErrReply, active_work_dir } from "./config"
+
+export struct CookieSessionReply {
+    authenticated: Bool
+    session: String
+}
+
+export struct UploadReply {
+    title: String
+    files: [String]
+    total_bytes: Int
+}
+
+func read_form_email(req: http.Request) -> String | http.HttpError {
+    fields := req.form()?
+    return fields.get("email") ?? ""
+}
+
+export func form_login_handler(req: http.Request) -> http.Response {
+    var email = ""
+    switch read_form_email(req) {
+        case http.HttpError(e):
+            return http.status_json(400, ErrReply(code: e.message))
+        case String(v):
+            email = v
+    }
+    if email.trim().is_empty() {
+        return http.status_json(422, ErrReply(code: "missing_email"))
+    }
+    sid := "sess:{email}"
+    cookie := http.cookie("sid", sid).path("/").max_age(3600).http_only(true).same_site("Lax")
+    resp := http.ok_json(CookieSessionReply(authenticated: true, session: sid))
+    switch resp.set_cookie(cookie) {
+        case http.Response(r):
+            return r
+        case http.HttpError(e):
+            return http.status_json(500, ErrReply(code: e.message))
+    }
+}
+
+export func session_handler(req: http.Request) -> http.Response {
+    sid := req.cookie("sid") ?? ""
+    if sid.is_empty() {
+        return http.status_json(401, ErrReply(code: "missing_session_cookie"))
+    }
+    return http.ok_json(CookieSessionReply(authenticated: true, session: sid))
+}
+
+export func logout_handler(_req: http.Request) -> http.Response {
+    resp := http.ok_json(CookieSessionReply(authenticated: false, session: ""))
+    switch resp.clear_cookie("sid") {
+        case http.Response(r):
+            return r
+        case http.HttpError(e):
+            return http.status_json(500, ErrReply(code: e.message))
+    }
+}
+
+export func upload_handler(req: http.Request, _claims: Claims) -> http.Response {
+    switch req.multipart(1048576, 8) {
+        case http.HttpError(e):
+            return http.status_json(400, ErrReply(code: e.message))
+        case http.MultipartForm(form):
+            dir := path.join(active_work_dir(), "uploads")
+            switch fs.mkdir_all(dir) {
+                case fs.FsError(e):
+                    return http.status_json(500, ErrReply(code: e.message))
+                case Void:
+            }
+
+            var saved_names: [String] = []
+            var total_bytes = 0
+            for f in form.files {
+                var fname = f.filename
+                if fname.is_empty() {
+                    fname = "upload.bin"
+                }
+                switch path.safe_join(dir, fname) {
+                    case nil:
+                        return http.status_json(400, ErrReply(code: "unsafe_upload_path"))
+                    case String(dest):
+                        switch fs.write_atomic(dest, "{f.data}") {
+                            case fs.FsError(e):
+                                return http.status_json(500, ErrReply(code: e.message))
+                            case Void:
+                                saved_names.append(fname)
+                                total_bytes = total_bytes + f.size
+                        }
+                }
+            }
+
+            title := form.fields.get("title") ?? "untitled"
+            return http.status_json(201, UploadReply(
+                title: title,
+                files: saved_names,
+                total_bytes: total_bytes,
+            ))
+    }
+}

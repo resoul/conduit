@@ -206,6 +206,7 @@ fn compile_field_rule(
             "min_len" | "max_len" => compile_len_rule(bname, &ann.args, field_ty),
             "range" => compile_range_rule(&ann.args, field_ty),
             "one_of" => compile_one_of_rule(&ann.args, field_ty),
+            "regex" => compile_regex_rule(&ann.args, field_ty),
             other => Err(format!("'cdt.validation.{}' is not a validator", other)),
         };
     }
@@ -390,6 +391,27 @@ fn compile_one_of_rule(args: &[Expr], field_ty: &Type) -> Result<CompiledValidat
         values.push(s.clone());
     }
     Ok(CompiledValidationRule::OneOf(values))
+}
+
+fn compile_regex_rule(args: &[Expr], field_ty: &Type) -> Result<CompiledValidationRule, String> {
+    if *field_ty != Type::String {
+        return Err(format!(
+            "Field type '{}' is not compatible with '@validation.regex' (expected String)",
+            field_ty
+        ));
+    }
+    if args.len() != 1 {
+        return Err("@validation.regex requires 1 String literal pattern argument".to_string());
+    }
+    let ExprKind::String(pat) = &args[0].kind else {
+        return Err("@validation.regex expects a String literal pattern".to_string());
+    };
+    let compiled = crate::native::regex::compile_regex(pat)
+        .map_err(|err| format!("Invalid pattern in '@validation.regex': {}", err.message))?;
+    Ok(CompiledValidationRule::Regex {
+        pattern: pat.clone(),
+        compiled: std::sync::Arc::new(compiled),
+    })
 }
 
 fn push_const_validator_arg(

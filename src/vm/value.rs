@@ -284,6 +284,9 @@ pub const SCHEMA_APP_HANDLE: u32 = 0xFFFF_0058;
 pub const SCHEMA_HTTP_COOKIE: u32 = 0xFFFF_0059;
 pub const SCHEMA_HTTP_UPLOADED_FILE: u32 = 0xFFFF_005A;
 pub const SCHEMA_HTTP_MULTIPART_FORM: u32 = 0xFFFF_005B;
+pub const SCHEMA_REGEX: u32 = 0xFFFF_005C;
+pub const SCHEMA_REGEX_MATCH: u32 = 0xFFFF_005D;
+pub const SCHEMA_REGEX_ERROR: u32 = 0xFFFF_005E;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -312,6 +315,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_CACHE_ERROR
             | SCHEMA_REDIS_ERROR
             | SCHEMA_APP_ERROR
+            | SCHEMA_REGEX_ERROR
     )
 }
 
@@ -747,6 +751,19 @@ pub enum DeferredField {
         value: Obj,
         resolved: OnceLock<Obj>,
     },
+    LossyUtf8 {
+        bytes: Arc<Vec<u8>>,
+        resolved: OnceLock<Obj>,
+    },
+    HttpHeaders {
+        raw: Arc<Vec<(Arc<VmString>, Vec<u8>)>>,
+        binary: bool,
+        resolved: OnceLock<Obj>,
+    },
+    HttpQuery {
+        raw: String,
+        resolved: OnceLock<Obj>,
+    },
 }
 
 impl DeferredField {
@@ -754,7 +771,23 @@ impl DeferredField {
     pub(crate) fn as_single_map_entry(&self) -> Option<(&Arc<VmString>, &Obj)> {
         match self {
             Self::SingleMapEntry { key, value, .. } => Some((key, value)),
-            Self::Init(_) => None,
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_raw_http_headers(&self) -> Option<&[(Arc<VmString>, Vec<u8>)]> {
+        match self {
+            Self::HttpHeaders { raw, .. } => Some(raw.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_raw_http_query(&self) -> Option<&str> {
+        match self {
+            Self::HttpQuery { raw, .. } => Some(raw.as_str()),
+            _ => None,
         }
     }
 
@@ -764,6 +797,15 @@ impl DeferredField {
             Self::SingleMapEntry { key, value, resolved } => resolved.get_or_init(|| {
                 let entry = (MapKey::Str(Arc::clone(key)), MapVal::Obj(value.clone()));
                 Obj::Map(Arc::new(OrderedMap::from_vec(vec![entry])))
+            }),
+            Self::LossyUtf8 { bytes, resolved } => resolved.get_or_init(|| {
+                Obj::str(String::from_utf8_lossy(bytes).into_owned())
+            }),
+            Self::HttpHeaders { raw, binary, resolved } => resolved.get_or_init(|| {
+                crate::native::http::build_request_headers(raw, *binary)
+            }),
+            Self::HttpQuery { raw, resolved } => resolved.get_or_init(|| {
+                crate::native::http::query_map(raw)
             }),
         }
     }
@@ -789,6 +831,7 @@ pub enum Obj {
     Map(Arc<OrderedMap>),
     Closure(Arc<ClosureData>),
     DbQuery(Arc<crate::native::db_query::DbQueryBuilder>),
+    Regex(Arc<crate::native::regex::CompiledRegex>),
     Func(u32),
 }
 
@@ -806,6 +849,34 @@ impl Obj {
     pub(crate) fn deferred_map_entry(key: Arc<VmString>, value: Obj) -> Self {
         Obj::DeferredField(Arc::new(DeferredField::SingleMapEntry {
             key, value, resolved: OnceLock::new(),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn deferred_lossy_utf8(bytes: Arc<Vec<u8>>) -> Self {
+        Obj::DeferredField(Arc::new(DeferredField::LossyUtf8 {
+            bytes,
+            resolved: OnceLock::new(),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn deferred_http_headers(
+        raw: Arc<Vec<(Arc<VmString>, Vec<u8>)>>,
+        binary: bool,
+    ) -> Self {
+        Obj::DeferredField(Arc::new(DeferredField::HttpHeaders {
+            raw,
+            binary,
+            resolved: OnceLock::new(),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn deferred_http_query(raw: String) -> Self {
+        Obj::DeferredField(Arc::new(DeferredField::HttpQuery {
+            raw,
+            resolved: OnceLock::new(),
         }))
     }
 
@@ -890,6 +961,7 @@ impl Obj {
             }
             Obj::Map(_) => "<map>".to_string(),
             Obj::DbQuery(_) => "<query>".to_string(),
+            Obj::Regex(_) => "<regex>".to_string(),
             Obj::Closure(_) | Obj::Func(_) => "<func>".to_string(),
         }
     }
@@ -911,6 +983,7 @@ impl PartialEq for Obj {
             (Obj::Map(a), Obj::Map(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
             (Obj::Closure(a), Obj::Closure(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
             (Obj::DbQuery(a), Obj::DbQuery(b)) => Arc::ptr_eq(a, b),
+            (Obj::Regex(a), Obj::Regex(b)) => Arc::ptr_eq(a, b),
             (Obj::Func(a), Obj::Func(b)) => a == b,
             _ => false,
         }

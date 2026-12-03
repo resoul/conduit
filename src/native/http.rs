@@ -924,6 +924,8 @@ fn make_static_ct_headers(ct: Option<&str>) -> Obj {
     Obj::Map(Arc::new(headers))
 }
 
+static EMPTY_STR: LazyLock<Obj> = LazyLock::new(|| Obj::Str(Arc::new(VmString::from(""))));
+static EMPTY_BYTES: LazyLock<Obj> = LazyLock::new(|| Obj::Bytes(Arc::new(Vec::new())));
 static HEADERS_EMPTY: LazyLock<Obj> = LazyLock::new(|| make_static_ct_headers(None));
 static HEADERS_TEXT: LazyLock<Obj> =
     LazyLock::new(|| make_static_ct_headers(Some("text/plain; charset=utf-8")));
@@ -931,6 +933,36 @@ static HEADERS_HTML: LazyLock<Obj> =
     LazyLock::new(|| make_static_ct_headers(Some("text/html; charset=utf-8")));
 static HEADERS_JSON: LazyLock<Obj> =
     LazyLock::new(|| make_static_ct_headers(Some("application/json")));
+static HEADERS_JSON_UTF8: LazyLock<Obj> =
+    LazyLock::new(|| make_static_ct_headers(Some("application/json; charset=utf-8")));
+
+#[inline]
+fn obj_map_ptr(obj: &Obj) -> *const OrderedMap {
+    match obj {
+        Obj::Map(arc) => Arc::as_ptr(arc),
+        _ => std::ptr::null(),
+    }
+}
+
+/// Returns preformatted lowercase HTTP header wire bytes (including trailing CRLF)
+/// when `map` points to one of the static content-type header singletons.
+#[inline]
+pub(crate) fn static_ct_wire_bytes(map: &OrderedMap) -> Option<&'static [u8]> {
+    let ptr: *const OrderedMap = map;
+    if std::ptr::eq(ptr, obj_map_ptr(&HEADERS_EMPTY)) {
+        Some(b"")
+    } else if std::ptr::eq(ptr, obj_map_ptr(&HEADERS_TEXT)) {
+        Some(b"content-type: text/plain; charset=utf-8\r\n")
+    } else if std::ptr::eq(ptr, obj_map_ptr(&HEADERS_HTML)) {
+        Some(b"content-type: text/html; charset=utf-8\r\n")
+    } else if std::ptr::eq(ptr, obj_map_ptr(&HEADERS_JSON)) {
+        Some(b"content-type: application/json\r\n")
+    } else if std::ptr::eq(ptr, obj_map_ptr(&HEADERS_JSON_UTF8)) {
+        Some(b"content-type: application/json; charset=utf-8\r\n")
+    } else {
+        None
+    }
+}
 
 #[inline]
 pub fn make_response_with_body_obj(status: i64, body: Obj, content_type: Option<&str>) -> Obj {
@@ -939,6 +971,7 @@ pub fn make_response_with_body_obj(status: i64, body: Obj, content_type: Option<
         Some("text/plain; charset=utf-8") => HEADERS_TEXT.clone(),
         Some("text/html; charset=utf-8") => HEADERS_HTML.clone(),
         Some("application/json") => HEADERS_JSON.clone(),
+        Some("application/json; charset=utf-8") => HEADERS_JSON_UTF8.clone(),
         Some(other) => make_static_ct_headers(Some(other)),
     };
     let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 2);
@@ -1041,31 +1074,68 @@ impl RawHttpRequest {
         let mut req = StructData::new(SCHEMA_HTTP_REQUEST, 0, 8);
         req.set_obj(0, Obj::Str(self.method));
         req.set_obj(1, Obj::str(self.path));
-        let body = Arc::new(self.body);
-        let text = Arc::clone(&body);
-        req.set_obj(2, Obj::deferred_field(move || {
-            Obj::str(String::from_utf8_lossy(&text).into_owned())
-        }));
-        req.set_obj(6, Obj::Bytes(body));
+        if self.body.is_empty() {
+            req.set_obj(2, EMPTY_STR.clone());
+            req.set_obj(6, EMPTY_BYTES.clone());
+        } else {
+            let body = Arc::new(self.body);
+            req.set_obj(2, Obj::deferred_lossy_utf8(Arc::clone(&body)));
+            req.set_obj(6, Obj::Bytes(body));
+        }
         if self.headers.is_empty() {
             req.set_obj(3, HEADERS_EMPTY.clone());
             req.set_obj(7, HEADERS_EMPTY.clone());
         } else {
             let headers = Arc::new(self.headers);
-            let text_headers = Arc::clone(&headers);
-            req.set_obj(3, Obj::deferred_field(move || build_request_headers(&text_headers, false)));
-            req.set_obj(7, Obj::deferred_field(move || build_request_headers(&headers, true)));
+            req.set_obj(3, Obj::deferred_http_headers(Arc::clone(&headers), false));
+            req.set_obj(7, Obj::deferred_http_headers(headers, true));
         }
         let query = self.query;
         req.set_obj(4, if query.is_empty() { HEADERS_EMPTY.clone() } else {
-            Obj::deferred_field(move || query_map(&query))
+            Obj::deferred_http_query(query)
         });
         req.set_obj(5, HEADERS_EMPTY.clone());
         Obj::Record(Arc::new(req))
     }
 }
 
-fn build_request_headers(headers: &[(Arc<VmString>, Vec<u8>)], binary: bool) -> Obj {
+pub(crate) fn extract_raw_header_str<'a>(
+    headers: &'a [(Arc<VmString>, Vec<u8>)],
+    name: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if name.eq_ignore_ascii_case("cookie") {
+        let mut first: Option<&[u8]> = None;
+        let mut joined: Option<Vec<u8>> = None;
+        for (key, value) in headers {
+            if key.as_str().eq_ignore_ascii_case("cookie") {
+                if let Some(buf) = &mut joined {
+                    buf.extend_from_slice(b"; ");
+                    buf.extend_from_slice(value);
+                } else if let Some(prev) = first {
+                    let mut buf = Vec::with_capacity(prev.len() + 2 + value.len());
+                    buf.extend_from_slice(prev);
+                    buf.extend_from_slice(b"; ");
+                    buf.extend_from_slice(value);
+                    joined = Some(buf);
+                } else {
+                    first = Some(value.as_slice());
+                }
+            }
+        }
+        return if let Some(buf) = joined {
+            Some(std::borrow::Cow::Owned(String::from_utf8_lossy(&buf).into_owned()))
+        } else {
+            first.map(String::from_utf8_lossy)
+        };
+    }
+    headers
+        .iter()
+        .rev()
+        .find(|(key, _)| key.as_str().eq_ignore_ascii_case(name))
+        .map(|(_, value)| String::from_utf8_lossy(value))
+}
+
+pub(crate) fn build_request_headers(headers: &[(Arc<VmString>, Vec<u8>)], binary: bool) -> Obj {
     let mut map = OrderedMap::with_capacity(headers.len());
     let mut joined_cookie: Option<Vec<u8>> = None;
     for (key, value) in headers {
@@ -1097,12 +1167,36 @@ fn build_request_headers(headers: &[(Arc<VmString>, Vec<u8>)], binary: bool) -> 
     Obj::Map(Arc::new(map))
 }
 
-fn query_map(raw: &str) -> Obj {
+#[inline]
+fn decode_query_part(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(
+            crate::native::url::percent_decode(s, true).unwrap_or_else(|_| s.to_string()),
+        )
+    }
+}
+
+pub(crate) fn lookup_raw_query_param(raw: &str, key: &str) -> Option<String> {
+    for pair in raw.rsplit('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_query_part(raw_k).as_ref() == key {
+            return Some(decode_query_part(raw_v).into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn query_map(raw: &str) -> Obj {
     let pairs = raw.split('&').filter(|pair| !pair.is_empty()).map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         (
-            crate::native::url::percent_decode(k, true).unwrap_or_else(|_| k.to_string()),
-            crate::native::url::percent_decode(v, true).unwrap_or_else(|_| v.to_string()),
+            decode_query_part(k).into_owned(),
+            decode_query_part(v).into_owned(),
         )
     }).collect();
     map_from_pairs(pairs)
@@ -1623,6 +1717,62 @@ pub fn reason_phrase(status: i64) -> &'static str {
     }
 }
 
+#[inline]
+fn format_u64_bytes(mut val: u64, tmp: &mut [u8; 20]) -> &[u8] {
+    if val == 0 {
+        tmp[19] = b'0';
+        return &tmp[19..];
+    }
+    let mut pos = 20;
+    while val > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    &tmp[pos..]
+}
+
+#[inline]
+fn format_response_head_prefix(
+    dst: &mut [u8],
+    status: i64,
+    content_length: u64,
+    keep_alive: bool,
+) -> usize {
+    let mut pos = 0;
+    let mut push_slice = |s: &[u8]| {
+        dst[pos..pos + s.len()].copy_from_slice(s);
+        pos += s.len();
+    };
+    push_slice(b"HTTP/1.1 ");
+    let s = status as u32;
+    let status_digits = [
+        b'0' + ((s / 100) % 10) as u8,
+        b'0' + ((s / 10) % 10) as u8,
+        b'0' + (s % 10) as u8,
+    ];
+    push_slice(&status_digits);
+    push_slice(b" ");
+    push_slice(reason_phrase(status).as_bytes());
+    push_slice(b"\r\nContent-Length: ");
+    let mut num_tmp = [0u8; 20];
+    push_slice(format_u64_bytes(content_length, &mut num_tmp));
+    push_slice(if keep_alive {
+        b"\r\nConnection: keep-alive\r\n"
+    } else {
+        b"\r\nConnection: close\r\n"
+    });
+    pos
+}
+
+#[inline]
+fn should_skip_response_header(name: &str, has_extra_cookies: bool) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || (has_extra_cookies && name.eq_ignore_ascii_case("set-cookie"))
+}
+
 pub fn write_http_response_head_with_cookies<W: Write>(
     writer: &mut W,
     status: i64,
@@ -1637,15 +1787,23 @@ pub fn write_http_response_head_with_cookies<W: Write>(
             "invalid HTTP status code",
         ));
     }
+    if extra_set_cookies.is_empty()
+        && let Some(static_ct) = headers.map_or(Some(b"".as_slice()), static_ct_wire_bytes)
+    {
+        let mut buf = [0u8; 256];
+        let mut pos = format_response_head_prefix(&mut buf, status, content_length, keep_alive);
+        buf[pos..pos + static_ct.len()].copy_from_slice(static_ct);
+        pos += static_ct.len();
+        buf[pos..pos + 2].copy_from_slice(b"\r\n");
+        pos += 2;
+        return writer.write_all(&buf[..pos]);
+    }
+    let has_extra_cookies = !extra_set_cookies.is_empty();
     if let Some(map) = headers {
         for (k, v) in map.entries.iter() {
             if let (MapKey::Str(ks), MapVal::Obj(Obj::Str(vs))) = (k, v) {
                 let k_str = ks.as_str();
-                if k_str.eq_ignore_ascii_case("content-length")
-                    || k_str.eq_ignore_ascii_case("connection")
-                    || k_str.eq_ignore_ascii_case("transfer-encoding")
-                    || (!extra_set_cookies.is_empty() && k_str.eq_ignore_ascii_case("set-cookie"))
-                {
+                if should_skip_response_header(k_str, has_extra_cookies) {
                     continue;
                 }
                 if !is_valid_header_name(k_str) || !is_valid_header_value(vs.as_str()) {
@@ -1671,35 +1829,33 @@ pub fn write_http_response_head_with_cookies<W: Write>(
             ));
         }
     }
-    write!(
-        writer,
-        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
-        status,
-        reason_phrase(status),
-        content_length,
-        if keep_alive { "keep-alive" } else { "close" }
-    )?;
+    let mut prefix = [0u8; 128];
+    let prefix_len = format_response_head_prefix(&mut prefix, status, content_length, keep_alive);
+    let mut wire = Vec::with_capacity(prefix_len + 128);
+    wire.extend_from_slice(&prefix[..prefix_len]);
     if let Some(map) = headers {
         for (k, v) in map.entries.iter() {
             if let (MapKey::Str(ks), MapVal::Obj(Obj::Str(vs))) = (k, v) {
                 let k_str = ks.as_str();
-                if k_str.eq_ignore_ascii_case("content-length")
-                    || k_str.eq_ignore_ascii_case("connection")
-                    || k_str.eq_ignore_ascii_case("transfer-encoding")
-                    || (!extra_set_cookies.is_empty() && k_str.eq_ignore_ascii_case("set-cookie"))
-                {
+                if should_skip_response_header(k_str, has_extra_cookies) {
                     continue;
                 }
-                write!(writer, "{}: {}\r\n", k_str, vs.as_str())?;
+                wire.extend_from_slice(k_str.as_bytes());
+                wire.extend_from_slice(b": ");
+                wire.extend_from_slice(vs.as_bytes());
+                wire.extend_from_slice(b"\r\n");
             }
         }
     }
     for cookie in extra_set_cookies {
         if let Obj::Str(val) = cookie {
-            write!(writer, "Set-Cookie: {}\r\n", val.as_str())?;
+            wire.extend_from_slice(b"Set-Cookie: ");
+            wire.extend_from_slice(val.as_bytes());
+            wire.extend_from_slice(b"\r\n");
         }
     }
-    writer.write_all(b"\r\n")
+    wire.extend_from_slice(b"\r\n");
+    writer.write_all(&wire)
 }
 
 pub fn write_http_response_head<W: Write>(

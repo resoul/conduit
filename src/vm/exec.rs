@@ -439,6 +439,7 @@ impl Vm {
                     } else {
                         match o_ref!(src_obj) {
                             Obj::Record(rec) => rec.schema_id.wrapping_sub(first_tag),
+                            Obj::Regex(_) => crate::vm::value::SCHEMA_REGEX.wrapping_sub(first_tag),
                             _ => u32::MAX,
                         }
                     };
