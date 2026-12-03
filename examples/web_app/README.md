@@ -7,7 +7,7 @@ Full-stack multi-module Conduit web service combining HTTP routing, JWT guards, 
 - `config.cdt` — `WebConfig` / `ServiceConfig`, `.env` loader (`env.load_dotenv`), `@validation.regex`
 - `db.cdt` — `User` `@db.table` model, `migration`s, declarative `query`, PostgreSQL/MySQL `cdt.db` demo
 - `uploads.cdt` — `req.form()`, `http.cookie()` / `set_cookie` / `clear_cookie` / `req.cookie()`, `req.multipart()` + `path.safe_join` + `fs.write_bytes`
-- `main.cdt` — `AuthApi` router, `guard require_jwt`, `app WebService`, offline self-test, live `serve` / `db` entrypoints
+- `main.cdt` — `AuthApi` router (`compress`, `rate_limit`), `guard require_jwt`, `app WebService`, offline self-test, live `serve` / `db` entrypoints
 - `docker-compose.yml` — optional local PostgreSQL & MariaDB containers
 
 ## Commands

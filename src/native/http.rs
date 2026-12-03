@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::native::compress;
 use crate::native::tls::{TlsConfig, TlsVersion, Transport, VerifyMode};
 
 use crate::vm::string::VmString;
@@ -85,6 +86,280 @@ pub struct RouterServerOptions {
     pub trusted_proxies: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IpNet {
+    V4 { addr: u32, mask: u32 },
+    V6 { addr: u128, mask: u128 },
+}
+
+impl IpNet {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ip_part, prefix_part) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip = ip_part.parse::<IpAddr>().ok()?.to_canonical();
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_part {
+                    Some(p) => p.parse::<u32>().ok().filter(|&n| n <= 32)?,
+                    None => 32,
+                };
+                let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                Some(Self::V4 {
+                    addr: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_part {
+                    Some(p) => p.parse::<u32>().ok().filter(|&n| n <= 128)?,
+                    None => 128,
+                };
+                let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
+                Some(Self::V6 {
+                    addr: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, raw_ip: IpAddr) -> bool {
+        match (self, raw_ip.to_canonical()) {
+            (Self::V4 { addr, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *addr,
+            (Self::V6 { addr, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *addr,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum IpBucket {
+    LoopbackV4,
+    LoopbackV6,
+    V4([u8; 4]),
+    /// IPv6 clients are bucketed by /64 prefix to prevent trivial SLAAC rotation bypasses.
+    V6Prefix([u8; 8]),
+}
+
+impl IpBucket {
+    #[inline]
+    pub(crate) fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) if v4.is_loopback() => Self::LoopbackV4,
+            IpAddr::V4(v4) => Self::V4(v4.octets()),
+            IpAddr::V6(v6) if v6.is_loopback() => Self::LoopbackV6,
+            IpAddr::V6(v6) => {
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&v6.octets()[..8]);
+                Self::V6Prefix(prefix)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RateLimitRule {
+    pub prefix: Option<Box<str>>,
+    pub max_requests: u64,
+    pub window_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitInfo {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitDecision {
+    Allowed(RateLimitInfo),
+    Limited {
+        limit: u64,
+        reset_secs: u64,
+        retry_after_secs: u64,
+    },
+}
+
+const MAX_RATE_LIMIT_BUCKETS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug)]
+struct RateLimitBucketState {
+    window_start: Instant,
+    prev_count: u64,
+    curr_count: u64,
+    expires_at: Instant,
+    last_seen: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct RateLimitStore {
+    buckets: HashMap<(usize, IpBucket), RateLimitBucketState, FxBuildHasher>,
+}
+
+#[inline]
+fn ceil_div_u128(num: u128, den: u128) -> u64 {
+    if num == 0 {
+        return 0;
+    }
+    ((num - 1) / den + 1) as u64
+}
+
+pub(crate) fn resolve_client_ip(
+    peer_ip: Option<IpAddr>,
+    x_forwarded_for: Option<&str>,
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let peer = peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if trusted_proxies.is_empty() || !trusted_proxies.iter().any(|net| net.contains(peer)) {
+        return peer;
+    }
+    let Some(xff) = x_forwarded_for else {
+        return peer;
+    };
+    let mut first_valid = None;
+    for raw_hop in xff.rsplit(',') {
+        let trimmed = raw_hop.trim();
+        let Ok(ip) = trimmed.parse::<IpAddr>() else {
+            continue;
+        };
+        let canonical = ip.to_canonical();
+        first_valid.get_or_insert(canonical);
+        if !trusted_proxies.iter().any(|net| net.contains(canonical)) {
+            return canonical;
+        }
+    }
+    first_valid.unwrap_or(peer)
+}
+
+impl RateLimitStore {
+    pub fn check_rules(
+        &mut self,
+        rules: &[RateLimitRule],
+        path: &str,
+        client_ip: IpAddr,
+        now: Instant,
+    ) -> Option<RateLimitDecision> {
+        let bucket = IpBucket::from_ip(client_ip);
+        let mut updates: Vec<(usize, RateLimitBucketState, RateLimitInfo)> = Vec::new();
+        for (idx, rule) in rules.iter().enumerate() {
+            if let Some(ref prefix) = rule.prefix
+                && !route_prefix_matches(prefix, path)
+            {
+                continue;
+            }
+            if rule.max_requests == 0 || rule.window_ms == 0 {
+                continue;
+            }
+            let win_ms = rule.window_ms;
+            let win_ns = (win_ms as u128).saturating_mul(1_000_000).max(1);
+            let max_scaled = (rule.max_requests as u128).saturating_mul(win_ns);
+            let mut st = self
+                .buckets
+                .get(&(idx, bucket))
+                .copied()
+                .unwrap_or(RateLimitBucketState {
+                    window_start: now,
+                    prev_count: 0,
+                    curr_count: 0,
+                    expires_at: now + Duration::from_millis(win_ms.saturating_mul(2)),
+                    last_seen: now,
+                });
+            let mut elapsed_ns = now.saturating_duration_since(st.window_start).as_nanos();
+            if elapsed_ns >= 2 * win_ns {
+                st.window_start = now;
+                st.prev_count = 0;
+                st.curr_count = 0;
+                elapsed_ns = 0;
+            } else if elapsed_ns >= win_ns {
+                st.window_start += Duration::from_millis(win_ms);
+                st.prev_count = st.curr_count;
+                st.curr_count = 0;
+                elapsed_ns = now.saturating_duration_since(st.window_start).as_nanos();
+            }
+            let remaining_in_win = win_ns.saturating_sub(elapsed_ns);
+            let prev_weighted = (st.prev_count as u128).saturating_mul(remaining_in_win);
+            let current_scaled = prev_weighted + (st.curr_count as u128).saturating_mul(win_ns);
+            let next_scaled = current_scaled + win_ns;
+            let reset_secs = ceil_div_u128(remaining_in_win, 1_000_000_000);
+            if next_scaled > max_scaled {
+                let excess = next_scaled - max_scaled;
+                let wait_ns = if st.prev_count > 0 {
+                    let decay_ns = ceil_div_u128(excess, st.prev_count as u128) as u128;
+                    decay_ns.min(remaining_in_win)
+                } else {
+                    remaining_in_win
+                };
+                let retry_after_secs = ceil_div_u128(wait_ns, 1_000_000_000).max(1);
+                return Some(RateLimitDecision::Limited {
+                    limit: rule.max_requests,
+                    reset_secs,
+                    retry_after_secs,
+                });
+            }
+            st.curr_count = st.curr_count.saturating_add(1);
+            st.last_seen = now;
+            st.expires_at = st.window_start + Duration::from_millis(win_ms.saturating_mul(2));
+            let remaining = ((max_scaled - next_scaled) / win_ns) as u64;
+            updates.push((
+                idx,
+                st,
+                RateLimitInfo {
+                    limit: rule.max_requests,
+                    remaining,
+                    reset_secs,
+                },
+            ));
+        }
+
+        if updates.is_empty() {
+            return None;
+        }
+        let mut best_info: Option<RateLimitInfo> = None;
+        for (idx, st, info) in updates {
+            let key = (idx, bucket);
+            if !self.buckets.contains_key(&key) {
+                self.evict_if_full(now);
+            }
+            self.buckets.insert(key, st);
+            best_info = Some(match best_info {
+                Some(prev) if prev.remaining <= info.remaining => prev,
+                _ => info,
+            });
+        }
+        best_info.map(RateLimitDecision::Allowed)
+    }
+
+    fn evict_if_full(&mut self, now: Instant) {
+        if self.buckets.len() < MAX_RATE_LIMIT_BUCKETS {
+            return;
+        }
+        self.buckets.retain(|_, st| st.expires_at > now);
+        if self.buckets.len() < MAX_RATE_LIMIT_BUCKETS {
+            return;
+        }
+        if let Some(oldest_key) = self
+            .buckets
+            .iter()
+            .min_by_key(|(_, st)| st.last_seen)
+            .map(|(k, _)| *k)
+        {
+            self.buckets.remove(&oldest_key);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_len(&self) -> usize {
+        self.buckets.len()
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RouterState {
     pub routes: Vec<RouteEntry>,
@@ -96,6 +371,10 @@ pub struct RouterState {
     pub statics: Vec<(Box<str>, Box<str>)>,
     pub cors_origin: Option<Box<str>>,
     pub server_opts: RouterServerOptions,
+    pub(crate) trusted_nets: Vec<IpNet>,
+    pub rate_limits: Vec<RateLimitRule>,
+    pub compress_enabled: bool,
+    pub rate_limit_store: Arc<Mutex<RateLimitStore>>,
     pub stop_flag: Arc<AtomicBool>,
     pub listen_addr: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 }
@@ -169,6 +448,192 @@ impl ResolvedStaticFile {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct StaticFileMeta {
+    pub etag: String,
+    pub last_modified: Option<String>,
+    pub total_len: u64,
+}
+
+pub enum StaticFileOutcome {
+    Full {
+        file: ResolvedStaticFile,
+        meta: StaticFileMeta,
+    },
+    Partial {
+        file: ResolvedStaticFile,
+        start: u64,
+        end: u64,
+        meta: StaticFileMeta,
+    },
+    NotModified {
+        content_type: &'static str,
+        meta: StaticFileMeta,
+    },
+    RangeNotSatisfiable {
+        total_len: u64,
+    },
+}
+
+const HTTP_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const HTTP_WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+pub(crate) fn format_http_date(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = (unix_secs % 86_400) as u32;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let wday = HTTP_WEEKDAYS[days.rem_euclid(7) as usize];
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    let mon = HTTP_MONTHS[(month - 1) as usize];
+    format!("{wday}, {day:02} {mon} {year:04} {hh:02}:{mm:02}:{ss:02} GMT")
+}
+
+pub(crate) fn parse_http_date(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let month = HTTP_MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(mon_str))
+        .map(|i| (i + 1) as u32)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    if parts.next().is_some() || year < 1970 {
+        return None;
+    }
+    let mut t = time_str.split(':');
+    let hh: u32 = t.next()?.parse().ok()?;
+    let mm: u32 = t.next()?.parse().ok()?;
+    let ss: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hh >= 24 || mm >= 60 || ss > 60 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        2 if is_leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm.
+    let adj_y = year - i64::from(month <= 2);
+    let era = if adj_y >= 0 { adj_y } else { adj_y - 399 } / 400;
+    let yoe = (adj_y - era * 400) as u32;
+    let m_idx = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_idx + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + u64::from(hh) * 3_600 + u64::from(mm) * 60 + u64::from(ss.min(59)))
+}
+
+#[inline]
+pub(crate) fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
+    #[inline]
+    fn strip_weak(tag: &str) -> &str {
+        let t = tag.trim();
+        t.strip_prefix("W/").unwrap_or(t)
+    }
+    let current_cmp = strip_weak(current_etag);
+    for candidate in if_none_match.split(',') {
+        let trimmed = candidate.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        if strip_weak(trimmed) == current_cmp {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteRangeResult {
+    Ignore,
+    Satisfiable { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+pub(crate) fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRangeResult {
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return ByteRangeResult::Ignore;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRangeResult::Ignore;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ByteRangeResult::Ignore;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRangeResult::Ignore;
+        };
+        if total_len == 0 || suffix == 0 {
+            return ByteRangeResult::Unsatisfiable;
+        }
+        let len = suffix.min(total_len);
+        return ByteRangeResult::Satisfiable {
+            start: total_len - len,
+            end: total_len - 1,
+        };
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRangeResult::Ignore;
+    };
+    if end_str.is_empty() {
+        if start >= total_len {
+            return ByteRangeResult::Unsatisfiable;
+        }
+        return ByteRangeResult::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+    let Ok(end) = end_str.parse::<u64>() else {
+        return ByteRangeResult::Ignore;
+    };
+    if end < start {
+        return ByteRangeResult::Ignore;
+    }
+    if start >= total_len {
+        return ByteRangeResult::Unsatisfiable;
+    }
+    ByteRangeResult::Satisfiable {
+        start,
+        end: end.min(total_len - 1),
+    }
+}
+
 pub fn resolve_static_file(
     statics: &[(Box<str>, Box<str>)],
     method: &str,
@@ -189,6 +654,22 @@ pub fn resolve_static_file_checked(
     path: &str,
     permissions: &crate::vm::Permissions,
 ) -> Option<ResolvedStaticFile> {
+    match resolve_static_file_with_headers(statics, method, path, permissions, None, None, None) {
+        Some(StaticFileOutcome::Full { file, .. }) => Some(file),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_static_file_with_headers(
+    statics: &[(Box<str>, Box<str>)],
+    method: &str,
+    path: &str,
+    permissions: &crate::vm::Permissions,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
+    range_header: Option<&str>,
+) -> Option<StaticFileOutcome> {
     if method != "GET" && method != "HEAD" {
         return None;
     }
@@ -215,33 +696,91 @@ pub fn resolve_static_file_checked(
             return None;
         }
         let content_type = content_type_for_path(&canon);
-        if method == "HEAD" {
-            let Ok(meta) = std::fs::metadata(&canon) else {
+        let mut opened_file = if method == "HEAD" {
+            None
+        } else {
+            let Ok(file) = std::fs::File::open(&canon) else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
-            return Some(ResolvedStaticFile {
+            Some(file)
+        };
+        let meta_res = match opened_file.as_ref() {
+            Some(f) => f.metadata(),
+            None => std::fs::metadata(&canon),
+        };
+        let Ok(fs_meta) = meta_res else {
+            continue;
+        };
+        if !fs_meta.is_file() {
+            continue;
+        }
+        let total_len = fs_meta.len();
+        let mtime_secs = fs_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let etag = format!("W/\"{:x}-{:x}\"", total_len, mtime_secs.unwrap_or(0));
+        let last_modified = mtime_secs.map(format_http_date);
+        let static_meta = StaticFileMeta {
+            etag,
+            last_modified,
+            total_len,
+        };
+
+        let not_modified = if let Some(inm) = if_none_match {
+            etag_matches(inm, &static_meta.etag)
+        } else if let (Some(ims), Some(mtime)) = (if_modified_since, mtime_secs) {
+            parse_http_date(ims).is_some_and(|since| mtime <= since)
+        } else {
+            false
+        };
+        if not_modified {
+            return Some(StaticFileOutcome::NotModified {
                 content_type,
-                body: StaticFileBody::HeadOnly { len: meta.len() },
+                meta: static_meta,
             });
         }
-        let Ok(file) = std::fs::File::open(&canon) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
+
+        if let Some(range_raw) = range_header {
+            match parse_single_byte_range(range_raw, total_len) {
+                ByteRangeResult::Unsatisfiable => {
+                    return Some(StaticFileOutcome::RangeNotSatisfiable { total_len });
+                }
+                ByteRangeResult::Satisfiable { start, end } => {
+                    let part_len = end - start + 1;
+                    let body = if let Some(mut file) = opened_file.take() {
+                        if file.seek(SeekFrom::Start(start)).is_err() {
+                            return None;
+                        }
+                        StaticFileBody::File {
+                            file,
+                            len: part_len,
+                        }
+                    } else {
+                        StaticFileBody::HeadOnly { len: part_len }
+                    };
+                    return Some(StaticFileOutcome::Partial {
+                        file: ResolvedStaticFile { content_type, body },
+                        start,
+                        end,
+                        meta: static_meta,
+                    });
+                }
+                ByteRangeResult::Ignore => {}
+            }
         }
-        return Some(ResolvedStaticFile {
-            content_type,
-            body: StaticFileBody::File {
+
+        let body = match opened_file {
+            Some(file) => StaticFileBody::File {
                 file,
-                len: meta.len(),
+                len: total_len,
             },
+            None => StaticFileBody::HeadOnly { len: total_len },
+        };
+        return Some(StaticFileOutcome::Full {
+            file: ResolvedStaticFile { content_type, body },
+            meta: static_meta,
         });
     }
     None
@@ -1702,8 +2241,10 @@ pub fn reason_phrase(status: i64) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1711,6 +2252,8 @@ pub fn reason_phrase(status: i64) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
@@ -1868,10 +2411,10 @@ pub fn write_http_response_head<W: Write>(
     write_http_response_head_with_cookies(writer, status, content_length, headers, &[], keep_alive)
 }
 
-pub fn write_http_response_ext_with_cookies<W: Write>(
+pub fn write_http_response_bytes_with_cookies<W: Write>(
     writer: &mut W,
     status: i64,
-    body: &str,
+    body: &[u8],
     headers: Option<&OrderedMap>,
     extra_set_cookies: &[Obj],
     keep_alive: bool,
@@ -1885,10 +2428,30 @@ pub fn write_http_response_ext_with_cookies<W: Write>(
         extra_set_cookies,
         keep_alive,
     )?;
-    if !head_only {
-        writer.write_all(body.as_bytes())?;
+    if !head_only && !body.is_empty() {
+        writer.write_all(body)?;
     }
     writer.flush()
+}
+
+pub fn write_http_response_ext_with_cookies<W: Write>(
+    writer: &mut W,
+    status: i64,
+    body: &str,
+    headers: Option<&OrderedMap>,
+    extra_set_cookies: &[Obj],
+    keep_alive: bool,
+    head_only: bool,
+) -> io::Result<()> {
+    write_http_response_bytes_with_cookies(
+        writer,
+        status,
+        body.as_bytes(),
+        headers,
+        extra_set_cookies,
+        keep_alive,
+        head_only,
+    )
 }
 
 pub fn write_http_response_ext<W: Write>(
@@ -2304,6 +2867,22 @@ fn parse_http_response_raw<R: BufRead>(
         buf
     };
 
+    let body_bytes = if !method.eq_ignore_ascii_case("HEAD") && !is_curl && !body_bytes.is_empty() {
+        let content_encoding = headers
+            .iter()
+            .rfind(|(k, _)| k == "content-encoding")
+            .map(|(_, v)| v.trim().to_ascii_lowercase());
+        match content_encoding.as_deref() {
+            Some("gzip") | Some("x-gzip") => compress::gunzip(&body_bytes, MAX_CLIENT_BODY)
+                .map_err(|e| format!("failed to decode gzip response: {}", e))?,
+            Some("deflate") => compress::inflate_deflate_http(&body_bytes, MAX_CLIENT_BODY)
+                .map_err(|e| format!("failed to decode deflate response: {}", e))?,
+            _ => body_bytes,
+        }
+    } else {
+        body_bytes
+    };
+
     Ok((
         RawHttpResponse {
             status,
@@ -2664,6 +3243,12 @@ fn build_http_request_bytes(
         } else {
             req.extend_from_slice(b"Connection: close\r\n");
         }
+    }
+    let has_accept_encoding = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"));
+    if !has_accept_encoding {
+        req.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
     }
     let has_len = headers
         .iter()
@@ -3822,5 +4407,271 @@ mod tests {
             });
             assert!(ok.is_ok(), "HTTP parser panicked on mutation iter {iter}");
         }
+    }
+
+    #[test]
+    fn rate_limit_store_sliding_window_ipv6_proxies_and_eviction() {
+        let base = Instant::now();
+        let rules = vec![
+            RateLimitRule {
+                prefix: None,
+                max_requests: 3,
+                window_ms: 1_000,
+            },
+            RateLimitRule {
+                prefix: Some("/api".into()),
+                max_requests: 2,
+                window_ms: 1_000,
+            },
+        ];
+        let mut store = RateLimitStore::default();
+        let v4_client: IpAddr = "198.51.100.10".parse().unwrap();
+
+        // /health matches only root rule (limit 3)
+        for rem in [2u64, 1, 0] {
+            let dec = store.check_rules(&rules, "/health", v4_client, base);
+            assert_eq!(
+                dec,
+                Some(RateLimitDecision::Allowed(RateLimitInfo {
+                    limit: 3,
+                    remaining: rem,
+                    reset_secs: 1,
+                }))
+            );
+        }
+        assert!(matches!(
+            store.check_rules(&rules, "/health", v4_client, base),
+            Some(RateLimitDecision::Limited {
+                limit: 3,
+                retry_after_secs: 1,
+                ..
+            })
+        ));
+
+        // After full 2 windows elapse, sliding window resets cleanly
+        assert!(matches!(
+            store.check_rules(&rules, "/health", v4_client, base + Duration::from_millis(2_100)),
+            Some(RateLimitDecision::Allowed(RateLimitInfo {
+                limit: 3,
+                remaining: 2,
+                ..
+            }))
+        ));
+
+        // /api shares one bucket per IPv6 /64 prefix
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234::dead:beef".parse().unwrap();
+        let t0 = base + Duration::from_millis(5_000);
+        assert!(matches!(
+            store.check_rules(&rules, "/api/users", v6_a, t0),
+            Some(RateLimitDecision::Allowed(RateLimitInfo {
+                limit: 2,
+                remaining: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            store.check_rules(&rules, "/api/users", v6_b, t0),
+            Some(RateLimitDecision::Allowed(RateLimitInfo {
+                limit: 2,
+                remaining: 0,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            store.check_rules(&rules, "/api/users", v6_b, t0),
+            Some(RateLimitDecision::Limited { limit: 2, .. })
+        ));
+
+        // Halfway through the next window, previous window count decays by half (2 * 0.5 = 1) -> 1 more allowed
+        let t_half = t0 + Duration::from_millis(1_500);
+        assert!(matches!(
+            store.check_rules(&rules, "/api/users", v6_a, t_half),
+            Some(RateLimitDecision::Allowed(RateLimitInfo { limit: 2, .. }))
+        ));
+
+        // Trusted proxy right-to-left X-Forwarded-For resolution
+        let proxies = vec![
+            IpNet::parse("10.0.0.0/8").unwrap(),
+            IpNet::parse("172.16.0.0/12").unwrap(),
+        ];
+        let trusted_peer: IpAddr = "10.0.0.5".parse().unwrap();
+        let untrusted_peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(
+                Some(trusted_peer),
+                Some("198.51.100.7, 172.16.1.2"),
+                &proxies
+            ),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_client_ip(
+                Some(untrusted_peer),
+                Some("198.51.100.7"),
+                &proxies
+            ),
+            untrusted_peer
+        );
+
+        // Bucket table bounds + eviction under > MAX_RATE_LIMIT_BUCKETS distinct IPs
+        let mut big_store = RateLimitStore::default();
+        let cap_rule = vec![RateLimitRule {
+            prefix: None,
+            max_requests: 5,
+            window_ms: 1_000,
+        }];
+        for i in 0..(MAX_RATE_LIMIT_BUCKETS as u32 + 50) {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0b00_0000u32 + i));
+            let t = base + Duration::from_millis((i as u64 / 20_000) * 5_000);
+            let _ = big_store.check_rules(&cap_rule, "/", ip, t);
+        }
+        assert!(big_store.bucket_len() <= MAX_RATE_LIMIT_BUCKETS);
+    }
+
+    #[test]
+    fn static_dates_etag_range_and_client_gzip_deflate() {
+        let ts = 1_700_000_123u64;
+        let formatted = format_http_date(ts);
+        assert_eq!(parse_http_date(&formatted), Some(ts));
+        assert!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").is_some());
+        assert!(parse_http_date("not-a-date").is_none());
+
+        assert!(etag_matches("W/\"10-20\"", "W/\"10-20\""));
+        assert!(etag_matches("\"other\", \"10-20\"", "W/\"10-20\""));
+        assert!(etag_matches("*", "W/\"10-20\""));
+        assert!(!etag_matches("\"nope\"", "W/\"10-20\""));
+
+        assert_eq!(
+            parse_single_byte_range("bytes=0-4", 10),
+            ByteRangeResult::Satisfiable { start: 0, end: 4 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=5-999", 10),
+            ByteRangeResult::Satisfiable { start: 5, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=-3", 10),
+            ByteRangeResult::Satisfiable { start: 7, end: 9 }
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=10-20", 10),
+            ByteRangeResult::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range("bytes=0-1, 4-5", 10),
+            ByteRangeResult::Ignore
+        );
+
+        let dir = std::env::temp_dir().join(format!("cdt_static_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("hello.txt");
+        std::fs::write(&file_path, b"0123456789").unwrap();
+
+        let statics: Vec<(Box<str>, Box<str>)> =
+            vec![("/assets".into(), dir.to_string_lossy().as_ref().into())];
+        let perms = crate::vm::Permissions::allow_all();
+        let full = resolve_static_file_with_headers(
+            &statics,
+            "GET",
+            "/assets/hello.txt",
+            &perms,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let StaticFileOutcome::Full { meta, .. } = full else {
+            panic!("expected Full");
+        };
+        assert_eq!(meta.total_len, 10);
+        assert!(meta.last_modified.is_some());
+
+        let not_mod = resolve_static_file_with_headers(
+            &statics,
+            "GET",
+            "/assets/hello.txt",
+            &perms,
+            Some(&meta.etag),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(not_mod, StaticFileOutcome::NotModified { .. }));
+
+        let partial = resolve_static_file_with_headers(
+            &statics,
+            "GET",
+            "/assets/hello.txt",
+            &perms,
+            None,
+            None,
+            Some("bytes=2-5"),
+        )
+        .unwrap();
+        let StaticFileOutcome::Partial {
+            file,
+            start,
+            end,
+            ..
+        } = partial
+        else {
+            panic!("expected Partial");
+        };
+        assert_eq!((start, end), (2, 5));
+        let StaticFileBody::File { mut file, len } = file.body else {
+            panic!("expected File");
+        };
+        assert_eq!(len, 4);
+        let mut slice = vec![0u8; 4];
+        std::io::Read::read_exact(&mut file, &mut slice).unwrap();
+        assert_eq!(&slice, b"2345");
+
+        let unsat = resolve_static_file_with_headers(
+            &statics,
+            "GET",
+            "/assets/hello.txt",
+            &perms,
+            None,
+            None,
+            Some("bytes=99-"),
+        )
+        .unwrap();
+        assert!(matches!(
+            unsat,
+            StaticFileOutcome::RangeNotSatisfiable { total_len: 10 }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Client Accept-Encoding header injection and gzip decompression
+        let parsed = parse_http_url("http://127.0.0.1:8080/data").unwrap();
+        let req_bytes = build_http_request_bytes("GET", &parsed, &[], &[], true).unwrap();
+        let req_str = String::from_utf8(req_bytes).unwrap();
+        assert!(req_str.contains("Accept-Encoding: gzip, deflate\r\n"));
+
+        let custom_req = build_http_request_bytes(
+            "GET",
+            &parsed,
+            &[],
+            &[("Accept-Encoding".to_string(), "identity".to_string())],
+            false,
+        )
+        .unwrap();
+        let custom_str = String::from_utf8(custom_req).unwrap();
+        assert!(custom_str.contains("Accept-Encoding: identity\r\n"));
+        assert!(!custom_str.contains("Accept-Encoding: gzip"));
+
+        let payload = b"conduit gzip client decode test payload ".repeat(10);
+        let gz = compress::gzip_compress(&payload);
+        let mut raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        raw_resp.extend_from_slice(&gz);
+        let mut cursor = Cursor::new(raw_resp);
+        let (decoded, _) = parse_http_response_raw(&mut cursor, "GET", false).unwrap();
+        assert_eq!(decoded.body, payload);
     }
 }

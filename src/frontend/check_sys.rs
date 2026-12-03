@@ -1424,6 +1424,37 @@ impl Checker<'_> {
                 }
                 Ok(Type::Void)
             }
+            ("Router", "rate_limit") => {
+                if args.len() != 2 {
+                    return Err(
+                        "Router.rate_limit(max_requests: Int, window_ms: Int) expects 2 Int arguments"
+                            .to_string(),
+                    );
+                }
+                for (i, arg) in args.iter_mut().enumerate() {
+                    self.check_expr(arg, Some(&Type::Int))?;
+                    if arg.ty != Type::Int {
+                        return Err(format!(
+                            "Router.rate_limit argument {} expects Int, got {}",
+                            i + 1,
+                            arg.ty
+                        ));
+                    }
+                }
+                Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
+            }
+            ("Router", "compress") => {
+                if args.len() > 1 {
+                    return Err("Router.compress(enabled?: Bool) expects 0 or 1 Bool argument".to_string());
+                }
+                if let Some(arg) = args.first_mut() {
+                    self.check_expr(arg, Some(&Type::Bool))?;
+                    if arg.ty != Type::Bool {
+                        return Err(format!("Router.compress expects Bool, got {}", arg.ty));
+                    }
+                }
+                Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
+            }
             ("Router", "on_start" | "on_stop") => {
                 if args.len() != 1 {
                     return Err(format!(
@@ -1720,6 +1751,46 @@ pub(crate) fn ensure_http_router_plan(
                 };
                 entries.push(HttpRouterDeclEntry {
                     kind: HttpRouterDeclKind::Cors(origin.clone()),
+                    handler_name: String::new(),
+                    query_struct: None,
+                    body_struct: None,
+                    guard_handler: None,
+                    auto_response: false,
+                });
+            }
+            "router.rate_limit" => {
+                let Some(Expr { kind: ExprKind::String(prefix), .. }) = ann.args.first() else {
+                    return Err(format!("Invalid rate_limit prefix in router '{}'", router_name));
+                };
+                let Some(Expr { kind: ExprKind::Int(max_requests), .. }) = ann.args.get(1) else {
+                    return Err(format!("Invalid rate_limit count in router '{}'", router_name));
+                };
+                let Some(Expr { kind: ExprKind::Int(window_ms), .. }) = ann.args.get(2) else {
+                    return Err(format!("Invalid rate_limit window in router '{}'", router_name));
+                };
+                if *max_requests <= 0 || *window_ms <= 0 {
+                    return Err(format!(
+                        "rate_limit in router '{}' requires positive count and duration",
+                        router_name
+                    ));
+                }
+                entries.push(HttpRouterDeclEntry {
+                    kind: HttpRouterDeclKind::RateLimit {
+                        prefix: (!prefix.is_empty()).then(|| prefix.clone()),
+                        max_requests: *max_requests,
+                        window_ms: *window_ms,
+                    },
+                    handler_name: String::new(),
+                    query_struct: None,
+                    body_struct: None,
+                    guard_handler: None,
+                    auto_response: false,
+                });
+            }
+            "router.compress" => {
+                let enabled = matches!(ann.args.first(), Some(Expr { kind: ExprKind::Bool(true), .. }));
+                entries.push(HttpRouterDeclEntry {
+                    kind: HttpRouterDeclKind::Compress(enabled),
                     handler_name: String::new(),
                     query_struct: None,
                     body_struct: None,

@@ -1217,11 +1217,11 @@ impl Module {
                                     check_o(b, &ctx)?;
                                     check_s(c, &ctx)?;
                                 }
-                                53 | 55 => {
+                                53 | 55 | 75 => {
                                     check_o(a, &ctx)?;
                                     check_s(b, &ctx)?;
                                 }
-                                54 | 56 | 66 | 68 | 70 | 71 => {
+                                54 | 56 | 66 | 68 | 70 | 71 | 74 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                 }

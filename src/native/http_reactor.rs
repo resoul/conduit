@@ -31,6 +31,7 @@ mod imp {
 
     pub(crate) struct ReactorJob {
         pub conn_id: u64,
+        pub peer_ip: IpAddr,
         pub raw: RawHttpRequest,
         pub head_only: bool,
         pub keep_alive: bool,
@@ -791,6 +792,7 @@ mod imp {
     struct ReactorConn<P> {
         stream: TcpStream,
         fd: RawFd,
+        peer_ip: IpAddr,
         _permit: P,
         req_count: usize,
         pending_read: Vec<u8>,
@@ -945,6 +947,7 @@ mod imp {
                 return;
             };
             conn.req_count += 1;
+            let peer_ip = conn.peer_ip;
             let head_only = head.method.eq_ignore_ascii_case("HEAD");
             let keep_alive = head.keep_alive && conn.req_count < self.cfg.max_keepalive_requests;
             let raw = RawHttpRequest {
@@ -964,6 +967,7 @@ mod imp {
             self.clear_deadline(token);
             match job_tx.try_send(ReactorJob {
                 conn_id: token,
+                peer_ip,
                 raw,
                 head_only,
                 keep_alive,
@@ -1613,6 +1617,7 @@ mod imp {
                                         ReactorConn {
                                             stream,
                                             fd,
+                                            peer_ip: peer_addr.ip(),
                                             _permit: permit,
                                             req_count: 0,
                                             pending_read: Vec::new(),

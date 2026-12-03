@@ -7,6 +7,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-04
+
+### Added
+
+* **HTTP Sliding-Window Rate Limiter (`cdt.http`)**:
+  * Added declarative `rate_limit <N> / <duration>` inside `router` root or `group "/prefix" { ... }` blocks and imperative `Router.rate_limit(max_requests: Int, window_ms: Int) -> Router` (`HTTP_ROUTER_RATE_LIMIT = 74`, `src/openapi.rs` `conduit routes` display).
+  * Implemented zero-dependency sliding-window rate limiting in `RateLimitStore` (`src/native/http.rs`, `src/vm/exec_http.rs`) keyed by client IPv4 address / IPv6 `/64` prefix, resolving right-to-left `X-Forwarded-For` hops only when direct peer belongs to `trusted_proxies`, with monotonic `Instant` timing and bounded eviction (`MAX_RATE_LIMIT_BUCKETS = 65_536`).
+  * Emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` on allowed requests and rejects bursts with `429 Too Many Requests`, `Retry-After`, and `X-RateLimit-*` (preserving configured CORS headers).
+* **Advanced Static File Serving (`ETag`, `Last-Modified`, `304`, `Range` / `206` / `416`)**:
+  * Added zero-dependency IMF-fixdate HTTP date formatting/parsing, weak `ETag` generation (`W/"<size_hex>-<mtime_hex>"`), `Last-Modified`, conditional `If-None-Match` / `If-Modified-Since` (`304 Not Modified` without body transfer), `Accept-Ranges: bytes`, and single byte-range streaming (`Range: bytes=...` -> `206 Partial Content` + `Content-Range` via `seek` and `ReactorFileBody`, or `416 Range Not Satisfiable`) in `src/native/http.rs` and `src/vm/exec_http.rs`.
+* **Zero-Dependency `gzip` & `deflate` Compression (`src/native/compress.rs`)**:
+  * Added RFC 1951 DEFLATE decompressor (stored, fixed Huffman, dynamic Huffman), RFC 1952 `gzip` decoder (`FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`, CRC32 + ISIZE verification, strict `max_output` zip-bomb limit), `inflate_deflate_http`, and LZ77 + fixed-Huffman `gzip_compress`.
+  * Updated outbound `http.get` / `http.Client` to advertise `Accept-Encoding: gzip, deflate` by default and transparently decompress `Content-Encoding: gzip`, `x-gzip`, and `deflate` responses.
+  * Added declarative `compress [Bool]` (`router` root) and `Router.compress(enabled?: Bool) -> Router` (`HTTP_ROUTER_COMPRESS = 75`) for automatic server-side `gzip` compression (`>= 256` bytes, compressible `text/*`, JSON, JavaScript, XML, SVG types when `Accept-Encoding` accepts `gzip`, setting `Content-Encoding: gzip` + `Vary: Accept-Encoding` when smaller).
+  * Updated `docs/src/library/http.md`, `docs/src/getting-started/installation.md`, `src/lsp_docs.rs`, `ROADMAP.md`, and added unit, `.cdtb` bundle, and loopback E2E tests.
+
 ### Performance
 
 * **VM Bytecode Optimizer, Execution Fast Paths, Per-Worker HTTP Queues & Release PGO**:

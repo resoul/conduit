@@ -106,6 +106,25 @@ test "http router dispatch, validation 422, forms, and cookies" {
     assert_eq(signed.cookie("uid") ?? "", "ada")
 }
 
+test "http rate limiting returns X-RateLimit headers and 429" {
+    r := build_order_router().rate_limit(2, 10000)
+    empty := Map<String, String>()
+
+    r1 := r.dispatch(http.Request(method: "GET", path: "/health", body: "", headers: empty, query: empty, params: empty))
+    assert_eq(r1.status, 200)
+    assert_eq(r1.headers.get("x-ratelimit-limit") ?? "", "2")
+    assert_eq(r1.headers.get("x-ratelimit-remaining") ?? "", "1")
+
+    r2 := r.dispatch(http.Request(method: "GET", path: "/health", body: "", headers: empty, query: empty, params: empty))
+    assert_eq(r2.status, 200)
+    assert_eq(r2.headers.get("x-ratelimit-remaining") ?? "", "0")
+
+    r3 := r.dispatch(http.Request(method: "GET", path: "/health", body: "", headers: empty, query: empty, params: empty))
+    assert_eq(r3.status, 429)
+    assert_eq(r3.headers.get("x-ratelimit-remaining") ?? "", "0")
+    assert_eq(r3.headers.get("retry-after") ?? "", "10")
+}
+
 test "isolated temp directory, fs.glob, and .env dotenv loading" {
     dir := fs.create_temp_dir("conduit_testing_ex_")?
     defer fs.remove(dir)

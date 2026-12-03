@@ -82,6 +82,7 @@ func session_handler(req: http.Request) -> http.Response {
 }
 
 export router OrderApi "Order service API" {
+    compress
     get "/health" => health_handler
     post "/orders" => create_order_handler
     post "/session" => session_handler

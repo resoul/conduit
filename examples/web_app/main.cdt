@@ -232,16 +232,19 @@ func on_auth_stop() -> Void | cache.CacheError {
     return
 }
 
-router AuthApi "Full-stack Conduit web service (JWT, cookies, forms, uploads, cache, lifecycle)" {
+router AuthApi "Full-stack Conduit web service (JWT, cookies, forms, uploads, cache, rate limit, gzip, lifecycle)" {
     on_start => on_auth_start
     on_stop => on_auth_stop
     cors "*"
+    compress
+    rate_limit 120 / 1m
     get "/health" => health_handler
     post "/auth/login" => login_handler
     post "/auth/form-login" => form_login_handler
     get "/auth/session" => session_handler
     post "/auth/logout" => logout_handler
     group "/api" {
+        rate_limit 60 / 1m
         guard require_jwt {
             get "/me" => me_handler
             post "/notes" => note_handler

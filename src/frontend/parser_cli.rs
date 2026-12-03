@@ -335,10 +335,10 @@ impl Parser {
                 self.expect(&TokenKind::RBrace)?;
                 continue;
             }
-            let TokenKind::Ident(kw) = &tok.kind else {
+                    let TokenKind::Ident(kw) = &tok.kind else {
                 return Err(ParserError {
                     message: format!(
-                        "Expected 'group', 'guard', 'static', 'cors', 'before', 'after', 'get', 'post', 'put', 'delete', 'patch', 'options', 'head', or 'any' in router block, got '{:?}'",
+                        "Expected 'group', 'guard', 'static', 'cors', 'rate_limit', 'compress', 'before', 'after', 'get', 'post', 'put', 'delete', 'patch', 'options', 'head', or 'any' in router block, got '{:?}'",
                         tok.kind
                     ),
                     span: tok.span,
@@ -469,6 +469,69 @@ impl Parser {
                         span,
                     }
                 }
+                "rate_limit" => {
+                    let ntok = self.peek().clone();
+                    let TokenKind::Int(max_reqs) = ntok.kind else {
+                        return Err(ParserError {
+                            message: "Expected positive integer count after 'rate_limit' (e.g. rate_limit 100 / 1m)".to_string(),
+                            span: ntok.span,
+                        });
+                    };
+                    if max_reqs <= 0 {
+                        return Err(ParserError {
+                            message: "Expected positive request count for 'rate_limit'".to_string(),
+                            span: ntok.span,
+                        });
+                    }
+                    self.bump();
+                    self.expect(&TokenKind::Slash)?;
+                    let window_ms = self.parse_positive_duration_ms("rate_limit")?;
+                    FieldAnnotation {
+                        target: "router.rate_limit".to_string(),
+                        args: vec![
+                            str_expr(prefix.to_string(), span),
+                            Expr {
+                                kind: ExprKind::Int(max_reqs),
+                                ty: crate::frontend::types::Type::Void,
+                                span: ntok.span,
+                            },
+                            Expr {
+                                kind: ExprKind::Int(window_ms),
+                                ty: crate::frontend::types::Type::Void,
+                                span,
+                            },
+                        ],
+                        span,
+                    }
+                }
+                "compress" => {
+                    if !prefix.is_empty() || guard_fn.is_some() {
+                        return Err(ParserError {
+                            message: "compress must be declared at the root of a router block".to_string(),
+                            span,
+                        });
+                    }
+                    let enabled = match self.peek().kind {
+                        TokenKind::KwTrue => {
+                            self.bump();
+                            true
+                        }
+                        TokenKind::KwFalse => {
+                            self.bump();
+                            false
+                        }
+                        _ => true,
+                    };
+                    FieldAnnotation {
+                        target: "router.compress".to_string(),
+                        args: vec![Expr {
+                            kind: ExprKind::Bool(enabled),
+                            ty: crate::frontend::types::Type::Void,
+                            span,
+                        }],
+                        span,
+                    }
+                }
                 "get" | "post" | "put" | "delete" | "patch" | "options" | "head" | "any" => {
                     let pspan = self.peek().span;
                     let Some(pat) = self.try_take_string() else {
@@ -504,7 +567,7 @@ impl Parser {
                 other => {
                     return Err(ParserError {
                         message: format!(
-                            "Unknown router member '{}' (expected group, static, cors, before, after, get, post, put, delete, patch, options, head, or any)",
+                            "Unknown router member '{}' (expected group, static, cors, rate_limit, compress, before, after, get, post, put, delete, patch, options, head, or any)",
                             other
                         ),
                         span: tok.span,

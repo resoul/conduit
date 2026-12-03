@@ -24,13 +24,16 @@ use crate::native::http::{format_error_response_bytes, write_http_response_head_
 ))]
 use crate::native::http_reactor::{ReactorFileBody, ReactorJobDispatch};
 use crate::native::crypto::PasswordHashGate;
+use crate::native::compress;
 use crate::native::http::{
-    HttpClientState, MatchedParams, RouteEntry, RouterServerOptions, RouterState,
-    StaticFileBody, extract_raw_header_str, format_503_response_bytes, header_key,
+    HttpClientState, IpNet, MatchedParams, RateLimitDecision, RateLimitInfo, RateLimitRule,
+    RouteEntry, RouterServerOptions, RouterState, StaticFileBody, StaticFileMeta,
+    StaticFileOutcome, extract_raw_header_str, format_503_response_bytes, header_key,
     http_client_bytes_request_checked, http_client_pooled_request_with_options_checked,
     http_client_request_checked, http_client_request_with_timeout_checked, lookup_raw_query_param,
     make_http_client_obj, make_http_error, make_response_obj, make_response_with_body_obj,
-    make_router_obj, resolve_client_url, resolve_static_file_checked, route_prefix_matches,
+    make_router_obj, resolve_client_ip, resolve_client_url, resolve_static_file_with_headers,
+    route_prefix_matches, write_http_response_bytes_with_cookies,
     write_http_response_ext_with_cookies,
 };
 use crate::native::http_forms::{
@@ -63,20 +66,174 @@ fn lookup_header_map(map: &OrderedMap, key: &str) -> Option<Obj> {
 }
 
 #[inline]
-fn request_content_type<'a>(rec: &'a StructData) -> Option<std::borrow::Cow<'a, str>> {
+fn request_header_str<'a>(rec: &'a StructData, name: &str) -> Option<std::borrow::Cow<'a, str>> {
     match rec.raw_obj(3) {
         Obj::DeferredField(df) => {
             if let Some(raw) = df.as_raw_http_headers() {
-                return extract_raw_header_str(raw, "content-type");
+                return extract_raw_header_str(raw, name);
             }
             match df.value() {
-                Obj::Map(m) => find_header_str(m.as_ref(), "content-type").map(std::borrow::Cow::Borrowed),
+                Obj::Map(m) => find_header_str(m.as_ref(), name).map(std::borrow::Cow::Borrowed),
                 _ => None,
             }
         }
-        Obj::Map(m) => find_header_str(m.as_ref(), "content-type").map(std::borrow::Cow::Borrowed),
+        Obj::Map(m) => find_header_str(m.as_ref(), name).map(std::borrow::Cow::Borrowed),
         _ => None,
     }
+}
+
+#[inline]
+fn request_content_type<'a>(rec: &'a StructData) -> Option<std::borrow::Cow<'a, str>> {
+    request_header_str(rec, "content-type")
+}
+
+fn insert_rate_limit_headers(hdrs: &mut OrderedMap, info: RateLimitInfo) {
+    for (k, v) in [
+        ("x-ratelimit-limit", info.limit.to_string()),
+        ("x-ratelimit-remaining", info.remaining.to_string()),
+        ("x-ratelimit-reset", info.reset_secs.to_string()),
+    ] {
+        if lookup_header_map(hdrs, k).is_none() {
+            hdrs.set(MapKey::Str(header_key(k)), MapVal::Obj(Obj::str(&v)));
+        }
+    }
+}
+
+fn build_static_headers(
+    content_type: Option<&str>,
+    meta: &StaticFileMeta,
+    content_range: Option<String>,
+) -> OrderedMap {
+    let mut headers = OrderedMap::with_capacity(6);
+    if let Some(ct) = content_type {
+        headers.set(
+            MapKey::Str(header_key("content-type")),
+            MapVal::Obj(Obj::str(ct)),
+        );
+    }
+    headers.set(
+        MapKey::Str(header_key("etag")),
+        MapVal::Obj(Obj::str(&meta.etag)),
+    );
+    if let Some(ref lm) = meta.last_modified {
+        headers.set(
+            MapKey::Str(header_key("last-modified")),
+            MapVal::Obj(Obj::str(lm)),
+        );
+    }
+    headers.set(
+        MapKey::Str(header_key("accept-ranges")),
+        MapVal::Obj(Obj::str("bytes")),
+    );
+    if let Some(cr) = content_range {
+        headers.set(
+            MapKey::Str(header_key("content-range")),
+            MapVal::Obj(Obj::str(&cr)),
+        );
+    }
+    headers
+}
+
+fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    let Some(raw) = accept_encoding else {
+        return false;
+    };
+    for item in raw.split(',') {
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim();
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            let mut rejected = false;
+            for param in parts {
+                let p = param.trim();
+                if let Some(qval) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
+                    && let Ok(q) = qval.trim().parse::<f32>()
+                    && q == 0.0
+                {
+                    rejected = true;
+                }
+            }
+            if !rejected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    media.starts_with("text/")
+        || matches!(
+            media.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "image/svg+xml"
+                | "application/xhtml+xml"
+        )
+        || media.ends_with("+json")
+        || media.ends_with("+xml")
+}
+
+fn make_compressed_response(
+    status: i64,
+    body: &str,
+    headers: Option<&OrderedMap>,
+    set_cookies: Vec<Obj>,
+) -> Option<(Vec<u8>, OrderedMap, Vec<Obj>)> {
+    if status == 204 || status == 304 || (100..200).contains(&status) || body.len() < 256 {
+        return None;
+    }
+    let hdrs_ref = headers?;
+    if lookup_header_map(hdrs_ref, "content-encoding").is_some() {
+        return None;
+    }
+    let ct_obj = lookup_header_map(hdrs_ref, "content-type")?;
+    let Obj::Str(ct_str) = ct_obj else {
+        return None;
+    };
+    if !is_compressible_content_type(ct_str.as_str()) {
+        return None;
+    }
+    let gz = compress::gzip_compress(body.as_bytes());
+    if gz.len() >= body.len() {
+        return None;
+    }
+    let mut new_hdrs = hdrs_ref.clone();
+    new_hdrs.set(
+        MapKey::Str(header_key("content-encoding")),
+        MapVal::Obj(Obj::str("gzip")),
+    );
+    match lookup_header_map(&new_hdrs, "vary") {
+        Some(Obj::Str(existing)) => {
+            let s = existing.as_str();
+            if s.trim() != "*"
+                && !s
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+            {
+                new_hdrs.set(
+                    MapKey::Str(header_key("vary")),
+                    MapVal::Obj(Obj::str(format!("{}, Accept-Encoding", s))),
+                );
+            }
+        }
+        _ => {
+            new_hdrs.set(
+                MapKey::Str(header_key("vary")),
+                MapVal::Obj(Obj::str("Accept-Encoding")),
+            );
+        }
+    }
+    Some((gz, new_hdrs, set_cookies))
+}
+
+fn make_response_with_headers(status: i64, body: Obj, headers: OrderedMap) -> Obj {
+    let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 2);
+    s.set_scalar(0, status as u64);
+    s.set_obj(0, body);
+    s.set_obj(1, Obj::Map(Arc::new(headers)));
+    Obj::Record(Arc::new(s))
 }
 #[cfg(not(any(
     target_os = "macos",
@@ -99,58 +256,6 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_MAX_KEEPALIVE_REQUESTS: usize = 100;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IpNet {
-    V4 { addr: u32, mask: u32 },
-    V6 { addr: u128, mask: u128 },
-}
-
-impl IpNet {
-    fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let (ip_part, prefix_part) = match trimmed.split_once('/') {
-            Some((ip, p)) => (ip.trim(), Some(p.trim())),
-            None => (trimmed, None),
-        };
-        let ip = ip_part.parse::<IpAddr>().ok()?.to_canonical();
-        match ip {
-            IpAddr::V4(v4) => {
-                let prefix = match prefix_part {
-                    Some(p) => p.parse::<u32>().ok().filter(|&n| n <= 32)?,
-                    None => 32,
-                };
-                let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
-                Some(Self::V4 {
-                    addr: u32::from(v4) & mask,
-                    mask,
-                })
-            }
-            IpAddr::V6(v6) => {
-                let prefix = match prefix_part {
-                    Some(p) => p.parse::<u32>().ok().filter(|&n| n <= 128)?,
-                    None => 128,
-                };
-                let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
-                Some(Self::V6 {
-                    addr: u128::from(v6) & mask,
-                    mask,
-                })
-            }
-        }
-    }
-
-    fn contains(&self, raw_ip: IpAddr) -> bool {
-        match (self, raw_ip.to_canonical()) {
-            (Self::V4 { addr, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *addr,
-            (Self::V6 { addr, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *addr,
-            _ => false,
-        }
-    }
-}
 
 struct HttpServerConfig {
     workers: usize,
@@ -471,6 +576,8 @@ pub const HTTP_REQ_FORM: u8 = 70;
 pub const HTTP_REQ_FORM_ALL: u8 = 71;
 pub const HTTP_REQ_MULTIPART: u8 = 72;
 pub const HTTP_MULTIPART_FIELDS_ALL: u8 = 73;
+pub const HTTP_ROUTER_RATE_LIMIT: u8 = 74;
+pub const HTTP_ROUTER_COMPRESS: u8 = 75;
 
 pub static SIGNAL_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -584,11 +691,14 @@ fn dispatch_one_reactor_job(
     vm: &mut Vm,
     module: &Module,
     rid: usize,
+    peer_ip: IpAddr,
     req_obj: Obj,
     head_only: bool,
     keep_alive: bool,
 ) -> (Vec<u8>, Option<ReactorFileBody>, bool) {
-    let dispatched = match vm.dispatch_router_request_inner(module, 0, 0, rid, req_obj, true) {
+    let dispatched =
+        match vm.dispatch_router_request_with_peer(module, 0, 0, rid, Some(peer_ip), req_obj, true)
+        {
         Ok(d) => d,
         Err(err) => {
             if let Some(secs) = err.retry_after_secs() {
@@ -618,6 +728,32 @@ fn dispatch_one_reactor_job(
                 body,
                 headers,
                 extra_cookies,
+                keep_alive,
+                head_only,
+            )
+            .is_err()
+            {
+                return (
+                    format_error_response_bytes(500, "Internal Server Error"),
+                    None,
+                    false,
+                );
+            }
+            (out, None, keep_alive)
+        }
+        DispatchedHttpResponse::CompressedObj {
+            status,
+            body,
+            headers,
+            set_cookies,
+        } => {
+            let mut out = Vec::with_capacity(256 + body.len());
+            if write_http_response_bytes_with_cookies(
+                &mut out,
+                status,
+                &body,
+                Some(&headers),
+                &set_cookies,
                 keep_alive,
                 head_only,
             )
@@ -703,6 +839,10 @@ fn serve_http_listener_impl(
     };
 
     let workers = cfg.workers;
+    let mut routers = routers;
+    if let Some(router) = routers.get_mut(rid) {
+        router.trusted_nets = cfg.trusted_proxies.clone();
+    }
     let ip_limiter = IpConnLimiter::with_config(workers, cfg.max_conns_per_ip, cfg.trusted_proxies);
     let reactor_cfg = ReactorConfig {
         idle_timeout: cfg.idle_timeout,
@@ -751,6 +891,7 @@ fn serve_http_listener_impl(
                 worker_vm.host.password_hash_gate = worker_hash_gate;
                 while let Ok(job) = job_rx.recv() {
                     let conn_id = job.conn_id;
+                    let peer_ip = job.peer_ip;
                     let head_only = job.head_only;
                     let keep_alive = job.keep_alive;
                     let req_obj = job.raw.into_request_obj();
@@ -759,6 +900,7 @@ fn serve_http_listener_impl(
                             &mut worker_vm,
                             &mod_worker,
                             rid,
+                            peer_ip,
                             req_obj,
                             head_only,
                             keep_alive,
@@ -858,6 +1000,10 @@ fn serve_http_listener_impl(
     cfg: HttpServerConfig,
 ) {
     let workers = cfg.workers;
+    let mut routers = routers;
+    if let Some(router) = routers.get_mut(rid) {
+        router.trusted_nets = cfg.trusted_proxies.clone();
+    }
     let idle_timeout = cfg.idle_timeout;
     let header_timeout = cfg.header_timeout;
     let body_timeout = cfg.body_timeout;
@@ -1001,6 +1147,12 @@ fn serve_http_listener_impl(
 
 enum DispatchedHttpResponse {
     Obj(Obj),
+    CompressedObj {
+        status: i64,
+        body: Vec<u8>,
+        headers: OrderedMap,
+        set_cookies: Vec<Obj>,
+    },
     StaticFile {
         status: i64,
         headers: OrderedMap,
@@ -1170,16 +1322,40 @@ impl Vm {
     ) -> Result<Obj, RuntimeError> {
         match self.dispatch_router_request_inner(module, s_top, o_top, router_id, req_obj, false)? {
             DispatchedHttpResponse::Obj(obj) => Ok(obj),
-            DispatchedHttpResponse::StaticFile { .. } => unreachable!(),
+            DispatchedHttpResponse::CompressedObj { .. }
+            | DispatchedHttpResponse::StaticFile { .. } => unreachable!(),
         }
     }
 
+    #[allow(dead_code)]
     fn dispatch_router_request_inner(
         &mut self,
         module: &Module,
         s_top: usize,
         o_top: usize,
         router_id: usize,
+        req_obj: Obj,
+        allow_file_stream: bool,
+    ) -> Result<DispatchedHttpResponse, RuntimeError> {
+        self.dispatch_router_request_with_peer(
+            module,
+            s_top,
+            o_top,
+            router_id,
+            None,
+            req_obj,
+            allow_file_stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_router_request_with_peer(
+        &mut self,
+        module: &Module,
+        s_top: usize,
+        o_top: usize,
+        router_id: usize,
+        peer_ip: Option<IpAddr>,
         mut req_obj: Obj,
         allow_file_stream: bool,
     ) -> Result<DispatchedHttpResponse, RuntimeError> {
@@ -1197,6 +1373,68 @@ impl Vm {
         };
 
         let cors_origin = self.host.routers[router_id].cors_origin.clone();
+        let mut allowed_rate_limit: Option<RateLimitInfo> = None;
+        if !self.host.routers[router_id].rate_limits.is_empty() {
+            let xff = request_header_str(&source, "x-forwarded-for");
+            let router = &self.host.routers[router_id];
+            let client_ip = resolve_client_ip(peer_ip, xff.as_deref(), &router.trusted_nets);
+            let decision = {
+                let mut store = router
+                    .rate_limit_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                store.check_rules(
+                    &router.rate_limits,
+                    req_path,
+                    client_ip,
+                    std::time::Instant::now(),
+                )
+            };
+            match decision {
+                Some(RateLimitDecision::Allowed(info)) => {
+                    allowed_rate_limit = Some(info);
+                }
+                Some(RateLimitDecision::Limited {
+                    limit,
+                    reset_secs,
+                    retry_after_secs,
+                }) => {
+                    let mut hdrs = OrderedMap::with_capacity(6);
+                    hdrs.set(
+                        MapKey::Str(header_key("content-type")),
+                        MapVal::Obj(Obj::str("text/plain; charset=utf-8")),
+                    );
+                    hdrs.set(
+                        MapKey::Str(header_key("retry-after")),
+                        MapVal::Obj(Obj::str(retry_after_secs.to_string())),
+                    );
+                    hdrs.set(
+                        MapKey::Str(header_key("x-ratelimit-limit")),
+                        MapVal::Obj(Obj::str(limit.to_string())),
+                    );
+                    hdrs.set(
+                        MapKey::Str(header_key("x-ratelimit-remaining")),
+                        MapVal::Obj(Obj::str("0")),
+                    );
+                    hdrs.set(
+                        MapKey::Str(header_key("x-ratelimit-reset")),
+                        MapVal::Obj(Obj::str(reset_secs.to_string())),
+                    );
+                    if let Some(origin) = cors_origin {
+                        hdrs.set(
+                            MapKey::Str(header_key("access-control-allow-origin")),
+                            MapVal::Obj(Obj::str(origin.as_ref())),
+                        );
+                    }
+                    let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 2);
+                    s.set_scalar(0, 429);
+                    s.set_obj(0, Obj::str("Too Many Requests"));
+                    s.set_obj(1, Obj::Map(Arc::new(hdrs)));
+                    return Ok(DispatchedHttpResponse::Obj(Obj::Record(Arc::new(s))));
+                }
+                None => {}
+            }
+        }
         let mut resp = if req_method == "OPTIONS"
             && cors_origin.is_some()
             && self.host.routers[router_id]
@@ -1316,75 +1554,168 @@ impl Vm {
                         )?
                     }
                     Err(status) => {
-                        if let Some(resolved) = resolve_static_file_checked(
+                        let if_none_match = request_header_str(&source, "if-none-match");
+                        let if_modified_since = request_header_str(&source, "if-modified-since");
+                        let range_hdr = request_header_str(&source, "range");
+                        if let Some(outcome) = resolve_static_file_with_headers(
                             &self.host.routers[router_id].statics,
                             req_method,
                             req_path,
                             &self.host.permissions,
+                            if_none_match.as_deref(),
+                            if_modified_since.as_deref(),
+                            range_hdr.as_deref(),
                         ) {
-                            let len = resolved.len();
                             let has_matching_after =
                                 self.host.routers[router_id].after.iter().any(|(prefix, _)| {
                                     prefix
                                         .as_ref()
                                         .is_none_or(|p| route_prefix_matches(p, req_path))
                                 });
-                            if allow_file_stream && !has_matching_after {
-                                let mut headers = OrderedMap::with_capacity(if cors_origin.is_some() { 2 } else { 1 });
-                                headers.set(
-                                    MapKey::Str(header_key("content-type")),
-                                    MapVal::Obj(Obj::str(resolved.content_type)),
-                                );
-                                if let Some(origin) = cors_origin {
-                                    headers.set(
-                                        MapKey::Str(header_key("access-control-allow-origin")),
-                                        MapVal::Obj(Obj::str(origin.as_ref())),
-                                    );
-                                }
-                                if cached_to_restore.is_some() {
-                                    self.host.cached_http_req = cached_to_restore;
-                                }
-                                let file = match resolved.body {
-                                    StaticFileBody::File { file, .. } => Some(file),
-                                    StaticFileBody::HeadOnly { .. } => None,
-                                };
-                                return Ok(DispatchedHttpResponse::StaticFile {
-                                    status: 200,
-                                    headers,
-                                    set_cookies: Vec::new(),
-                                    file,
-                                    len,
-                                });
-                            } else if allow_file_stream {
-                                let file_opt = match resolved.body {
-                                    StaticFileBody::HeadOnly { .. } => None,
-                                    StaticFileBody::File { file, .. } => Some(file),
-                                };
-                                let sentinel_str = Arc::new(VmString::from(""));
-                                static_passthrough = Some((Arc::clone(&sentinel_str), file_opt, len));
-                                make_response_with_body_obj(
-                                    200,
-                                    Obj::Str(sentinel_str),
-                                    Some(resolved.content_type),
-                                )
-                            } else {
-                                match resolved.body {
-                                    StaticFileBody::HeadOnly { .. } => {
-                                        make_response_obj(200, "", Some(resolved.content_type))
+                            match outcome {
+                                StaticFileOutcome::NotModified { content_type: _, meta } => {
+                                    let mut headers = build_static_headers(None, &meta, None);
+                                    if allow_file_stream && !has_matching_after {
+                                        if let Some(origin) = cors_origin {
+                                            headers.set(
+                                                MapKey::Str(header_key("access-control-allow-origin")),
+                                                MapVal::Obj(Obj::str(origin.as_ref())),
+                                            );
+                                        }
+                                        if let Some(rl) = allowed_rate_limit {
+                                            insert_rate_limit_headers(&mut headers, rl);
+                                        }
+                                        if cached_to_restore.is_some() {
+                                            self.host.cached_http_req = cached_to_restore;
+                                        }
+                                        return Ok(DispatchedHttpResponse::StaticFile {
+                                            status: 304,
+                                            headers,
+                                            set_cookies: Vec::new(),
+                                            file: None,
+                                            len: 0,
+                                        });
                                     }
-                                    StaticFileBody::File { mut file, len } => {
-                                        let mut bytes = Vec::with_capacity(
-                                            (len as usize).min(crate::native::http::MAX_BODY),
-                                        );
-                                        if std::io::Read::read_to_end(&mut file, &mut bytes).is_ok() {
-                                            let body = String::from_utf8_lossy(&bytes).into_owned();
-                                            make_response_obj(200, body, Some(resolved.content_type))
-                                        } else {
-                                            make_response_obj(
-                                                404,
-                                                "Not Found",
-                                                Some("text/plain; charset=utf-8"),
-                                            )
+                                    make_response_with_headers(304, Obj::str(""), headers)
+                                }
+                                StaticFileOutcome::RangeNotSatisfiable { total_len } => {
+                                    let mut headers = OrderedMap::with_capacity(3);
+                                    headers.set(
+                                        MapKey::Str(header_key("content-type")),
+                                        MapVal::Obj(Obj::str("text/plain; charset=utf-8")),
+                                    );
+                                    headers.set(
+                                        MapKey::Str(header_key("content-range")),
+                                        MapVal::Obj(Obj::str(format!("bytes */{}", total_len))),
+                                    );
+                                    headers.set(
+                                        MapKey::Str(header_key("accept-ranges")),
+                                        MapVal::Obj(Obj::str("bytes")),
+                                    );
+                                    make_response_with_headers(
+                                        416,
+                                        Obj::str("Range Not Satisfiable"),
+                                        headers,
+                                    )
+                                }
+                                other => {
+                                    let (static_status, resolved, meta, content_range) = match other {
+                                        StaticFileOutcome::Full { file, meta } => {
+                                            (200, file, meta, None)
+                                        }
+                                        StaticFileOutcome::Partial {
+                                            file,
+                                            start,
+                                            end,
+                                            meta,
+                                        } => {
+                                            let cr = format!(
+                                                "bytes {}-{}/{}",
+                                                start, end, meta.total_len
+                                            );
+                                            (206, file, meta, Some(cr))
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    let len = resolved.len();
+                                    let mut headers = build_static_headers(
+                                        Some(resolved.content_type),
+                                        &meta,
+                                        content_range,
+                                    );
+                                    if allow_file_stream && !has_matching_after {
+                                        if let Some(origin) = cors_origin {
+                                            headers.set(
+                                                MapKey::Str(header_key("access-control-allow-origin")),
+                                                MapVal::Obj(Obj::str(origin.as_ref())),
+                                            );
+                                        }
+                                        if let Some(rl) = allowed_rate_limit {
+                                            insert_rate_limit_headers(&mut headers, rl);
+                                        }
+                                        if cached_to_restore.is_some() {
+                                            self.host.cached_http_req = cached_to_restore;
+                                        }
+                                        let file = match resolved.body {
+                                            StaticFileBody::File { file, .. } => Some(file),
+                                            StaticFileBody::HeadOnly { .. } => None,
+                                        };
+                                        return Ok(DispatchedHttpResponse::StaticFile {
+                                            status: static_status,
+                                            headers,
+                                            set_cookies: Vec::new(),
+                                            file,
+                                            len,
+                                        });
+                                    } else if allow_file_stream {
+                                        let file_opt = match resolved.body {
+                                            StaticFileBody::HeadOnly { .. } => None,
+                                            StaticFileBody::File { file, .. } => Some(file),
+                                        };
+                                        let sentinel_str = Arc::new(VmString::from(""));
+                                        static_passthrough =
+                                            Some((Arc::clone(&sentinel_str), file_opt, len));
+                                        make_response_with_headers(
+                                            static_status,
+                                            Obj::Str(sentinel_str),
+                                            headers,
+                                        )
+                                    } else {
+                                        match resolved.body {
+                                            StaticFileBody::HeadOnly { .. } => {
+                                                make_response_with_headers(
+                                                    static_status,
+                                                    Obj::str(""),
+                                                    headers,
+                                                )
+                                            }
+                                            StaticFileBody::File { file, len } => {
+                                                let mut bytes = Vec::with_capacity(
+                                                    (len as usize)
+                                                        .min(crate::native::http::MAX_BODY),
+                                                );
+                                                let mut limited = std::io::Read::take(file, len);
+                                                if std::io::Read::read_to_end(
+                                                    &mut limited,
+                                                    &mut bytes,
+                                                )
+                                                .is_ok()
+                                                {
+                                                    let body = String::from_utf8_lossy(&bytes)
+                                                        .into_owned();
+                                                    make_response_with_headers(
+                                                        static_status,
+                                                        Obj::str(&body),
+                                                        headers,
+                                                    )
+                                                } else {
+                                                    make_response_obj(
+                                                        404,
+                                                        "Not Found",
+                                                        Some("text/plain; charset=utf-8"),
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1418,19 +1749,24 @@ impl Vm {
                 &[req_obj.clone(), resp],
             )?;
         }
-        if let Some(origin) = cors_origin
+        if (cors_origin.is_some() || allowed_rate_limit.is_some())
             && let Obj::Record(ref mut rec_arc) = resp
             && rec_arc.schema_id == SCHEMA_HTTP_RESPONSE
         {
             let rec_mut = Arc::make_mut(rec_arc);
             let mut hdrs = match rec_mut.get_obj(1) {
                 Obj::Map(m) => (**m).clone(),
-                _ => OrderedMap::with_capacity(1),
+                _ => OrderedMap::with_capacity(4),
             };
-            hdrs.set(
-                MapKey::Str(header_key("access-control-allow-origin")),
-                MapVal::Obj(Obj::str(origin.as_ref())),
-            );
+            if let Some(origin) = cors_origin {
+                hdrs.set(
+                    MapKey::Str(header_key("access-control-allow-origin")),
+                    MapVal::Obj(Obj::str(origin.as_ref())),
+                );
+            }
+            if let Some(rl) = allowed_rate_limit {
+                insert_rate_limit_headers(&mut hdrs, rl);
+            }
             rec_mut.set_obj(1, Obj::Map(Arc::new(hdrs)));
         }
         if cached_to_restore.is_some() {
@@ -1462,6 +1798,25 @@ impl Vm {
                 set_cookies,
                 file: file_opt,
                 len: static_len,
+            });
+        }
+        if allow_file_stream
+            && self.host.routers[router_id].compress_enabled
+            && !req_method.eq_ignore_ascii_case("HEAD")
+            && accepts_gzip(request_header_str(&source, "accept-encoding").as_deref())
+            && let Ok((status, body, headers)) = self.extract_response_fields(&resp)
+            && let Some((gz_body, gz_headers, set_cookies)) = make_compressed_response(
+                status,
+                body,
+                headers,
+                self.extract_response_set_cookies(&resp).to_vec(),
+            )
+        {
+            return Ok(DispatchedHttpResponse::CompressedObj {
+                status,
+                body: gz_body,
+                headers: gz_headers,
+                set_cookies,
             });
         }
         Ok(DispatchedHttpResponse::Obj(resp))
@@ -1761,13 +2116,50 @@ impl Vm {
                     return Err(err_msg("Expected [String] in Router.trusted_proxies()"));
                 };
                 let mut cidrs = Vec::with_capacity(items.len());
+                let mut nets = Vec::with_capacity(items.len());
                 for item in items.iter() {
                     let Obj::Str(s) = item else {
                         return Err(err_msg("Expected [String] in Router.trusted_proxies()"));
                     };
+                    if let Some(net) = IpNet::parse(s.as_str()) {
+                        nets.push(net);
+                    }
                     cidrs.push(s.as_str().to_string());
                 }
-                self.host.routers[rid].server_opts.trusted_proxies = cidrs;
+                let router = &mut self.host.routers[rid];
+                router.server_opts.trusted_proxies = cidrs;
+                router.trusted_nets = nets;
+            }
+            HTTP_ROUTER_RATE_LIMIT => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let Obj::Record(packed) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected packed args for Router.rate_limit()"));
+                };
+                let max_requests = packed.get_scalar(0) as i64;
+                let window_ms = packed.get_scalar(1) as i64;
+                if max_requests <= 0 || window_ms <= 0 {
+                    return Err(err_msg(
+                        "rate_limit max_requests and window_ms must be positive integers",
+                    ));
+                }
+                let prefix = if packed.obj_len > 0 {
+                    let Obj::Str(s) = packed.get_obj(0) else {
+                        return Err(err_msg("Expected String prefix for router rate_limit"));
+                    };
+                    Some(s.as_str().into())
+                } else {
+                    None
+                };
+                self.host.routers[rid].rate_limits.push(RateLimitRule {
+                    prefix,
+                    max_requests: max_requests as u64,
+                    window_ms: window_ms as u64,
+                });
+            }
+            HTTP_ROUTER_COMPRESS => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let enabled = self.scalars[s_base + b as usize] != 0;
+                self.host.routers[rid].compress_enabled = enabled;
             }
             HTTP_ROUTE_TYPED_BODY => {
                 let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
@@ -2672,6 +3064,7 @@ fn serve_connection(
 
     #[cfg(not(windows))]
     let _ = stream.set_read_timeout(Some(header_timeout));
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok((mut reader, mut writer)) = deadline_reader_writer_pair(stream, header_timeout)
     else {
@@ -2691,7 +3084,7 @@ fn serve_connection(
                 let head_only = raw.method.eq_ignore_ascii_case("HEAD");
                 let keep_alive = raw.keep_alive && req_count < HTTP_MAX_KEEPALIVE_REQUESTS;
                 let req_obj = raw.into_request_obj();
-                match vm.dispatch_router_request_inner(module, 0, 0, rid, req_obj, true) {
+                match vm.dispatch_router_request_with_peer(module, 0, 0, rid, peer_ip, req_obj, true) {
                     Ok(DispatchedHttpResponse::Obj(resp_obj)) => {
                         let Ok((status, body, headers)) = vm.extract_response_fields(&resp_obj) else {
                             write_error_response(&mut writer, 500, "Internal Server Error");
@@ -2704,6 +3097,27 @@ fn serve_connection(
                             body,
                             headers,
                             extra_cookies,
+                            keep_alive,
+                            head_only,
+                        ) {
+                            if err.kind() == std::io::ErrorKind::InvalidInput {
+                                write_error_response(&mut writer, 500, "Internal Server Error");
+                            }
+                            break;
+                        }
+                    }
+                    Ok(DispatchedHttpResponse::CompressedObj {
+                        status,
+                        body,
+                        headers,
+                        set_cookies,
+                    }) => {
+                        if let Err(err) = write_http_response_bytes_with_cookies(
+                            &mut writer,
+                            status,
+                            &body,
+                            Some(&headers),
+                            &set_cookies,
                             keep_alive,
                             head_only,
                         ) {
@@ -3517,7 +3931,8 @@ mod tests {
                 assert_eq!(status, 200);
                 assert_eq!(body, "public");
             }
-            DispatchedHttpResponse::StaticFile { .. } => panic!("unexpected StaticFile"),
+            DispatchedHttpResponse::StaticFile { .. }
+            | DispatchedHttpResponse::CompressedObj { .. } => panic!("unexpected StaticFile"),
         }
 
         let req_secret = crate::native::http::read_http_request(
@@ -3533,7 +3948,8 @@ mod tests {
                 let (status, _, _) = vm.extract_response_fields(&resp).unwrap();
                 assert_eq!(status, 404);
             }
-            DispatchedHttpResponse::StaticFile { .. } => panic!("denied subdirectory was served"),
+            DispatchedHttpResponse::StaticFile { .. }
+            | DispatchedHttpResponse::CompressedObj { .. } => panic!("denied subdirectory was served"),
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4117,5 +4533,263 @@ mod tests {
         println!(
             "BENCH_V037 W1_val_regex_ms={w1_ms:.2} W2_regex_scan_ms={w2_ms:.2} W3_http_req_ms={w3_ms:.2} W4_http_wire_ms={w4_ms:.2}"
         );
+    }
+
+    #[test]
+    fn http_rate_limit_static_etag_range_and_compress_loopback_e2e() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let tmp = std::env::temp_dir().join(format!("cdt_http_038_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("sample.txt"), b"0123456789ABCDEF").unwrap();
+        let static_dir = tmp.to_string_lossy().replace('\\', "\\\\");
+        let big_payload = "conduit compression payload line; ".repeat(20);
+
+        let src = format!(
+            r#"
+            import * as http from "cdt.http"
+
+            func limited_ok(_req: http.Request) -> http.Response {{
+                return http.text("ok")
+            }}
+
+            func big_text(_req: http.Request) -> http.Response {{
+                return http.text("{big_payload}")
+            }}
+
+            func small_text(_req: http.Request) -> http.Response {{
+                return http.text("tiny")
+            }}
+
+            router Api "V038" {{
+                cors "*"
+                compress true
+                static "/assets" => "{static_dir}"
+                rate_limit 20 / 60s
+
+                get "/big" => big_text
+                get "/small" => small_text
+
+                group "/limited" {{
+                    rate_limit 2 / 60s
+                    get "/ok" => limited_ok
+                }}
+            }}
+
+            export func setup_router() -> http.Router {{
+                r := http.build<Api>()
+                r.workers(2)
+                r.trusted_proxies(["127.0.0.1"])
+                return r
+            }}
+
+            export func client_get_big(url: String) -> String | http.HttpError {{
+                r := http.get(url)?
+                ce := r.headers.get("content-encoding") ?? "none"
+                n := r.body.len()
+                return "{{r.status}}:{{ce}}:{{n}}"
+            }}
+            "#
+        );
+
+        let module = crate::frontend::compile_source(&src).expect("compile 0.3.8 loopback e2e");
+        let setup_fid = module.func_id("setup_router").unwrap();
+        let client_fid = module.func_id("client_get_big").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(sd) = router_obj else {
+            panic!("expected Router");
+        };
+        let rid = sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_mod = Arc::clone(&shared_mod);
+        let srv_stop = Arc::clone(&stop_flag);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                srv_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        fn send_raw(
+            addr: std::net::SocketAddr,
+            raw_req: &str,
+            is_head: bool,
+        ) -> (String, std::collections::HashMap<String, String>, Vec<u8>) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut reader = BufReader::new(s);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).unwrap();
+            let mut hdrs = std::collections::HashMap::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let vv = v.trim().to_string();
+                    if kl == "content-length" {
+                        content_len = vv.parse().unwrap_or(0);
+                    }
+                    hdrs.insert(kl, vv);
+                }
+            }
+            let mut body = vec![0u8; if is_head { 0 } else { content_len }];
+            if !is_head && content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            (status_line, hdrs, body)
+        }
+
+        // 1. Rate limiting with trusted proxy + X-Forwarded-For + CORS preserved on 429
+        let r1_req = "GET /limited/ok HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.50\r\nConnection: close\r\n\r\n";
+        let (st1, h1, _) = send_raw(addr, r1_req, false);
+        assert!(st1.starts_with("HTTP/1.1 200"), "{st1}");
+        assert_eq!(h1.get("x-ratelimit-limit").map(String::as_str), Some("2"));
+        assert_eq!(h1.get("x-ratelimit-remaining").map(String::as_str), Some("1"));
+
+        let (st2, h2, _) = send_raw(addr, r1_req, false);
+        assert!(st2.starts_with("HTTP/1.1 200"), "{st2}");
+        assert_eq!(h2.get("x-ratelimit-remaining").map(String::as_str), Some("0"));
+
+        let (st3, h3, _) = send_raw(addr, r1_req, false);
+        assert!(st3.starts_with("HTTP/1.1 429"), "{st3}");
+        assert!(h3.contains_key("retry-after"));
+        assert_eq!(h3.get("x-ratelimit-remaining").map(String::as_str), Some("0"));
+        assert_eq!(h3.get("access-control-allow-origin").map(String::as_str), Some("*"));
+
+        // Distinct XFF client gets its own quota
+        let other_req = "GET /limited/ok HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.51\r\nConnection: close\r\n\r\n";
+        let (st_other, _, _) = send_raw(addr, other_req, false);
+        assert!(st_other.starts_with("HTTP/1.1 200"), "{st_other}");
+
+        // 2. Static file ETag, Last-Modified, 304, Range/206, and 416
+        let (st_full, h_full, b_full) = send_raw(
+            addr,
+            "GET /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_full.starts_with("HTTP/1.1 200"), "{st_full}");
+        assert_eq!(&b_full, b"0123456789ABCDEF");
+        assert_eq!(h_full.get("accept-ranges").map(String::as_str), Some("bytes"));
+        let etag = h_full.get("etag").unwrap().clone();
+        let last_mod = h_full.get("last-modified").unwrap().clone();
+
+        let (st_304_etag, _, b_304) = send_raw(
+            addr,
+            &format!("GET /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert!(st_304_etag.starts_with("HTTP/1.1 304"), "{st_304_etag}");
+        assert!(b_304.is_empty());
+
+        let (st_304_ims, _, _) = send_raw(
+            addr,
+            &format!("GET /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nIf-Modified-Since: {last_mod}\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert!(st_304_ims.starts_with("HTTP/1.1 304"), "{st_304_ims}");
+
+        let (st_206, h_206, b_206) = send_raw(
+            addr,
+            "GET /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_206.starts_with("HTTP/1.1 206"), "{st_206}");
+        assert_eq!(h_206.get("content-range").map(String::as_str), Some("bytes 4-9/16"));
+        assert_eq!(&b_206, b"456789");
+
+        let (st_206_head, h_206_head, b_206_head) = send_raw(
+            addr,
+            "HEAD /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n",
+            true,
+        );
+        assert!(st_206_head.starts_with("HTTP/1.1 206"), "{st_206_head}");
+        assert_eq!(h_206_head.get("content-length").map(String::as_str), Some("4"));
+        assert_eq!(h_206_head.get("content-range").map(String::as_str), Some("bytes 0-3/16"));
+        assert!(b_206_head.is_empty());
+
+        let (st_416, h_416, _) = send_raw(
+            addr,
+            "GET /assets/sample.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_416.starts_with("HTTP/1.1 416"), "{st_416}");
+        assert_eq!(h_416.get("content-range").map(String::as_str), Some("bytes */16"));
+
+        // 3. Server gzip compression + client transparent decompression
+        let (st_gz, h_gz, b_gz) = send_raw(
+            addr,
+            "GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_gz.starts_with("HTTP/1.1 200"), "{st_gz}");
+        assert_eq!(h_gz.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert_eq!(h_gz.get("vary").map(String::as_str), Some("Accept-Encoding"));
+        assert!(b_gz.len() < big_payload.len());
+        let plain = compress::gunzip(&b_gz, 64 * 1024).unwrap();
+        assert_eq!(plain, big_payload.as_bytes());
+
+        // Accept-Encoding: gzip;q=0 suppresses compression
+        let (st_q0, h_q0, b_q0) = send_raw(
+            addr,
+            "GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_q0.starts_with("HTTP/1.1 200"), "{st_q0}");
+        assert!(!h_q0.contains_key("content-encoding"));
+        assert_eq!(b_q0, big_payload.as_bytes());
+
+        // Small body skips compression even when Accept-Encoding: gzip
+        let (st_sm, h_sm, b_sm) = send_raw(
+            addr,
+            "GET /small HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert!(st_sm.starts_with("HTTP/1.1 200"), "{st_sm}");
+        assert!(!h_sm.contains_key("content-encoding"));
+        assert_eq!(&b_sm, b"tiny");
+
+        // Conduit http.get transparent gzip decode end-to-end
+        let mut client_vm = Vm::new();
+        let url = Obj::str(format!("http://{}/big", addr));
+        let client_res = client_vm
+            .call_obj(&shared_mod, client_fid, &[], &[url])
+            .unwrap();
+        assert_eq!(
+            client_res,
+            Obj::str(format!("200:gzip:{}", big_payload.len()))
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

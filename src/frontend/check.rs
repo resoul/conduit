@@ -40,6 +40,12 @@ pub enum HttpRouterDeclKind {
     GroupAfter(String),
     Static(String, String),
     Cors(String),
+    RateLimit {
+        prefix: Option<String>,
+        max_requests: i64,
+        window_ms: i64,
+    },
+    Compress(bool),
     OnStart,
     OnStop,
     Route(String, String),

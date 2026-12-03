@@ -2129,6 +2129,45 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(router_o)
             }
+            ("Router", "rate_limit") => {
+                let max_s = self.lower_scalar(&args[0])?;
+                let window_s = self.lower_scalar(&args[1])?;
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: 0,
+                    scalar_regs: Box::new([max_s, window_s]),
+                    obj_regs: Box::new([]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_RATE_LIMIT,
+                    a: router_o,
+                    b: packed,
+                    c: 0,
+                });
+                Ok(router_o)
+            }
+            ("Router", "compress") => {
+                let enabled_s = if let Some(arg) = args.first() {
+                    self.lower_scalar(arg)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool { dst: r, val: true });
+                    r
+                };
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_COMPRESS,
+                    a: router_o,
+                    b: enabled_s,
+                    c: 0,
+                });
+                Ok(router_o)
+            }
             _ => Err(format!("Unsupported http.{} method '.{}()'", type_name, method)),
         }
     }
@@ -3445,6 +3484,70 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     });
                     continue;
                 }
+                HttpRouterDeclKind::RateLimit {
+                    prefix,
+                    max_requests,
+                    window_ms,
+                } => {
+                    let max_s = self.alloc_temp_s();
+                    if let Ok(imm) = i32::try_from(max_requests) {
+                        self.ops.push(Op::LoadImmInt { dst: max_s, imm });
+                    } else {
+                        let idx = self.mc.intern_int(max_requests)?;
+                        self.ops.push(Op::LoadConstInt { dst: max_s, idx });
+                    }
+                    let win_s = self.alloc_temp_s();
+                    if let Ok(imm) = i32::try_from(window_ms) {
+                        self.ops.push(Op::LoadImmInt { dst: win_s, imm });
+                    } else {
+                        let idx = self.mc.intern_int(window_ms)?;
+                        self.ops.push(Op::LoadConstInt { dst: win_s, idx });
+                    }
+                    let obj_regs = if let Some(pref) = prefix {
+                        let p_idx = self.mc.intern_str(&pref)?;
+                        let p_reg = self.alloc_temp_o();
+                        self.ops.push(Op::LoadConstObj {
+                            dst_obj: p_reg,
+                            idx: p_idx,
+                        });
+                        Box::new([p_reg]) as Box<[u16]>
+                    } else {
+                        Box::new([]) as Box<[u16]>
+                    };
+                    let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                        schema_id: 0,
+                        scalar_regs: Box::new([max_s, win_s]),
+                        obj_regs,
+                    })?;
+                    let packed = self.alloc_temp_o();
+                    self.ops.push(Op::NewRecord {
+                        dst_obj: packed,
+                        desc_idx,
+                    });
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_HTTP_OP,
+                        aux: HTTP_ROUTER_RATE_LIMIT,
+                        a: router_o,
+                        b: packed,
+                        c: 0,
+                    });
+                    continue;
+                }
+                HttpRouterDeclKind::Compress(enabled) => {
+                    let enabled_s = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool {
+                        dst: enabled_s,
+                        val: enabled,
+                    });
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_HTTP_OP,
+                        aux: HTTP_ROUTER_COMPRESS,
+                        a: router_o,
+                        b: enabled_s,
+                        c: 0,
+                    });
+                    continue;
+                }
                 _ => {}
             }
             let fid = *self
@@ -3605,6 +3708,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             c: ret_kind,
                         });
                     }
+                }
+                HttpRouterDeclKind::RateLimit { .. } | HttpRouterDeclKind::Compress(_) => {
+                    unreachable!("handled before handler lookup");
                 }
             }
         }

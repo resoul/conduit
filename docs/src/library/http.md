@@ -142,7 +142,9 @@ api.close()
 | `workers` | `r.workers(count: Int) -> Void` | Configures the HTTP server worker thread count (`1..=256`). Overridden by `CONDUIT_HTTP_WORKERS`. |
 | `timeouts` | `r.timeouts(idle_ms: Int, header_ms: Int, body_ms: Int) -> Void` | Configures keep-alive idle (`100..=300000` ms), header read (`500..=300000` ms), and body read (`500..=600000` ms) deadlines (non-positive keeps default). Overridden by `CONDUIT_HTTP_*_TIMEOUT_MS`. |
 | `max_conns_per_ip` | `r.max_conns_per_ip(limit: Int) -> Void` | Configures max concurrent connections per remote IPv4 address / IPv6 `/64` prefix (`0` disables per-IP limit). Overridden by `CONDUIT_HTTP_MAX_CONNS_PER_IP`. |
-| `trusted_proxies` | `r.trusted_proxies(cidrs: [String]) -> Void` | List of proxy IP/CIDR ranges (e.g. `["10.0.0.0/8", "172.16.0.0/12"]`) exempt from per-IP connection limits. Overridden by `CONDUIT_HTTP_TRUSTED_PROXIES`. |
+| `trusted_proxies` | `r.trusted_proxies(cidrs: [String]) -> Void` | List of proxy IP/CIDR ranges (e.g. `["10.0.0.0/8", "172.16.0.0/12"]`) exempt from per-IP connection limits and trusted for `X-Forwarded-For` right-to-left resolution. Overridden by `CONDUIT_HTTP_TRUSTED_PROXIES`. |
+| `rate_limit` | `r.rate_limit(max_requests: Int, window_ms: Int) -> Router` | Attaches a sliding-window per-client IP rate limit (`X-RateLimit-*` headers; `429 Too Many Requests` + `Retry-After` on excess). IPv6 addresses are bucketed by `/64` prefix. |
+| `compress` | `r.compress(enabled?: Bool) -> Router` | Enables or disables (`true` by default) automatic `gzip` response compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when `Accept-Encoding` allows `gzip`, adding `Vary: Accept-Encoding`. |
 
 ### Server Configuration Precedence
 
@@ -174,7 +176,9 @@ Inside `router Name { ... }`:
 - `guard auth_user { get "/me" => me }` — Typed route guard block: `auth_user(req: http.Request) -> Ctx | http.Response` short-circuits on `http.Response` or passes `Ctx` as the last typed parameter to handlers inside the block.
 - `@http.query` struct binding — Annotate a struct with `@http.query` to automatically parse and validate `:param` path parameters and `?key=val` query parameters (with defaults and `@validation.*` -> `400 invalid_query` / `422 validation_failed`). Handlers can accept `(http.Request, QueryStruct)`, `(http.Request, QueryStruct, BodyStruct)`, and/or `GuardCtx`.
 - `@http.status(code)` & typed return/error unions — Handlers can return any JSON-serializable type `T`, `Void` (`204`), `T?` (`200`/`404`), `http.Response`, or a union `T | AppError` directly; annotate `error` or `struct` types with `@http.status(404)` (unannotated `error` defaults to `500`, `struct` defaults to `200`). Both `@http.query` parameters and typed return/error responses are reflected in `conduit openapi`.
-- `static "/assets" => "./public"` — Serves static files with `Content-Type` detection and path-traversal protection.
+- `static "/assets" => "./public"` — Serves static files with `Content-Type` detection, path-traversal protection, weak `ETag` / `Last-Modified` conditional validation (`304 Not Modified`), `Accept-Ranges: bytes`, and single byte-range streaming (`206 Partial Content` / `416 Range Not Satisfiable`).
+- `rate_limit 100 / 1m` — Declarative sliding-window rate limit directive allowed at `router` root or inside `group "/prefix" { ... }` blocks; emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers and rejects bursts with `429 Too Many Requests` + `Retry-After`. When the direct peer belongs to `trusted_proxies`, the client IP is resolved right-to-left from `X-Forwarded-For`.
+- `compress` / `compress true` / `compress false` — Enables automatic `gzip` compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when the client accepts `gzip` (`Accept-Encoding`), setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`. Outbound `http.get` / `http.Client` requests advertise `Accept-Encoding: gzip, deflate` and transparently decompress `gzip` / `deflate` responses.
 - `cors "*"` — Automatically handles `OPTIONS` preflight (`204`) and injects `access-control-allow-origin` on responses.
 - `on_start => init_fn` / `on_stop => cleanup_fn` (or `on start => ...` / `on stop => ...`) — Router-scoped lifecycle hooks (`() -> Void` or `() -> Void | Error`).
 

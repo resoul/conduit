@@ -4896,3 +4896,94 @@ fn cdt_env_dotenv_and_fs_utils_e2e() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cdt_http_rate_limit_compress_dsl_and_bundle_e2e() {
+    let src = r#"
+        import * as http from "cdt.http"
+
+        func ping(_req: http.Request) -> http.Response {
+            return http.text("pong")
+        }
+
+        router Api "Limited" {
+            compress true
+            rate_limit 2 / 10s
+
+            get "/ping" => ping
+
+            group "/admin" {
+                rate_limit 1 / 10s
+                get "/stats" => ping
+            }
+        }
+
+        export func test_dsl() -> String {
+            empty := Map.from([("x", "1")])
+            empty.remove("x")
+            r := http.build<Api>()
+            r1 := r.dispatch(http.Request(method: "GET", path: "/ping", body: "", headers: empty, query: empty, params: empty))
+            r2 := r.dispatch(http.Request(method: "GET", path: "/ping", body: "", headers: empty, query: empty, params: empty))
+            r3 := r.dispatch(http.Request(method: "GET", path: "/ping", body: "", headers: empty, query: empty, params: empty))
+            a1 := r.dispatch(http.Request(method: "GET", path: "/admin/stats", body: "", headers: empty, query: empty, params: empty))
+            lim := r1.headers.get("x-ratelimit-limit") ?? ""
+            rem := r1.headers.get("x-ratelimit-remaining") ?? ""
+            ra := r3.headers.get("retry-after") ?? ""
+            return "{r1.status}:{lim}:{rem}|{r2.status}|{r3.status}:{ra}|{a1.status}"
+        }
+
+        export func test_imperative() -> String {
+            empty := Map.from([("x", "1")])
+            empty.remove("x")
+            r := http.router().rate_limit(2, 10000).compress()
+            r.get("/ok", ping)
+            a := r.dispatch(http.Request(method: "GET", path: "/ok", body: "", headers: empty, query: empty, params: empty))
+            b := r.dispatch(http.Request(method: "GET", path: "/ok", body: "", headers: empty, query: empty, params: empty))
+            c := r.dispatch(http.Request(method: "GET", path: "/ok", body: "", headers: empty, query: empty, params: empty))
+            return "{a.status}:{b.status}:{c.status}"
+        }
+    "#;
+
+    let module = crate::frontend::compile_source(src).expect("compile rate_limit + compress");
+    let fid_dsl = module.func_id("test_dsl").unwrap();
+    let fid_imp = module.func_id("test_imperative").unwrap();
+
+    let bundled =
+        crate::ir::bundle::encode_bundle(&module, fid_dsl, crate::ir::bundle::RET_OBJ)
+            .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    // /ping hits twice (remaining 1, 0), 3rd hits 429; /admin/stats also exceeds root limit 2.
+    let expected_dsl = Obj::str("200:2:1|200|429:10|429");
+    assert_eq!(Vm::new().call_obj(&module, fid_dsl, &[], &[]).unwrap(), expected_dsl);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected_dsl);
+    assert_eq!(
+        Vm::new().call_obj(&module, fid_imp, &[], &[]).unwrap(),
+        Obj::str("200:200:429")
+    );
+
+    // compress inside group must be rejected
+    let bad_compress = r#"
+        import * as http from "cdt.http"
+        func h(_req: http.Request) -> http.Response { return http.text("x") }
+        router Api {
+            group "/v1" {
+                compress true
+                get "/x" => h
+            }
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_compress).is_err());
+
+    // non-positive rate_limit count must be rejected
+    let bad_limit = r#"
+        import * as http from "cdt.http"
+        func h(_req: http.Request) -> http.Response { return http.text("x") }
+        router Api {
+            rate_limit 0 / 1s
+            get "/x" => h
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_limit).is_err());
+}

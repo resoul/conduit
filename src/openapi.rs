@@ -131,6 +131,13 @@ pub fn format_routes(
                 HttpRouterDeclKind::Cors(origin) => {
                     let _ = writeln!(out, "  cors: {}", origin);
                 }
+                HttpRouterDeclKind::RateLimit { prefix, max_requests, window_ms } => {
+                    let scope = prefix.as_deref().unwrap_or("*");
+                    let _ = writeln!(out, "  rate_limit ({}): {} / {}ms", scope, max_requests, window_ms);
+                }
+                HttpRouterDeclKind::Compress(enabled) => {
+                    let _ = writeln!(out, "  compress: {}", enabled);
+                }
                 HttpRouterDeclKind::Static(url_prefix, dir_path) => {
                     let _ = writeln!(out, "  static: {} -> {}", url_prefix, dir_path);
                 }
