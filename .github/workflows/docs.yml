@@ -27,12 +27,6 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - name: Setup Rust toolchain
-        run: rustup default stable
-
-      - name: Run test suite
-        run: cargo test
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:

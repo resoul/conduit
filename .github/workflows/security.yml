@@ -38,6 +38,10 @@ on:
         default: "15"
         type: string
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   wycheproof:
     name: C2SP Wycheproof Cryptographic Vectors

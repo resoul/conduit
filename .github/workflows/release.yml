@@ -4,6 +4,10 @@ on:
   push:
     tags: ['v*']
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -14,6 +18,15 @@ jobs:
   bench:
     needs: tests
     uses: ./.github/workflows/bench.yml
+
+  docker:
+    name: docker
+    needs: bench
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    secrets: inherit
 
   build:
     name: build (${{ matrix.target }})
