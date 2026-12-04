@@ -31,7 +31,8 @@ All standard libraries reside in the reserved `cdt.*` namespace.
 | [cdt.url](url.md) | `cdt.url` | URL parser (`Url`), RFC 3986 percent-encoding, and query-string encoding/decoding. |
 | [cdt.csv](csv.md) | `cdt.csv` | RFC 4180 CSV parsing (`parse`, `parse_with`, `parse_records`) and serialization (`stringify`, `stringify_with`). |
 | [cdt.math](math.md) | `cdt.math` | `Float` math functions (`sqrt`, `pow`, `sin`, `cos`, `ln`, `floor`, `ceil`, `round`, `hypot`) and constants (`pi`, `e`, `tau`). |
-| [cdt.log](log.md) | `cdt.log` | Leveled `stderr` logger (`debug`, `info`, `warn`, `error`, `set_level`, `set_json`). |
+| [cdt.log](log.md) | `cdt.log` | Leveled `stderr` logger (`debug`, `info`, `warn`, `error`, `set_level`, `set_json`) and HTTP access-log formatting. |
+| [cdt.metrics](metrics.md) | `cdt.metrics` | Zero-dependency process-wide Prometheus metrics registry (`counter`, `gauge`, `histogram`, `render`, `reset`) with built-in HTTP & `app` observability. |
 | [cdt.http](http.md) | `cdt.http` | Zero-dependency HTTP/1.1 client (`get`, `post`, `request_timeout`, `get_bytes`, native `https://` TLS 1.2/1.3), declarative `router { ... }` (`http.build<T>()`, `http.serve<T>()`, typed `guard` blocks, `on_start`/`on_stop`), `Router` middleware, and graceful shutdown (`SIGINT`/`SIGTERM`). |
 | [cdt.db](db.md) | `cdt.db` | Zero-dependency SQL driver for PostgreSQL and MySQL (`connect`, `exec`, `query<T>`, `@db.*` table models, transactions) and declarative `migration`s. |
 | [cdt.cron](cron.md) | `cdt.cron` | Zero-dependency declarative `schedule` and `job` blocks, 5-field UTC cron & fixed-interval runner (`run<T>`, `start<T>`, `run_once<T>`). |

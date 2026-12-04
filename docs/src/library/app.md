@@ -57,6 +57,7 @@ export func main() -> Void | app.AppError {
 | :--- | :--- |
 | `config <Struct>` | Loads environment variables (`@env` / `config`) and checks `@validation.*` rules before starting subsystems. Returns `AppError(kind: "config_error", ...)` on failure. |
 | `http <Router> on "<addr>"` | Builds the declarative `router` and serves HTTP/1.1 on `<addr>`. Optional; omit for headless workers/schedulers. |
+| `metrics ["<path>"]` | Requires `http`; exposes Prometheus HTTP metrics (`text/plain; version=0.0.4; charset=utf-8`) on `<path>` (default `"/metrics"`). |
 | `schedule <Schedule>` | Starts the declarative `schedule` in a background thread and stops it gracefully during shutdown. |
 | `shutdown <duration>` | Maximum wait time for background `spawn` tasks and `worker` pools during shutdown (`ms`, `s`, `m`, `h`; default `5s`). |
 | `on start => <fn>` | Startup hook `() -> Void` or `() -> Void \| Error`. Multiple hooks run in declaration order. |

@@ -540,6 +540,7 @@ impl<'a> ModuleCompiler<'a> {
                 name: app.name.clone(),
                 env_plan_idx,
                 http_addr: app.http_addr.clone(),
+                metrics_path: app.metrics_path.clone(),
                 schedule_idx,
                 shutdown_ms: app.shutdown_ms,
                 on_start_funcs,

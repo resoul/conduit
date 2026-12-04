@@ -504,10 +504,13 @@ impl Parser {
                         span,
                     }
                 }
-                "compress" => {
+                "compress" | "request_id" | "access_log" => {
                     if !prefix.is_empty() || guard_fn.is_some() {
                         return Err(ParserError {
-                            message: "compress must be declared at the root of a router block".to_string(),
+                            message: format!(
+                                "{} must be declared at the root of a router block",
+                                kw
+                            ),
                             span,
                         });
                     }
@@ -523,12 +526,34 @@ impl Parser {
                         _ => true,
                     };
                     FieldAnnotation {
-                        target: "router.compress".to_string(),
+                        target: format!("router.{}", kw),
                         args: vec![Expr {
                             kind: ExprKind::Bool(enabled),
                             ty: crate::frontend::types::Type::Void,
                             span,
                         }],
+                        span,
+                    }
+                }
+                "metrics" => {
+                    if !prefix.is_empty() || guard_fn.is_some() {
+                        return Err(ParserError {
+                            message: "metrics must be declared at the root of a router block"
+                                .to_string(),
+                            span,
+                        });
+                    }
+                    let mspan = self.peek().span;
+                    let path = self.try_take_string().unwrap_or_else(|| "/metrics".to_string());
+                    if !path.starts_with('/') {
+                        return Err(ParserError {
+                            message: "metrics path must start with '/'".to_string(),
+                            span: mspan,
+                        });
+                    }
+                    FieldAnnotation {
+                        target: "router.metrics".to_string(),
+                        args: vec![str_expr(path, span)],
                         span,
                     }
                 }
@@ -1142,6 +1167,7 @@ impl Parser {
         let mut seen_http = false;
         let mut seen_schedule = false;
         let mut seen_shutdown = false;
+        let mut seen_metrics = false;
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let tok = self.peek().clone();
@@ -1276,6 +1302,28 @@ impl Parser {
                     FieldAnnotation {
                         target: target.to_string(),
                         args: vec![ident_expr(handler_name, hspan)],
+                        span,
+                    }
+                }
+                "metrics" => {
+                    if seen_metrics {
+                        return Err(ParserError {
+                            message: format!("Duplicate 'metrics' clause in app '{}'", name),
+                            span,
+                        });
+                    }
+                    seen_metrics = true;
+                    let mspan = self.peek().span;
+                    let path = self.try_take_string().unwrap_or_else(|| "/metrics".to_string());
+                    if !path.starts_with('/') {
+                        return Err(ParserError {
+                            message: "metrics path must start with '/'".to_string(),
+                            span: mspan,
+                        });
+                    }
+                    FieldAnnotation {
+                        target: "app.metrics".to_string(),
+                        args: vec![str_expr(path, span)],
                         span,
                     }
                 }

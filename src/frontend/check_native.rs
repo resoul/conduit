@@ -175,6 +175,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         fns: &["run", "start"],
         types: &["App", "AppError"],
     },
+    NativeModuleSpec {
+        name: "cdt.metrics",
+        fns: &["counter", "gauge", "histogram", "render", "reset"],
+        types: &["Counter", "Gauge", "Histogram", "MetricsError"],
+    },
 ];
 
 pub fn find_native_module(path: &str) -> Option<&'static NativeModuleSpec> {
@@ -424,6 +429,7 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
             "cdt.redis" => name == "RedisError",
             "cdt.app" => name == "AppError",
             "cdt.regex" => name == "RegexError",
+            "cdt.metrics" => name == "MetricsError",
             _ => false,
         },
         Type::Custom(TypeId {
@@ -599,6 +605,8 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
         ("cdt.regex", "Match", "end") => Ok((Type::Int, 1)),
         ("cdt.regex", "RegexError", "kind") => Ok((Type::String, 0)),
         ("cdt.regex", "RegexError", "message") => Ok((Type::String, 1)),
+        ("cdt.metrics", "MetricsError", "kind") => Ok((Type::String, 0)),
+        ("cdt.metrics", "MetricsError", "message") => Ok((Type::String, 1)),
         _ => Err(format!("Type '{}' has no field '{}'", tid, field)),
     }
 }
@@ -1080,6 +1088,12 @@ impl<'a> Checker<'a> {
                 }
                 self.check_regex_method(&tid.name, method, args)
             }
+            (ModuleId::Native(ref m), _, _) if m == "cdt.metrics" => {
+                if !type_args.is_empty() {
+                    return Err(format!("Method '.{}()' does not accept type arguments", method));
+                }
+                self.check_metrics_method(&tid.name, method, args)
+            }
             (ModuleId::Native(ref m), "Timestamp", "unix_seconds" | "unix_milliseconds")
                 if m == "cdt.time" =>
             {
@@ -1324,6 +1338,181 @@ impl<'a> Checker<'a> {
                 Ok(Type::String)
             }
             _ => Err(format!("Type 'regex.Regex' has no method '.{}()'", method)),
+        }
+    }
+
+    pub(crate) fn check_metrics_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        let counter_ty = Type::Custom(TypeId::native("cdt.metrics", "Counter"));
+        let gauge_ty = Type::Custom(TypeId::native("cdt.metrics", "Gauge"));
+        let hist_ty = Type::Custom(TypeId::native("cdt.metrics", "Histogram"));
+        let err_ty = Type::Custom(TypeId::native("cdt.metrics", "MetricsError"));
+        match sym {
+            "MetricsError" => {
+                if !type_args.is_empty() {
+                    return Err("MetricsError does not accept type arguments".to_string());
+                }
+                check_fields_ctor(
+                    self,
+                    "MetricsError",
+                    &[("kind", Type::String), ("message", Type::String)],
+                    args,
+                    named_args,
+                    err_ty,
+                )
+            }
+            "counter" | "gauge" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !(1..=2).contains(&args.len())
+                {
+                    return Err(format!(
+                        "metrics.{}(name: String, help?: String) expects 1 or 2 arguments",
+                        sym
+                    ));
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!(
+                        "metrics.{} name expects String, got {}",
+                        sym, args[0].ty
+                    ));
+                }
+                if let Some(help) = args.get_mut(1) {
+                    self.check_expr(help, Some(&Type::String))?;
+                    if help.ty != Type::String {
+                        return Err(format!(
+                            "metrics.{} help expects String, got {}",
+                            sym, help.ty
+                        ));
+                    }
+                }
+                let ok_ty = if sym == "counter" { counter_ty } else { gauge_ty };
+                Ok(Type::union(vec![ok_ty, err_ty]))
+            }
+            "histogram" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !(1..=3).contains(&args.len())
+                {
+                    return Err(
+                        "metrics.histogram(name: String, help?: String, buckets?: [Float]) expects 1 to 3 arguments"
+                            .to_string(),
+                    );
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!(
+                        "metrics.histogram name expects String, got {}",
+                        args[0].ty
+                    ));
+                }
+                let float_list = Type::List(Box::new(Type::Float));
+                let int_list = Type::List(Box::new(Type::Int));
+                if args.len() == 2 {
+                    self.check_expr(&mut args[1], None)?;
+                    if args[1].ty != Type::String
+                        && args[1].ty != float_list
+                        && args[1].ty != int_list
+                    {
+                        return Err(format!(
+                            "metrics.histogram 2nd argument expects String (help) or [Float] (buckets), got {}",
+                            args[1].ty
+                        ));
+                    }
+                } else if args.len() == 3 {
+                    let (a1, a2) = args.split_at_mut(2);
+                    self.check_expr(&mut a1[1], Some(&Type::String))?;
+                    if a1[1].ty != Type::String {
+                        return Err(format!(
+                            "metrics.histogram help expects String, got {}",
+                            a1[1].ty
+                        ));
+                    }
+                    self.check_expr(&mut a2[0], Some(&float_list))?;
+                    if a2[0].ty != float_list && a2[0].ty != int_list {
+                        return Err(format!(
+                            "metrics.histogram buckets expects [Float], got {}",
+                            a2[0].ty
+                        ));
+                    }
+                }
+                Ok(Type::union(vec![hist_ty, err_ty]))
+            }
+            "render" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !args.is_empty() {
+                    return Err("metrics.render() takes 0 arguments".to_string());
+                }
+                Ok(Type::String)
+            }
+            "reset" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !args.is_empty() {
+                    return Err("metrics.reset() takes 0 arguments".to_string());
+                }
+                Ok(Type::Void)
+            }
+            other => Err(format!("Unknown cdt.metrics symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_metrics_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        let err_ty = Type::Custom(TypeId::native("cdt.metrics", "MetricsError"));
+        let void_or_err = Type::union(vec![Type::Void, err_ty]);
+        let label_map_ty = Type::Map(Box::new(Type::String), Box::new(Type::String));
+
+        let check_opt_labels = |checker: &mut Self, arg: &mut Expr| -> Result<(), String> {
+            checker.check_expr(arg, Some(&label_map_ty))?;
+            if arg.ty != label_map_ty {
+                return Err(format!(
+                    "{}.{} labels expect Map<String, String>, got {}",
+                    type_name, method, arg.ty
+                ));
+            }
+            Ok(())
+        };
+
+        match (type_name, method) {
+            ("Counter", "inc") | ("Gauge", "inc" | "dec") => {
+                if args.len() > 1 {
+                    return Err(format!(
+                        "{}.{}(labels?: Map<String, String>) expects 0 or 1 argument",
+                        type_name, method
+                    ));
+                }
+                if let Some(arg) = args.first_mut() {
+                    check_opt_labels(self, arg)?;
+                }
+                Ok(void_or_err)
+            }
+            ("Counter", "add") | ("Gauge", "set" | "add") | ("Histogram", "observe") => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(format!(
+                        "{}.{}(value: Float | Int, labels?: Map<String, String>) expects 1 or 2 arguments",
+                        type_name, method
+                    ));
+                }
+                self.check_expr(&mut args[0], None)?;
+                if !matches!(args[0].ty, Type::Int | Type::Float) {
+                    return Err(format!(
+                        "{}.{} expects Float or Int, got {}",
+                        type_name, method, args[0].ty
+                    ));
+                }
+                if let Some(lbl) = args.get_mut(1) {
+                    check_opt_labels(self, lbl)?;
+                }
+                Ok(void_or_err)
+            }
+            _ => Err(format!(
+                "Type 'metrics.{}' has no method '.{}()'",
+                type_name, method
+            )),
         }
     }
 }

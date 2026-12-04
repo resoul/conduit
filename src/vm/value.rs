@@ -288,6 +288,10 @@ pub const SCHEMA_HTTP_MULTIPART_FORM: u32 = 0xFFFF_005B;
 pub const SCHEMA_REGEX: u32 = 0xFFFF_005C;
 pub const SCHEMA_REGEX_MATCH: u32 = 0xFFFF_005D;
 pub const SCHEMA_REGEX_ERROR: u32 = 0xFFFF_005E;
+pub const SCHEMA_METRICS_COUNTER: u32 = 0xFFFF_005F;
+pub const SCHEMA_METRICS_GAUGE: u32 = 0xFFFF_0060;
+pub const SCHEMA_METRICS_HISTOGRAM: u32 = 0xFFFF_0061;
+pub const SCHEMA_METRICS_ERROR: u32 = 0xFFFF_0062;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -317,6 +321,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_REDIS_ERROR
             | SCHEMA_APP_ERROR
             | SCHEMA_REGEX_ERROR
+            | SCHEMA_METRICS_ERROR
     )
 }
 

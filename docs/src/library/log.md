@@ -20,4 +20,4 @@ import { info, warn, error, set_level, set_json } from "cdt.log"
 | `error` | `log.error(msg: String) -> Void` | Logs at `error` level. |
 | `set_level` | `log.set_level(level: String) -> Void` | Sets minimum level (`"debug"`, `"info"`, `"warn"`, `"error"`). |
 | `get_level` | `log.get_level() -> String` | Returns the current minimum level. |
-| `set_json` | `log.set_json(enabled: Bool) -> Void` | Switches between human-readable text and JSON lines (`{"ts","level","msg"}`). |
+| `set_json` | `log.set_json(enabled: Bool) -> Void` | Switches between human-readable text and JSON lines (`{"ts","level","msg"}`). HTTP `access_log` uses the same level filter and JSON/text mode to log `method`, `path`, `status`, `duration_ms`, `bytes`, `request_id`, and `remote_ip`. |

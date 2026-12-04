@@ -620,6 +620,10 @@ pub fn encode_bundle(module: &Module, main_fid: u32, main_ret_tag: u8) -> Result
             Some(addr) => { w.u8(1); w.str(addr); }
             None => w.u8(0),
         }
+        match &a.metrics_path {
+            Some(path) => { w.u8(1); w.str(path); }
+            None => w.u8(0),
+        }
         match a.schedule_idx {
             Some(idx) => { w.u8(1); w.u16(idx); }
             None => w.u8(0),
@@ -869,6 +873,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
         let name = r.str()?;
         let env_plan_idx = if r.u8()? == 1 { Some(r.u16()?) } else { None };
         let http_addr = if r.u8()? == 1 { Some(r.str()?) } else { None };
+        let metrics_path = if r.u8()? == 1 { Some(r.str()?) } else { None };
         let schedule_idx = if r.u8()? == 1 { Some(r.u16()?) } else { None };
         let shutdown_ms = r.u64()?;
         let on_start_funcs = r.vec(Reader::u32)?;
@@ -877,6 +882,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
             name,
             env_plan_idx,
             http_addr,
+            metrics_path,
             schedule_idx,
             shutdown_ms,
             on_start_funcs,

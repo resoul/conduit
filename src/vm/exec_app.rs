@@ -273,6 +273,11 @@ impl Vm {
                     .ok_or_else(|| err_msg("Missing AppPlan in module"))?
                     .clone();
                 let rid = self.extract_optional_router_id(&self.objs[o_base + c as usize])?;
+                if let (Some(r_id), Some(mpath)) = (rid, &plan.metrics_path)
+                    && self.host.routers[r_id].metrics_path.is_none()
+                {
+                    self.host.routers[r_id].metrics_path = Some(mpath.as_str().into());
+                }
                 if let Some(msg) = self.validate_app_config(module, &plan, s_top, o_top)? {
                     self.objs[o_base + a as usize] = make_app_error("config_error", &msg);
                     return Ok(());

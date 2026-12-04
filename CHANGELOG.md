@@ -7,6 +7,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-04
+
+### Added
+
+* **Process-Wide Prometheus Metrics (`cdt.metrics`, zero external dependencies)**:
+  * Added `src/native/metrics.rs` and VM dispatch (`src/vm/exec_metrics.rs`, `EXT_METRICS_OP = 55`, `SCHEMA_METRICS_{COUNTER,GAUGE,HISTOGRAM,ERROR}`).
+  * Added `metrics.counter(name, help?) -> Counter | MetricsError`, `metrics.gauge(name, help?) -> Gauge | MetricsError`, `metrics.histogram(name, help?, buckets?) -> Histogram | MetricsError`, `metrics.render() -> String`, and `metrics.reset() -> Void`.
+  * Supports `Counter` (`.inc`, `.add`), `Gauge` (`.set`, `.inc`, `.dec`, `.add`), and `Histogram` (`.observe` with cumulative `_bucket`, `+Inf`, `_sum`, `_count`), lock-free unlabeled atomic fast paths, optional `Map<String, String>` labels with strict `[a-zA-Z_][a-zA-Z0-9_]*` validation, `__` / histogram `le` guards, `MAX_SERIES_PER_METRIC = 4096` cardinality cap, and Prometheus text format `0.0.4` escaping.
+* **Built-in HTTP & `app` Observability (`metrics`, `request_id`, `access_log`)**:
+  * Added root-only `router` directives `metrics [path]`, `request_id [Bool]`, `access_log [Bool]`, `app` clause `metrics [path]` (serialized cleanly in `.cdtb` bundles via `AppPlan::metrics_path`), and imperative `Router` methods `.metrics(path?)`, `.request_id(enabled?)`, `.access_log(enabled?)` (`HTTP_ROUTER_METRICS = 76`, `HTTP_ROUTER_REQUEST_ID = 77`, `HTTP_ROUTER_ACCESS_LOG = 78`, reflected in `conduit routes`).
+  * Automatically serves Prometheus metrics on the configured path (`text/plain; version=0.0.4; charset=utf-8`, after `before` hooks) and tracks `http_requests_total`, `http_request_duration_seconds`, `http_in_flight_requests`, and `http_rejected_total` (`rate_limit`, `max_conns`, `max_conns_per_ip`, `queue_full`, `overload`, `bad_request`, `handler_error`) with route-pattern cardinality bounds.
+  * Added sanitized `X-Request-Id` passthrough/generation (`crypto::generate_request_id`) exposed to handlers and all outgoing responses, plus structured text/JSON HTTP access logging (`log::emit_access_log` with control-character sanitization).
+* **Release Provenance & Docs**:
+  * Added SLSA / Sigstore build provenance attestation (`actions/attest-build-provenance@v2` with `id-token: write` and `attestations: write`) in `.github/workflows/release.yml` and verification guide in `docs/src/getting-started/installation.md`.
+  * Created `docs/src/library/metrics.md`, updated `docs/src/SUMMARY.md`, `docs/src/library/{index,http,app,log}.md`, `src/lsp_docs.rs`, `ROADMAP.md`, and bumped version to `0.3.9`.
+
 ## [0.3.8] - 2026-12-04
 
 ### Added

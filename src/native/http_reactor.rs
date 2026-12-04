@@ -102,6 +102,7 @@ mod imp {
         pub write_timeout: Duration,
         pub max_conns: usize,
         pub max_keepalive_requests: usize,
+        pub metrics_enabled: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -930,6 +931,10 @@ mod imp {
             stop_flag: &AtomicBool,
             job_tx: &ReactorJobDispatch,
         ) {
+            if self.cfg.metrics_enabled {
+                let reason = if status == 503 { "queue_full" } else { "bad_request" };
+                crate::native::metrics::record_http_rejected(reason);
+            }
             let bytes = format_error_response_bytes(status, body);
             self.start_writing(token, bytes, None, false, now, stop_flag, job_tx);
         }
@@ -1594,6 +1599,9 @@ mod imp {
                             match listener.accept() {
                                 Ok((stream, peer_addr)) => {
                                     if reactor.conns.len() >= reactor.cfg.max_conns {
+                                        if reactor.cfg.metrics_enabled {
+                                            crate::native::metrics::record_http_rejected("max_conns");
+                                        }
                                         reject_503(stream);
                                         continue;
                                     }
@@ -2085,6 +2093,7 @@ mod imp {
                 write_timeout: Duration::from_millis(160),
                 max_conns: 32,
                 max_keepalive_requests: 100,
+                metrics_enabled: false,
             };
             let big_payload = Arc::new(vec![b'B'; 16 * 1024 * 1024]);
             let big_clone = Arc::clone(&big_payload);
@@ -2182,6 +2191,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 64,
                 max_keepalive_requests: 100,
+                metrics_enabled: false,
             };
             let big_buf = Arc::new(vec![b'Z'; 4 * 1024 * 1024]);
             let big_buf_c = Arc::clone(&big_buf);
@@ -2314,6 +2324,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 12,
                 max_keepalive_requests: 10,
+                metrics_enabled: false,
             };
             let fp = file_path.clone();
             let fdata_len = file_data.len();
@@ -2412,6 +2423,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 64,
                 max_keepalive_requests: 10,
+                metrics_enabled: false,
             };
             let srv = TestReactorHarness::spawn(cfg, 0, |job| {
                 let body = if job.raw.body.is_empty() {

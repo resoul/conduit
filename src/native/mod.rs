@@ -22,6 +22,7 @@ pub mod jwt;
 pub mod lock;
 pub mod log;
 pub mod math;
+pub mod metrics;
 pub mod mysql;
 pub mod path;
 pub mod pg;

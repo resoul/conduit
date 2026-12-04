@@ -732,6 +732,17 @@ pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     })
 }
 
+pub(crate) fn generate_request_id() -> String {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut b = [0u8; 16];
+    if fill_random_bytes(&mut b).is_err() {
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        b[..8].copy_from_slice(&seq.to_be_bytes());
+        b[8..16].copy_from_slice(&(std::process::id() as u64).to_be_bytes());
+    }
+    encode_hex(&b)
+}
+
 pub fn uuid_v4() -> Obj {
     let mut b = [0u8; 16];
     if let Err(e) = fill_random_bytes(&mut b) {

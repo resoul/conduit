@@ -138,6 +138,15 @@ pub fn format_routes(
                 HttpRouterDeclKind::Compress(enabled) => {
                     let _ = writeln!(out, "  compress: {}", enabled);
                 }
+                HttpRouterDeclKind::Metrics(path) => {
+                    let _ = writeln!(out, "  metrics: {}", path);
+                }
+                HttpRouterDeclKind::RequestId(enabled) => {
+                    let _ = writeln!(out, "  request_id: {}", enabled);
+                }
+                HttpRouterDeclKind::AccessLog(enabled) => {
+                    let _ = writeln!(out, "  access_log: {}", enabled);
+                }
                 HttpRouterDeclKind::Static(url_prefix, dir_path) => {
                     let _ = writeln!(out, "  static: {} -> {}", url_prefix, dir_path);
                 }

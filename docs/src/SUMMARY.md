@@ -34,6 +34,7 @@
 - [cdt.csv](library/csv.md)
 - [cdt.math](library/math.md)
 - [cdt.log](library/log.md)
+- [cdt.metrics](library/metrics.md)
 - [cdt.http](library/http.md)
 - [cdt.db](library/db.md)
 - [cdt.cron](library/cron.md)

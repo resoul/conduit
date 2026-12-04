@@ -4987,3 +4987,131 @@ fn cdt_http_rate_limit_compress_dsl_and_bundle_e2e() {
     "#;
     assert!(crate::frontend::compile_source(bad_limit).is_err());
 }
+
+#[test]
+fn cdt_metrics_observability_and_bundle_e2e() {
+    let _guard = crate::native::metrics::TEST_METRICS_RESET_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::native::metrics::reset_all();
+
+    let src = r#"
+        import * as app from "cdt.app"
+        import * as http from "cdt.http"
+        import * as metrics from "cdt.metrics"
+
+        func echo_rid(req: http.Request) -> http.Response {
+            rid := req.header("x-request-id") ?? "missing"
+            return http.text(rid)
+        }
+
+        router ObsApi "Observed" {
+            metrics "/prom"
+            request_id true
+            access_log false
+            get "/echo/:id" => echo_rid
+        }
+
+        app ObsApp {
+            http ObsApi on "127.0.0.1:0"
+            metrics "/app-metrics"
+        }
+
+        export func run_metrics() -> String | metrics.MetricsError {
+            metrics.reset()
+            c := metrics.counter("e2e_reqs_total", "Total E2E requests")?
+            g := metrics.gauge("e2e_depth", "Queue depth")?
+            h := metrics.histogram("e2e_lat_seconds", "Latency", [0.1, 0.5, 1.0])?
+
+            c.inc(Map.from([("route", "/echo")]))?
+            c.add(4, Map.from([("route", "/echo")]))?
+            g.set(10)?
+            g.inc()?
+            g.dec()?
+            g.add(-3.5)?
+            h.observe(0.25)?
+            h.observe(2)?
+
+            var bad_err = ""
+            switch metrics.counter("123bad", "oops") {
+                case metrics.MetricsError(e):
+                    bad_err = e.kind
+                case metrics.Counter(_):
+                    bad_err = "unexpected"
+            }
+
+            var conflict_err = ""
+            switch metrics.gauge("e2e_reqs_total", "conflict") {
+                case metrics.MetricsError(e):
+                    conflict_err = e.kind
+                case metrics.Gauge(_):
+                    conflict_err = "unexpected"
+            }
+
+            var neg_err = ""
+            switch c.add(-1) {
+                case metrics.MetricsError(e):
+                    neg_err = e.kind
+                case Void:
+                    neg_err = "unexpected"
+            }
+
+            var le_err = ""
+            switch h.observe(0.1, Map.from([("le", "0.1")])) {
+                case metrics.MetricsError(e):
+                    le_err = e.kind
+                case Void:
+                    le_err = "unexpected"
+            }
+
+            empty := Map.from([("x", "1")])
+            empty.remove("x")
+            r := http.build<ObsApi>()
+            r1 := r.dispatch(http.Request(method: "GET", path: "/echo/42", body: "", headers: empty, query: empty, params: empty))
+            has_auto_rid := r1.body.len() == 32 && (r1.headers.get("x-request-id") ?? "") == r1.body
+
+            prom_resp := r.dispatch(http.Request(method: "GET", path: "/prom", body: "", headers: empty, query: empty, params: empty))
+            rendered := prom_resp.body
+            has_counter := rendered.contains("e2e_reqs_total{route=\"/echo\"} 5")
+            has_gauge := rendered.contains("e2e_depth 6.5")
+            has_hist := rendered.contains("e2e_lat_seconds_bucket{le=\"0.5\"} 1") && rendered.contains("e2e_lat_seconds_count 2")
+            has_http := rendered.contains("http_requests_total{method=\"GET\",path=\"/echo/:id\",status=\"200\"} 1")
+
+            return "{bad_err}:{conflict_err}:{neg_err}:{le_err}|{has_auto_rid}:{prom_resp.status}:{has_counter}:{has_gauge}:{has_hist}:{has_http}"
+        }
+    "#;
+
+    let module = crate::frontend::compile_source(src).expect("compile cdt.metrics + observability");
+    assert_eq!(module.apps[0].metrics_path.as_deref(), Some("/app-metrics"));
+    let fid = module.func_id("run_metrics").unwrap();
+
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+    assert_eq!(decoded.apps[0].metrics_path.as_deref(), Some("/app-metrics"));
+
+    let expected = Obj::str("invalid_name:type_conflict:invalid_value:invalid_label|true:200:true:true:true:true");
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    // Negative DSL checks: metrics inside group and app metrics without http
+    let bad_group_metrics = r#"
+        import * as http from "cdt.http"
+        func h(_req: http.Request) -> http.Response { return http.text("x") }
+        router Api {
+            group "/v1" {
+                metrics "/m"
+                get "/x" => h
+            }
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_group_metrics).is_err());
+
+    let bad_app_metrics = r#"
+        app Headless {
+            metrics "/m"
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_app_metrics).is_err());
+}

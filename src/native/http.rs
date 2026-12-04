@@ -374,6 +374,9 @@ pub struct RouterState {
     pub(crate) trusted_nets: Vec<IpNet>,
     pub rate_limits: Vec<RateLimitRule>,
     pub compress_enabled: bool,
+    pub metrics_path: Option<Box<str>>,
+    pub request_id_enabled: bool,
+    pub access_log_enabled: bool,
     pub rate_limit_store: Arc<Mutex<RateLimitStore>>,
     pub stop_flag: Arc<AtomicBool>,
     pub listen_addr: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
@@ -1635,6 +1638,21 @@ impl RawHttpRequest {
         });
         req.set_obj(5, HEADERS_EMPTY.clone());
         Obj::Record(Arc::new(req))
+    }
+}
+
+pub(crate) fn sanitize_request_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        Some(trimmed)
+    } else {
+        None
     }
 }
 

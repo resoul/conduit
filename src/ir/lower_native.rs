@@ -35,7 +35,8 @@ use crate::vm::opcode::{
     EXT_APP_OP, EXT_CLI_HELP, EXT_CLI_PARSE, EXT_CLI_PARSE_ARGS, EXT_CRYPTO_OP, EXT_ENV_ARGS,
     EXT_ENV_GET, EXT_ENV_LOAD, EXT_ENV_LOAD_DOTENV, EXT_ENV_REQUIRE, EXT_FS_BINARY, EXT_FS_UNARY,
     EXT_LIST_FIRST, EXT_LIST_LAST, EXT_LIST_SORT, EXT_MAP_ENTRIES, EXT_MAP_GET, EXT_MAP_KEYS,
-    EXT_MAP_REMOVE, EXT_MAP_VALUES, EXT_PATH_OP, EXT_PROCESS_OP, EXT_REGEX_OP, EXT_STR_SPLIT,
+    EXT_MAP_REMOVE, EXT_MAP_VALUES, EXT_METRICS_OP, EXT_PATH_OP, EXT_PROCESS_OP, EXT_REGEX_OP,
+    EXT_STR_SPLIT,
     EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, EXT_URL_OP, EXT_CSV_OP, EXT_DB_OP,
     EXT_CRON_OP, EXT_MATH_OP, EXT_LOG_OP, EXT_HTTP_OP, Op,
 };
@@ -49,6 +50,7 @@ use crate::vm::value::{
     SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, SCHEMA_HTTP_UPLOADED_FILE,
     SCHEMA_INDEX_ERROR, SCHEMA_JSON_DECODE_ERROR, SCHEMA_JSON_ENCODE_ERROR, SCHEMA_JWT_ERROR,
     SCHEMA_KEY_ERROR, SCHEMA_LIST_TAG, SCHEMA_LOCK_ERROR, SCHEMA_LOCK_GUARD, SCHEMA_MAP_TAG,
+    SCHEMA_METRICS_COUNTER, SCHEMA_METRICS_ERROR, SCHEMA_METRICS_GAUGE, SCHEMA_METRICS_HISTOGRAM,
     SCHEMA_PARSE_ERROR, SCHEMA_PROCESS_ERROR, SCHEMA_PROCESS_OUTPUT, SCHEMA_REDIS_CLIENT,
     SCHEMA_REDIS_ERROR, SCHEMA_REDIS_LOCK, SCHEMA_REGEX, SCHEMA_REGEX_ERROR, SCHEMA_REGEX_MATCH,
     SCHEMA_STR_TAG, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
@@ -133,6 +135,10 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.regex", "Regex") => Ok(SCHEMA_REGEX),
                 ("cdt.regex", "Match") => Ok(SCHEMA_REGEX_MATCH),
                 ("cdt.regex", "RegexError") => Ok(SCHEMA_REGEX_ERROR),
+                ("cdt.metrics", "Counter") => Ok(SCHEMA_METRICS_COUNTER),
+                ("cdt.metrics", "Gauge") => Ok(SCHEMA_METRICS_GAUGE),
+                ("cdt.metrics", "Histogram") => Ok(SCHEMA_METRICS_HISTOGRAM),
+                ("cdt.metrics", "MetricsError") => Ok(SCHEMA_METRICS_ERROR),
                 _ => Err(format!("Unsupported native type '{}' in switch pattern", tid)),
             },
             _ => Err(format!("Unsupported type '{}' in switch pattern", tid)),
@@ -2151,7 +2157,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(router_o)
             }
-            ("Router", "compress") => {
+            ("Router", "compress" | "request_id" | "access_log") => {
+                let aux = match method {
+                    "compress" => HTTP_ROUTER_COMPRESS,
+                    "request_id" => HTTP_ROUTER_REQUEST_ID,
+                    _ => HTTP_ROUTER_ACCESS_LOG,
+                };
                 let enabled_s = if let Some(arg) = args.first() {
                     self.lower_scalar(arg)?
                 } else {
@@ -2161,9 +2172,30 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 };
                 self.ops.push(Op::ExtOp {
                     kind: EXT_HTTP_OP,
-                    aux: HTTP_ROUTER_COMPRESS,
+                    aux,
                     a: router_o,
                     b: enabled_s,
+                    c: 0,
+                });
+                Ok(router_o)
+            }
+            ("Router", "metrics") => {
+                let path_o = if let Some(arg) = args.first() {
+                    self.lower_obj(arg)?
+                } else {
+                    let p_idx = self.mc.intern_str("/metrics")?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: r,
+                        idx: p_idx,
+                    });
+                    r
+                };
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_METRICS,
+                    a: router_o,
+                    b: path_o,
                     c: 0,
                 });
                 Ok(router_o)
@@ -2229,6 +2261,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.regex"
         {
             return self.lower_regex_method(&tid.name, target, method, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.metrics"
+        {
+            return self.lower_metrics_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.time"
@@ -3548,6 +3585,42 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     });
                     continue;
                 }
+                HttpRouterDeclKind::Metrics(path) => {
+                    let p_idx = self.mc.intern_str(&path)?;
+                    let p_reg = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: p_reg,
+                        idx: p_idx,
+                    });
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_HTTP_OP,
+                        aux: HTTP_ROUTER_METRICS,
+                        a: router_o,
+                        b: p_reg,
+                        c: 0,
+                    });
+                    continue;
+                }
+                HttpRouterDeclKind::RequestId(enabled) | HttpRouterDeclKind::AccessLog(enabled) => {
+                    let aux = if matches!(entry.kind, HttpRouterDeclKind::RequestId(_)) {
+                        HTTP_ROUTER_REQUEST_ID
+                    } else {
+                        HTTP_ROUTER_ACCESS_LOG
+                    };
+                    let enabled_s = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool {
+                        dst: enabled_s,
+                        val: enabled,
+                    });
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_HTTP_OP,
+                        aux,
+                        a: router_o,
+                        b: enabled_s,
+                        c: 0,
+                    });
+                    continue;
+                }
                 _ => {}
             }
             let fid = *self
@@ -3709,7 +3782,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         });
                     }
                 }
-                HttpRouterDeclKind::RateLimit { .. } | HttpRouterDeclKind::Compress(_) => {
+                HttpRouterDeclKind::RateLimit { .. }
+                | HttpRouterDeclKind::Compress(_)
+                | HttpRouterDeclKind::Metrics(_)
+                | HttpRouterDeclKind::RequestId(_)
+                | HttpRouterDeclKind::AccessLog(_) => {
                     unreachable!("handled before handler lookup");
                 }
             }
@@ -3935,6 +4012,208 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             c: text_o,
         });
         Ok(dst_s)
+    }
+
+    pub(crate) fn lower_metrics_call(
+        &mut self,
+        sym: &str,
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        use crate::native::metrics::*;
+        match sym {
+            "MetricsError" => {
+                self.lower_native_record(SCHEMA_METRICS_ERROR, &["kind", "message"], args, named_args)
+            }
+            "counter" | "gauge" => {
+                let name_o = self.lower_obj(&args[0])?;
+                let mut obj_regs = vec![name_o];
+                if let Some(help) = args.get(1) {
+                    obj_regs.push(self.lower_obj(help)?);
+                }
+                let schema = if sym == "counter" {
+                    SCHEMA_METRICS_COUNTER
+                } else {
+                    SCHEMA_METRICS_GAUGE
+                };
+                let aux = if sym == "counter" {
+                    METRICS_COUNTER
+                } else {
+                    METRICS_GAUGE
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: schema,
+                    scalar_regs: Box::new([]),
+                    obj_regs: obj_regs.into_boxed_slice(),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux,
+                    a: dst_o,
+                    b: packed,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "histogram" => {
+                let name_o = self.lower_obj(&args[0])?;
+                let empty_idx = self.mc.intern_empty()?;
+                let help_o = if (args.len() == 2 && args[1].ty == Type::String) || args.len() == 3 {
+                    self.lower_obj(&args[1])?
+                } else {
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: r,
+                        idx: empty_idx,
+                    });
+                    r
+                };
+                let buckets_o = if args.len() == 2 && args[1].ty != Type::String {
+                    self.lower_obj(&args[1])?
+                } else if args.len() == 3 {
+                    self.lower_obj(&args[2])?
+                } else {
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: r,
+                        idx: empty_idx,
+                    });
+                    r
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_METRICS_HISTOGRAM,
+                    scalar_regs: Box::new([]),
+                    obj_regs: Box::new([name_o, help_o, buckets_o]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux: METRICS_HISTOGRAM,
+                    a: dst_o,
+                    b: packed,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "render" => {
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux: METRICS_RENDER,
+                    a: dst_o,
+                    b: 0,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "reset" => {
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux: METRICS_RESET,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                });
+                Ok(0)
+            }
+            other => Err(format!("Unsupported cdt.metrics symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn lower_metrics_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        use crate::native::metrics::*;
+        let handle_o = self.lower_obj(target)?;
+        match (type_name, method) {
+            ("Counter", "inc") | ("Gauge", "inc" | "dec") => {
+                let aux = match (type_name, method) {
+                    ("Counter", "inc") => METRICS_COUNTER_INC,
+                    ("Gauge", "inc") => METRICS_GAUGE_INC,
+                    _ => METRICS_GAUGE_DEC,
+                };
+                let labels_o = if let Some(arg) = args.first() {
+                    self.lower_obj(arg)?
+                } else {
+                    let e_idx = self.mc.intern_empty()?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: r,
+                        idx: e_idx,
+                    });
+                    r
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux,
+                    a: dst_o,
+                    b: handle_o,
+                    c: labels_o,
+                });
+                Ok(dst_o)
+            }
+            ("Counter", "add") | ("Gauge", "set" | "add") | ("Histogram", "observe") => {
+                let (aux, schema) = match (type_name, method) {
+                    ("Counter", "add") => (METRICS_COUNTER_ADD, SCHEMA_METRICS_COUNTER),
+                    ("Gauge", "set") => (METRICS_GAUGE_SET, SCHEMA_METRICS_GAUGE),
+                    ("Gauge", "add") => (METRICS_GAUGE_ADD, SCHEMA_METRICS_GAUGE),
+                    _ => (METRICS_HISTOGRAM_OBSERVE, SCHEMA_METRICS_HISTOGRAM),
+                };
+                let mut val_s = self.lower_scalar(&args[0])?;
+                if args[0].ty == Type::Int {
+                    let f_reg = self.alloc_temp_s();
+                    self.ops.push(Op::IntToFloat {
+                        dst: f_reg,
+                        src: val_s,
+                    });
+                    val_s = f_reg;
+                }
+                let obj_regs = if let Some(lbl) = args.get(1) {
+                    Box::new([self.lower_obj(lbl)?]) as Box<[u16]>
+                } else {
+                    Box::new([]) as Box<[u16]>
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: schema,
+                    scalar_regs: Box::new([val_s]),
+                    obj_regs,
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_METRICS_OP,
+                    aux,
+                    a: dst_o,
+                    b: handle_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            _ => Err(format!(
+                "Unsupported cdt.metrics method '{}.{}()'",
+                type_name, method
+            )),
+        }
     }
 }
 

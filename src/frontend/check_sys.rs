@@ -1443,14 +1443,31 @@ impl Checker<'_> {
                 }
                 Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
             }
-            ("Router", "compress") => {
+            ("Router", "compress" | "request_id" | "access_log") => {
                 if args.len() > 1 {
-                    return Err("Router.compress(enabled?: Bool) expects 0 or 1 Bool argument".to_string());
+                    return Err(format!(
+                        "Router.{}(enabled?: Bool) expects 0 or 1 Bool argument",
+                        method
+                    ));
                 }
                 if let Some(arg) = args.first_mut() {
                     self.check_expr(arg, Some(&Type::Bool))?;
                     if arg.ty != Type::Bool {
-                        return Err(format!("Router.compress expects Bool, got {}", arg.ty));
+                        return Err(format!("Router.{} expects Bool, got {}", method, arg.ty));
+                    }
+                }
+                Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
+            }
+            ("Router", "metrics") => {
+                if args.len() > 1 {
+                    return Err(
+                        "Router.metrics(path?: String) expects 0 or 1 String argument".to_string(),
+                    );
+                }
+                if let Some(arg) = args.first_mut() {
+                    self.check_expr(arg, Some(&Type::String))?;
+                    if arg.ty != Type::String {
+                        return Err(format!("Router.metrics expects String, got {}", arg.ty));
                     }
                 }
                 Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
@@ -1791,6 +1808,41 @@ pub(crate) fn ensure_http_router_plan(
                 let enabled = matches!(ann.args.first(), Some(Expr { kind: ExprKind::Bool(true), .. }));
                 entries.push(HttpRouterDeclEntry {
                     kind: HttpRouterDeclKind::Compress(enabled),
+                    handler_name: String::new(),
+                    query_struct: None,
+                    body_struct: None,
+                    guard_handler: None,
+                    auto_response: false,
+                });
+            }
+            "router.metrics" => {
+                let Some(Expr { kind: ExprKind::String(path), .. }) = ann.args.first() else {
+                    return Err(format!("Invalid metrics path in router '{}'", router_name));
+                };
+                if !path.starts_with('/') {
+                    return Err(format!(
+                        "metrics path '{}' in router '{}' must start with '/'",
+                        path, router_name
+                    ));
+                }
+                entries.push(HttpRouterDeclEntry {
+                    kind: HttpRouterDeclKind::Metrics(path.clone()),
+                    handler_name: String::new(),
+                    query_struct: None,
+                    body_struct: None,
+                    guard_handler: None,
+                    auto_response: false,
+                });
+            }
+            "router.request_id" | "router.access_log" => {
+                let enabled = matches!(ann.args.first(), Some(Expr { kind: ExprKind::Bool(true), .. }));
+                let kind = if ann.target == "router.request_id" {
+                    HttpRouterDeclKind::RequestId(enabled)
+                } else {
+                    HttpRouterDeclKind::AccessLog(enabled)
+                };
+                entries.push(HttpRouterDeclEntry {
+                    kind,
                     handler_name: String::new(),
                     query_struct: None,
                     body_struct: None,
@@ -2939,6 +2991,7 @@ pub(crate) fn ensure_app_plan(
     let mut config_struct: Option<String> = None;
     let mut http_router: Option<String> = None;
     let mut http_addr: Option<String> = None;
+    let mut metrics_path: Option<String> = None;
     let mut schedule_name: Option<String> = None;
     let mut shutdown_ms: u64 = 5_000;
     let mut on_start_handlers = Vec::new();
@@ -2982,6 +3035,18 @@ pub(crate) fn ensure_app_plan(
                 };
                 shutdown_ms = (*ms).max(1) as u64;
             }
+            "app.metrics" => {
+                let Some(Expr { kind: ExprKind::String(path), .. }) = ann.args.first() else {
+                    return Err(format!("Invalid metrics path in app '{}'", app_name));
+                };
+                if !path.starts_with('/') {
+                    return Err(format!(
+                        "metrics path '{}' in app '{}' must start with '/'",
+                        path, app_name
+                    ));
+                }
+                metrics_path = Some(path.clone());
+            }
             "app.on_start" | "app.on_stop" => {
                 let is_start = ann.target == "app.on_start";
                 let hook_label = if is_start { "on start" } else { "on stop" };
@@ -3008,11 +3073,19 @@ pub(crate) fn ensure_app_plan(
         }
     }
 
+    if metrics_path.is_some() && http_router.is_none() {
+        return Err(format!(
+            "app '{}' declares 'metrics' without an 'http' clause",
+            app_name
+        ));
+    }
+
     checked.app_plans.push(crate::frontend::check::AppPlanDecl {
         name: app_name.to_string(),
         config_struct,
         http_router,
         http_addr,
+        metrics_path,
         schedule_name,
         shutdown_ms,
         on_start_handlers,

@@ -62,6 +62,33 @@ fn utc_iso_now() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hour, min, sec)
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn push_sanitized_text(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 pub fn format_log_line(level: u8, msg: &str) -> Option<String> {
     if level < MIN_LEVEL.load(Ordering::Relaxed) {
         return None;
@@ -75,20 +102,7 @@ pub fn format_log_line(level: u8, msg: &str) -> Option<String> {
     };
     if JSON_MODE.load(Ordering::Relaxed) {
         let mut escaped = String::with_capacity(msg.len());
-        for ch in msg.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    use std::fmt::Write;
-                    let _ = write!(escaped, "\\u{:04x}", c as u32);
-                }
-                c => escaped.push(c),
-            }
-        }
+        push_json_escaped(&mut escaped, msg);
         Some(format!(
             r#"{{"ts":"{}","level":"{}","msg":"{}"}}"#,
             ts, lower, escaped
@@ -98,9 +112,164 @@ pub fn format_log_line(level: u8, msg: &str) -> Option<String> {
     }
 }
 
+pub fn format_access_log_line(
+    method: &str,
+    path: &str,
+    status: i64,
+    duration_ms: f64,
+    bytes: u64,
+    request_id: Option<&str>,
+    remote_ip: &str,
+) -> Option<String> {
+    format_access_log_line_with(
+        MIN_LEVEL.load(Ordering::Relaxed),
+        JSON_MODE.load(Ordering::Relaxed),
+        method,
+        path,
+        status,
+        duration_ms,
+        bytes,
+        request_id,
+        remote_ip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_access_log_line_with(
+    min_level: u8,
+    json_mode: bool,
+    method: &str,
+    path: &str,
+    status: i64,
+    duration_ms: f64,
+    bytes: u64,
+    request_id: Option<&str>,
+    remote_ip: &str,
+) -> Option<String> {
+    let level = if status >= 500 {
+        LOG_ERROR
+    } else if status >= 400 {
+        LOG_WARN
+    } else {
+        LOG_INFO
+    };
+    if level < min_level {
+        return None;
+    }
+    let ts = utc_iso_now();
+    let (lower, upper) = match level {
+        LOG_WARN => ("warn", "WARN "),
+        LOG_ERROR => ("error", "ERROR"),
+        _ => ("info", "INFO "),
+    };
+    let clean_dur = if duration_ms.is_finite() && duration_ms >= 0.0 {
+        duration_ms
+    } else {
+        0.0
+    };
+    if json_mode {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(160);
+        let _ = write!(
+            out,
+            r#"{{"ts":"{}","level":"{}","type":"access","method":""#,
+            ts, lower
+        );
+        push_json_escaped(&mut out, method);
+        out.push_str(r#"","path":""#);
+        push_json_escaped(&mut out, path);
+        let _ = write!(
+            out,
+            r#"","status":{},"duration_ms":{:.2},"bytes":{}"#,
+            status, clean_dur, bytes
+        );
+        if let Some(rid) = request_id {
+            out.push_str(r#","request_id":""#);
+            push_json_escaped(&mut out, rid);
+            out.push('"');
+        }
+        out.push_str(r#","remote_ip":""#);
+        push_json_escaped(&mut out, remote_ip);
+        out.push_str(r#""}"#);
+        Some(out)
+    } else {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(128);
+        let _ = write!(out, "[{}] {} ", ts, upper);
+        push_sanitized_text(&mut out, method);
+        out.push(' ');
+        push_sanitized_text(&mut out, path);
+        let _ = write!(out, " status={} duration={:.2}ms bytes={}", status, clean_dur, bytes);
+        if let Some(rid) = request_id {
+            out.push_str(" req_id=");
+            push_sanitized_text(&mut out, rid);
+        }
+        out.push_str(" remote_ip=");
+        push_sanitized_text(&mut out, remote_ip);
+        Some(out)
+    }
+}
+
+pub fn emit_access_log(
+    method: &str,
+    path: &str,
+    status: i64,
+    duration_ms: f64,
+    bytes: u64,
+    request_id: Option<&str>,
+    remote_ip: &str,
+) {
+    if let Some(line) =
+        format_access_log_line(method, path, status, duration_ms, bytes, request_id, remote_ip)
+    {
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "{}", line);
+    }
+}
+
 pub fn emit_log(level: u8, msg: &str) {
     if let Some(line) = format_log_line(level, msg) {
         let mut err = std::io::stderr().lock();
         let _ = writeln!(err, "{}", line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_log_text_json_levels_and_sanitization() {
+        let text = format_access_log_line_with(
+            LOG_INFO,
+            false,
+            "GET",
+            "/hello\r\nFAKE",
+            200,
+            1.25,
+            42,
+            Some("req-1"),
+            "127.0.0.1",
+        )
+        .unwrap();
+        assert!(text.contains("INFO  GET /hello  FAKE status=200 duration=1.25ms bytes=42 req_id=req-1 remote_ip=127.0.0.1"), "{text}");
+
+        let json = format_access_log_line_with(
+            LOG_INFO,
+            true,
+            "POST",
+            "/x\"y\nz",
+            429,
+            0.5,
+            17,
+            Some("rid-9"),
+            "10.0.0.1",
+        )
+        .unwrap();
+        assert!(json.contains(r#""level":"warn","type":"access","method":"POST","path":"/x\"y\nz","status":429,"duration_ms":0.50,"bytes":17,"request_id":"rid-9","remote_ip":"10.0.0.1""#), "{json}");
+
+        assert!(format_access_log_line_with(LOG_WARN, false, "GET", "/", 200, 1.0, 0, None, "-").is_none());
+        let err = format_access_log_line_with(LOG_ERROR, true, "GET", "/boom", 500, 3.0, 9, None, "1.2.3.4").unwrap();
+        assert!(err.contains(r#""level":"error""#));
     }
 }

@@ -176,6 +176,7 @@ pub struct AppPlan {
     pub name: String,
     pub env_plan_idx: Option<u16>,
     pub http_addr: Option<String>,
+    pub metrics_path: Option<String>,
     pub schedule_idx: Option<u16>,
     pub shutdown_ms: u64,
     pub on_start_funcs: Vec<u32>,
@@ -1217,11 +1218,11 @@ impl Module {
                                     check_o(b, &ctx)?;
                                     check_s(c, &ctx)?;
                                 }
-                                53 | 55 | 75 => {
+                                53 | 55 | 75 | 77 | 78 => {
                                     check_o(a, &ctx)?;
                                     check_s(b, &ctx)?;
                                 }
-                                54 | 56 | 66 | 68 | 70 | 71 | 74 => {
+                                54 | 56 | 66 | 68 | 70 | 71 | 74 | 76 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                 }
@@ -1486,6 +1487,22 @@ impl Module {
                                 check_o(b, &ctx)?;
                                 check_s(c, &ctx)?;
                             }
+                            crate::vm::opcode::EXT_METRICS_OP => match aux {
+                                0..=2 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                3 => {
+                                    check_o(a, &ctx)?;
+                                }
+                                4 => {}
+                                5..=11 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid metrics aux {}", aux)),
+                            },
                             _ => return Err(format!("Invalid ExtOp kind {}", kind)),
                         }
                     }

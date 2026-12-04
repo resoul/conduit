@@ -145,6 +145,9 @@ api.close()
 | `trusted_proxies` | `r.trusted_proxies(cidrs: [String]) -> Void` | List of proxy IP/CIDR ranges (e.g. `["10.0.0.0/8", "172.16.0.0/12"]`) exempt from per-IP connection limits and trusted for `X-Forwarded-For` right-to-left resolution. Overridden by `CONDUIT_HTTP_TRUSTED_PROXIES`. |
 | `rate_limit` | `r.rate_limit(max_requests: Int, window_ms: Int) -> Router` | Attaches a sliding-window per-client IP rate limit (`X-RateLimit-*` headers; `429 Too Many Requests` + `Retry-After` on excess). IPv6 addresses are bucketed by `/64` prefix. |
 | `compress` | `r.compress(enabled?: Bool) -> Router` | Enables or disables (`true` by default) automatic `gzip` response compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when `Accept-Encoding` allows `gzip`, adding `Vary: Accept-Encoding`. |
+| `metrics` | `r.metrics(path?: String) -> Router` | Exposes Prometheus text `0.0.4` metrics at `path` (default `"/metrics"`) and enables built-in HTTP metrics (`http_requests_total`, `http_request_duration_seconds`, `http_in_flight_requests`, `http_rejected_total`). |
+| `request_id` | `r.request_id(enabled?: Bool) -> Router` | Enables (`true` by default) `X-Request-Id` generation / sanitized passthrough on incoming requests and all outgoing responses. |
+| `access_log` | `r.access_log(enabled?: Bool) -> Router` | Enables (`true` by default) structured HTTP request logging (`method`, `path`, `status`, `duration_ms`, `bytes`, `request_id`, `remote_ip`) via `cdt.log` format (`stderr`, text or JSON). |
 
 ### Server Configuration Precedence
 
@@ -179,6 +182,9 @@ Inside `router Name { ... }`:
 - `static "/assets" => "./public"` — Serves static files with `Content-Type` detection, path-traversal protection, weak `ETag` / `Last-Modified` conditional validation (`304 Not Modified`), `Accept-Ranges: bytes`, and single byte-range streaming (`206 Partial Content` / `416 Range Not Satisfiable`).
 - `rate_limit 100 / 1m` — Declarative sliding-window rate limit directive allowed at `router` root or inside `group "/prefix" { ... }` blocks; emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers and rejects bursts with `429 Too Many Requests` + `Retry-After`. When the direct peer belongs to `trusted_proxies`, the client IP is resolved right-to-left from `X-Forwarded-For`.
 - `compress` / `compress true` / `compress false` — Enables automatic `gzip` compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when the client accepts `gzip` (`Accept-Encoding`), setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`. Outbound `http.get` / `http.Client` requests advertise `Accept-Encoding: gzip, deflate` and transparently decompress `gzip` / `deflate` responses.
+- `metrics` / `metrics "/metrics"` — Root-only directive exposing Prometheus `render()` output at `path` (after `before` middleware) and recording `http_requests_total`, `http_request_duration_seconds`, `http_in_flight_requests`, and `http_rejected_total`. See [`cdt.metrics`](metrics.md).
+- `request_id` / `request_id true` / `request_id false` — Root-only middleware sanitizing incoming `X-Request-Id` headers (`1..=128` safe ASCII chars) or generating a random 32-hex ID, exposing it to `req.header("x-request-id")` and echoing `X-Request-Id` on every response.
+- `access_log` / `access_log true` / `access_log false` — Root-only access logger emitting `method`, `path`, `status`, `duration`, `bytes`, optional `req_id`/`request_id`, and `remote_ip` via `cdt.log` level & JSON settings (`info` `<400`, `warn` `4xx`, `error` `5xx`).
 - `cors "*"` — Automatically handles `OPTIONS` preflight (`204`) and injects `access-control-allow-origin` on responses.
 - `on_start => init_fn` / `on_stop => cleanup_fn` (or `on start => ...` / `on stop => ...`) — Router-scoped lifecycle hooks (`() -> Void` or `() -> Void | Error`).
 
