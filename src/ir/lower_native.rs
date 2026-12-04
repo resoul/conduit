@@ -38,7 +38,7 @@ use crate::vm::opcode::{
     EXT_MAP_REMOVE, EXT_MAP_VALUES, EXT_METRICS_OP, EXT_PATH_OP, EXT_PROCESS_OP, EXT_REGEX_OP,
     EXT_STR_SPLIT,
     EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, EXT_URL_OP, EXT_CSV_OP, EXT_DB_OP,
-    EXT_CRON_OP, EXT_MATH_OP, EXT_LOG_OP, EXT_HTTP_OP, Op,
+    EXT_CRON_OP, EXT_MATH_OP, EXT_LOG_OP, EXT_HTTP_OP, EXT_WS_OP, Op,
 };
 use crate::vm::value::{
     SCHEMA_APP_ERROR, SCHEMA_APP_HANDLE, SCHEMA_BOXED_BOOL, SCHEMA_BOXED_FLOAT, SCHEMA_BOXED_INT,
@@ -47,7 +47,7 @@ use crate::vm::value::{
     SCHEMA_DB_PARAM, SCHEMA_DB_POOL, SCHEMA_EMPTY_TAG, SCHEMA_ENV_ERROR, SCHEMA_FS_ERROR,
     SCHEMA_FS_READER, SCHEMA_FS_WRITER, SCHEMA_HTTP_BINARY_RESPONSE, SCHEMA_HTTP_CLIENT,
     SCHEMA_HTTP_COOKIE, SCHEMA_HTTP_ERROR, SCHEMA_HTTP_MULTIPART_FORM, SCHEMA_HTTP_REQUEST,
-    SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, SCHEMA_HTTP_UPLOADED_FILE,
+    SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, SCHEMA_HTTP_SSE_EVENT, SCHEMA_HTTP_UPLOADED_FILE,
     SCHEMA_INDEX_ERROR, SCHEMA_JSON_DECODE_ERROR, SCHEMA_JSON_ENCODE_ERROR, SCHEMA_JWT_ERROR,
     SCHEMA_KEY_ERROR, SCHEMA_LIST_TAG, SCHEMA_LOCK_ERROR, SCHEMA_LOCK_GUARD, SCHEMA_MAP_TAG,
     SCHEMA_METRICS_COUNTER, SCHEMA_METRICS_ERROR, SCHEMA_METRICS_GAUGE, SCHEMA_METRICS_HISTOGRAM,
@@ -56,6 +56,7 @@ use crate::vm::value::{
     SCHEMA_STR_TAG, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
     SCHEMA_TIME_INSTANT, SCHEMA_TIME_TIMESTAMP, SCHEMA_URL, SCHEMA_URL_ERROR,
     SCHEMA_VALIDATION_ERROR, SCHEMA_VALIDATION_ISSUE, SCHEMA_VALIDATION_VIOLATION,
+    SCHEMA_WS_CONN, SCHEMA_WS_ERROR, SCHEMA_WS_MESSAGE,
 };
 
 #[inline]
@@ -116,6 +117,7 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.http", "Cookie") => Ok(SCHEMA_HTTP_COOKIE),
                 ("cdt.http", "UploadedFile") => Ok(SCHEMA_HTTP_UPLOADED_FILE),
                 ("cdt.http", "MultipartForm") => Ok(SCHEMA_HTTP_MULTIPART_FORM),
+                ("cdt.http", "SseEvent") => Ok(SCHEMA_HTTP_SSE_EVENT),
                 ("cdt.db", "DbError") => Ok(SCHEMA_DB_ERROR),
                 ("cdt.db", "Connection") => Ok(SCHEMA_DB_CONN),
                 ("cdt.db", "Pool") => Ok(SCHEMA_DB_POOL),
@@ -139,6 +141,9 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.metrics", "Gauge") => Ok(SCHEMA_METRICS_GAUGE),
                 ("cdt.metrics", "Histogram") => Ok(SCHEMA_METRICS_HISTOGRAM),
                 ("cdt.metrics", "MetricsError") => Ok(SCHEMA_METRICS_ERROR),
+                ("cdt.ws", "WsError") => Ok(SCHEMA_WS_ERROR),
+                ("cdt.ws", "WsMessage") => Ok(SCHEMA_WS_MESSAGE),
+                ("cdt.ws", "WsConn") => Ok(SCHEMA_WS_CONN),
                 _ => Err(format!("Unsupported native type '{}' in switch pattern", tid)),
             },
             _ => Err(format!("Unsupported type '{}' in switch pattern", tid)),
@@ -1116,18 +1121,26 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(a)
             }
-            "verify_password" | "constant_time_eq" => {
+            "verify_password" => {
+                let b = self.lower_obj(&args[0])?;
+                let c = self.lower_obj(&args[1])?;
+                let a = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_CRYPTO_OP,
+                    aux: CRYPTO_VERIFY_PASSWORD,
+                    a,
+                    b,
+                    c,
+                });
+                Ok(a)
+            }
+            "constant_time_eq" => {
                 let b = self.lower_obj(&args[0])?;
                 let c = self.lower_obj(&args[1])?;
                 let a = self.alloc_temp_s();
-                let aux = if sym == "verify_password" {
-                    CRYPTO_VERIFY_PASSWORD
-                } else {
-                    CRYPTO_CONST_TIME_EQ
-                };
                 self.ops.push(Op::ExtOp {
                     kind: EXT_CRYPTO_OP,
-                    aux,
+                    aux: CRYPTO_CONST_TIME_EQ,
                     a,
                     b,
                     c,
@@ -1538,6 +1551,94 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.ops.push(Op::ExtOp {
                     kind: EXT_HTTP_OP,
                     aux: HTTP_COOKIE_NEW,
+                    a,
+                    b,
+                    c,
+                });
+                Ok(a)
+            }
+            "SseEvent" => {
+                let load_empty = |this: &mut Self| -> Result<u16, String> {
+                    let r = this.alloc_temp_o();
+                    let emp = this.mc.intern_empty()?;
+                    this.ops.push(Op::LoadConstObj { dst_obj: r, idx: emp });
+                    Ok(r)
+                };
+                let (event_o, id_o, data_o, retry_o) = if !named_args.is_empty() {
+                    let find_opt = |this: &mut Self, name: &str| -> Result<u16, String> {
+                        if let Some(na) = named_args.iter().find(|n| n.name == name) {
+                            this.lower_obj(&na.value)
+                        } else {
+                            load_empty(this)
+                        }
+                    };
+                    let ev = find_opt(self, "event")?;
+                    let id = find_opt(self, "id")?;
+                    let data = self.lower_obj(
+                        &named_args
+                            .iter()
+                            .find(|n| n.name == "data")
+                            .expect("checked SseEvent requires data")
+                            .value,
+                    )?;
+                    let retry = find_opt(self, "retry")?;
+                    (ev, id, data, retry)
+                } else if args.len() == 1 {
+                    let ev = load_empty(self)?;
+                    let id = load_empty(self)?;
+                    let data = self.lower_obj(&args[0])?;
+                    let retry = load_empty(self)?;
+                    (ev, id, data, retry)
+                } else {
+                    (
+                        self.lower_obj(&args[0])?,
+                        self.lower_obj(&args[1])?,
+                        self.lower_obj(&args[2])?,
+                        self.lower_obj(&args[3])?,
+                    )
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_HTTP_SSE_EVENT,
+                    scalar_regs: Box::new([]),
+                    obj_regs: Box::new([event_o, id_o, data_o, retry_o]),
+                })?;
+                let dst_obj = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord { dst_obj, desc_idx });
+                Ok(dst_obj)
+            }
+            "sse" => {
+                let b = self.lower_obj(&args[0])?;
+                let c = if args.len() == 2 {
+                    self.lower_scalar(&args[1])?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.load_int_into(r, crate::native::http::DEFAULT_SSE_KEEP_ALIVE_MS as i64)?;
+                    r
+                };
+                let a = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_SSE,
+                    a,
+                    b,
+                    c,
+                });
+                Ok(a)
+            }
+            "stream" => {
+                let b = self.lower_obj(&args[0])?;
+                let c = if args.len() == 2 {
+                    self.lower_obj(&args[1])?
+                } else {
+                    let r = self.alloc_temp_o();
+                    let emp = self.mc.intern_empty()?;
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: emp });
+                    r
+                };
+                let a = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_STREAM,
                     a,
                     b,
                     c,
@@ -2200,6 +2301,41 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(router_o)
             }
+            ("Router", "ws") => {
+                let pat_o = self.lower_obj(&args[0])?;
+                let handler_o = self.lower_obj(&args[1])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTE_WS,
+                    a: router_o,
+                    b: pat_o,
+                    c: handler_o,
+                });
+                Ok(router_o)
+            }
+            ("Router", "ws_limits") => {
+                let mf_s = self.lower_scalar(&args[0])?;
+                let mm_s = self.lower_scalar(&args[1])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_WS_LIMITS,
+                    a: router_o,
+                    b: mf_s,
+                    c: mm_s,
+                });
+                Ok(router_o)
+            }
+            ("Router", "ws_protocols") => {
+                let list_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_WS_PROTOCOLS,
+                    a: router_o,
+                    b: list_o,
+                    c: 0,
+                });
+                Ok(router_o)
+            }
             _ => Err(format!("Unsupported http.{} method '.{}()'", type_name, method)),
         }
     }
@@ -2266,6 +2402,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.metrics"
         {
             return self.lower_metrics_method(&tid.name, target, method, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.ws"
+        {
+            return self.lower_ws_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.time"
@@ -3782,6 +3923,41 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         });
                     }
                 }
+                HttpRouterDeclKind::Ws(pat) => {
+                    let pat_idx = self.mc.intern_str(&pat)?;
+                    let pat_o = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj {
+                        dst_obj: pat_o,
+                        idx: pat_idx,
+                    });
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_HTTP_OP,
+                        aux: HTTP_ROUTE_WS,
+                        a: router_o,
+                        b: pat_o,
+                        c: handler_o,
+                    });
+                    if let Some(gname) = &entry.guard_handler {
+                        let gfid = *self
+                            .mc
+                            .checked
+                            .func_by_name
+                            .get(gname)
+                            .ok_or_else(|| format!("Unknown router guard '{}'", gname))?;
+                        let guard_o = self.alloc_temp_o();
+                        self.ops.push(Op::LoadFuncObj {
+                            dst_obj: guard_o,
+                            func_id: gfid as u16,
+                        });
+                        self.ops.push(Op::ExtOp {
+                            kind: EXT_HTTP_OP,
+                            aux: HTTP_ROUTE_GUARD,
+                            a: router_o,
+                            b: guard_o,
+                            c: 0,
+                        });
+                    }
+                }
                 HttpRouterDeclKind::RateLimit { .. }
                 | HttpRouterDeclKind::Compress(_)
                 | HttpRouterDeclKind::Metrics(_)
@@ -4214,6 +4390,217 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 type_name, method
             )),
         }
+    }
+
+    pub(crate) fn lower_ws_call(
+        &mut self,
+        sym: &str,
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        use crate::native::ws::WS_CONNECT;
+        match sym {
+            "WsError" => self.lower_native_record(SCHEMA_WS_ERROR, &["kind", "message"], args, named_args),
+            "connect" => {
+                let url_o = self.lower_obj(&args[0])?;
+                let hdrs_o = if let Some(h) = args.get(1) {
+                    self.lower_obj(h)?
+                } else {
+                    let e_idx = self.mc.intern_empty()?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: e_idx });
+                    r
+                };
+                let deny_s = if let Some(dp) = args.get(2) {
+                    self.lower_scalar(dp)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool { dst: r, val: false });
+                    r
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_WS_CONN,
+                    scalar_regs: Box::new([deny_s]),
+                    obj_regs: Box::new([hdrs_o]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_CONNECT,
+                    a: dst_o,
+                    b: url_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            other => Err(format!("Unsupported cdt.ws symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn lower_ws_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        use crate::native::ws::{
+            WS_CLOSE, WS_PATH, WS_PING, WS_PROTOCOL, WS_RECV, WS_RECV_TIMEOUT, WS_SEND_BYTES,
+            WS_SEND_TEXT, WS_SET_LIMITS,
+        };
+        if type_name != "WsConn" {
+            return Err(format!("Unsupported cdt.ws method '{}.{}()'", type_name, method));
+        }
+        let conn_o = self.lower_obj(target)?;
+        match method {
+            "send_text" | "send_bytes" => {
+                let aux = if method == "send_text" {
+                    WS_SEND_TEXT
+                } else {
+                    WS_SEND_BYTES
+                };
+                let arg_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux,
+                    a: dst_o,
+                    b: conn_o,
+                    c: arg_o,
+                });
+                Ok(dst_o)
+            }
+            "recv" | "path" | "protocol" => {
+                let aux = match method {
+                    "recv" => WS_RECV,
+                    "path" => WS_PATH,
+                    _ => WS_PROTOCOL,
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux,
+                    a: dst_o,
+                    b: conn_o,
+                    c: 0,
+                });
+                Ok(dst_o)
+            }
+            "recv_timeout" => {
+                let ms_s = self.lower_scalar(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_RECV_TIMEOUT,
+                    a: dst_o,
+                    b: conn_o,
+                    c: ms_s,
+                });
+                Ok(dst_o)
+            }
+            "ping" => {
+                let payload_o = if let Some(arg) = args.first() {
+                    self.lower_obj(arg)?
+                } else {
+                    let e_idx = self.mc.intern_empty()?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: e_idx });
+                    r
+                };
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_PING,
+                    a: dst_o,
+                    b: conn_o,
+                    c: payload_o,
+                });
+                Ok(dst_o)
+            }
+            "close" => {
+                let (code_s, has_code_s) = if let Some(arg) = args.first() {
+                    let c = self.lower_scalar(arg)?;
+                    let h = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool { dst: h, val: true });
+                    (c, h)
+                } else {
+                    let c = self.alloc_temp_s();
+                    self.load_int_into(c, 0)?;
+                    let h = self.alloc_temp_s();
+                    self.ops.push(Op::LoadBool { dst: h, val: false });
+                    (c, h)
+                };
+                let reason_o = if let Some(arg) = args.get(1) {
+                    self.lower_obj(arg)?
+                } else {
+                    let e_idx = self.mc.intern_empty()?;
+                    let r = self.alloc_temp_o();
+                    self.ops.push(Op::LoadConstObj { dst_obj: r, idx: e_idx });
+                    r
+                };
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_WS_CONN,
+                    scalar_regs: Box::new([code_s, has_code_s]),
+                    obj_regs: Box::new([reason_o]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_CLOSE,
+                    a: dst_o,
+                    b: conn_o,
+                    c: packed,
+                });
+                Ok(dst_o)
+            }
+            "set_limits" => {
+                let mf_s = self.lower_scalar(&args[0])?;
+                let mm_s = self.lower_scalar(&args[1])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_SET_LIMITS,
+                    a: conn_o,
+                    b: mf_s,
+                    c: mm_s,
+                });
+                Ok(0)
+            }
+            _ => Err(format!("Unsupported cdt.ws method 'WsConn.{}()'", method)),
+        }
+    }
+
+    pub(crate) fn lower_ws_scalar_method(
+        &mut self,
+        target: &Expr,
+        method: &str,
+    ) -> Result<u16, String> {
+        use crate::native::ws::{WS_IS_CLOSED, WS_MSG_IS_BINARY, WS_MSG_IS_TEXT};
+        let aux = match method {
+            "is_closed" => WS_IS_CLOSED,
+            "is_text" => WS_MSG_IS_TEXT,
+            "is_binary" => WS_MSG_IS_BINARY,
+            _ => return Err(format!("Unsupported cdt.ws scalar method '.{}()'", method)),
+        };
+        let obj = self.lower_obj(target)?;
+        let dst_s = self.alloc_temp_s();
+        self.ops.push(Op::ExtOp {
+            kind: EXT_WS_OP,
+            aux,
+            a: dst_s,
+            b: obj,
+            c: 0,
+        });
+        Ok(dst_s)
     }
 }
 

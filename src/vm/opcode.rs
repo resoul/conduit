@@ -234,6 +234,7 @@ pub const EXT_APP_OP: u8 = 52;
 pub const EXT_REGEX_OP: u8 = 53;
 pub const EXT_ENV_LOAD_DOTENV: u8 = 54;
 pub const EXT_METRICS_OP: u8 = 55;
+pub const EXT_WS_OP: u8 = 56;
 
 #[cfg(test)]
 mod tests {

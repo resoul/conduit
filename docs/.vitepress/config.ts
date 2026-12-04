@@ -17,6 +17,7 @@ const libraryItems = [
   { text: 'cdt.math', link: '/library/math' },
   { text: 'cdt.log', link: '/library/log' },
   { text: 'cdt.http', link: '/library/http' },
+  { text: 'cdt.ws', link: '/library/ws' },
   { text: 'cdt.db', link: '/library/db' },
   { text: 'cdt.cron', link: '/library/cron' },
   { text: 'cdt.jwt', link: '/library/jwt' },
@@ -81,6 +82,7 @@ export default defineConfig({
         items: [
           { text: 'Working with Errors', link: '/guides/working-with-errors' },
           { text: 'Structuring Modules', link: '/guides/creating-modules' },
+          { text: 'Migrating to 0.4.0', link: '/guides/migrating-0.4' },
         ],
       },
       {

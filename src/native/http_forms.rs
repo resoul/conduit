@@ -229,9 +229,13 @@ pub fn response_with_set_cookie(resp: &Obj, set_cookie_header: String) -> Result
         return Err("Expected http.Response".to_string());
     }
 
-    let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 3);
+    let has_stream_slot = rec.obj_len >= 4;
+    let mut s = StructData::new(SCHEMA_HTTP_RESPONSE, 1, if has_stream_slot { 4 } else { 3 });
     s.set_scalar(0, rec.get_scalar(0));
     s.set_obj(0, rec.get_obj(0).clone());
+    if has_stream_slot {
+        s.set_obj(3, rec.get_obj(3).clone());
+    }
 
     let mut cookies: Vec<Obj> = Vec::new();
     if rec.obj_len >= 3

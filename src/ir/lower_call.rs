@@ -267,6 +267,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.chan" => self.lower_chan_call(sym, args),
             "cdt.app" => self.lower_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.lower_metrics_call(sym, args, named_args),
+            "cdt.ws" => self.lower_ws_call(sym, args, named_args),
             other => Err(format!("Unsupported native call '{}.{}'", other, sym)),
         }
     }
@@ -489,7 +490,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
             }
             (Type::Custom(tid), _)
-                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.fs" || m == "cdt.http" || m == "cdt.db" || m == "cdt.cron" || m == "cdt.app" || m == "cdt.lock" || m == "cdt.redis" || m == "cdt.metrics") =>
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.fs" || m == "cdt.http" || m == "cdt.db" || m == "cdt.cron" || m == "cdt.app" || m == "cdt.lock" || m == "cdt.redis" || m == "cdt.metrics" || m == "cdt.ws") =>
             {
                 self.lower_native_method_obj(tid, target, method, &[], args)?;
                 Ok(())
@@ -698,6 +699,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.regex") =>
             {
                 self.lower_regex_scalar_method(target, method, args)
+            }
+            (Type::Custom(tid), "is_closed" | "is_text" | "is_binary")
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.ws") =>
+            {
+                self.lower_ws_scalar_method(target, method)
             }
             (
                 Type::Generic { type_id: tid, .. },

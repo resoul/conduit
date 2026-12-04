@@ -50,7 +50,8 @@ pub(crate) fn format_try_error(obj: &Obj) -> RuntimeError {
             SCHEMA_KEY_ERROR
             | SCHEMA_PARSE_ERROR
             | crate::vm::value::SCHEMA_REGEX_ERROR
-            | crate::vm::value::SCHEMA_METRICS_ERROR => {
+            | crate::vm::value::SCHEMA_METRICS_ERROR
+            | crate::vm::value::SCHEMA_WS_ERROR => {
                 match rec.get_obj(1) {
                     Obj::Str(msg) => err_msg(msg),
                     _ => err_msg("Runtime error unwrapped with '?'"),

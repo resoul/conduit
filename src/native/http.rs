@@ -6,14 +6,16 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::native::chan::{ChannelState, get_channel};
 use crate::native::compress;
 use crate::native::tls::{TlsConfig, TlsVersion, Transport, VerifyMode};
 
 use crate::vm::string::VmString;
 use crate::vm::value::{
-    FxBuildHasher, MapKey, MapVal, Obj, OrderedMap, SCHEMA_HTTP_BINARY_RESPONSE,
-    SCHEMA_HTTP_CLIENT, SCHEMA_HTTP_ERROR, SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE,
-    SCHEMA_HTTP_ROUTER, StructData,
+    FxBuildHasher, MapKey, MapVal, Obj, OrderedMap, SCHEMA_BOXED_INT,
+    SCHEMA_HTTP_BINARY_RESPONSE, SCHEMA_HTTP_CLIENT, SCHEMA_HTTP_ERROR, SCHEMA_HTTP_REQUEST,
+    SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, SCHEMA_HTTP_SSE_EVENT, SCHEMA_HTTP_STREAM_BODY,
+    StructData,
 };
 
 pub const MAX_LINE: usize = 8 * 1024;
@@ -363,6 +365,11 @@ impl RateLimitStore {
 #[derive(Debug, Default, Clone)]
 pub struct RouterState {
     pub routes: Vec<RouteEntry>,
+    pub ws_routes: Vec<RouteEntry>,
+    pub last_route_was_ws: bool,
+    pub ws_max_frame_bytes: usize,
+    pub ws_max_message_bytes: usize,
+    pub ws_protocols: Vec<String>,
     pub(crate) route_index: Arc<RouteIndex>,
     pub before: Vec<(Option<Box<str>>, Obj)>,
     pub after: Vec<(Option<Box<str>>, Obj)>,
@@ -384,9 +391,22 @@ pub struct RouterState {
 
 impl RouterState {
     pub fn push_route(&mut self, entry: RouteEntry) {
+        self.last_route_was_ws = false;
         let route_idx = self.routes.len();
         Arc::make_mut(&mut self.route_index).insert(route_idx, &entry);
         self.routes.push(entry);
+    }
+
+    pub fn push_ws_route(&mut self, entry: RouteEntry) {
+        self.last_route_was_ws = true;
+        self.ws_routes.push(entry);
+    }
+
+    pub fn lookup_ws_route(&self, path: &str) -> Option<(&RouteEntry, MatchedParams)> {
+        if self.ws_routes.is_empty() {
+            return None;
+        }
+        lookup_route(&self.ws_routes, "GET", path).ok()
     }
 
     pub fn lookup_route(&self, method: &str, path: &str) -> Result<(&RouteEntry, MatchedParams), u16> {
@@ -1528,6 +1548,77 @@ pub fn make_response_obj(status: i64, body: impl Into<String>, content_type: Opt
     make_response_with_body_obj(status, Obj::str(body), content_type)
 }
 
+pub const DEFAULT_SSE_KEEP_ALIVE_MS: u64 = 15_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpStreamKind {
+    Raw,
+    Sse { keep_alive: Option<Duration> },
+}
+
+pub struct HttpStreamSpec {
+    pub channel: Arc<ChannelState>,
+    pub kind: HttpStreamKind,
+}
+
+pub fn make_stream_response_obj(
+    chan_id: u64,
+    is_sse: bool,
+    keep_alive_ms: u64,
+    content_type: &str,
+) -> Obj {
+    let mut headers = OrderedMap::with_capacity(if is_sse { 2 } else { 1 });
+    headers.set(
+        MapKey::Str(header_key("content-type")),
+        MapVal::Obj(Obj::str(content_type)),
+    );
+    if is_sse {
+        headers.set(
+            MapKey::Str(header_key("cache-control")),
+            MapVal::Obj(Obj::str("no-cache")),
+        );
+    }
+    let mut desc = StructData::new(SCHEMA_HTTP_STREAM_BODY, 3, 0);
+    desc.set_scalar(0, chan_id);
+    desc.set_scalar(1, u64::from(is_sse));
+    desc.set_scalar(2, keep_alive_ms);
+
+    let mut resp = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 4);
+    resp.set_scalar(0, 200);
+    resp.set_obj(0, Obj::str(""));
+    resp.set_obj(1, Obj::Map(Arc::new(headers)));
+    resp.set_obj(2, Obj::Empty);
+    resp.set_obj(3, Obj::Record(Arc::new(desc)));
+    Obj::Record(Arc::new(resp))
+}
+
+pub fn extract_response_stream_spec(obj: &Obj) -> Option<HttpStreamSpec> {
+    let Obj::Record(rec) = obj else {
+        return None;
+    };
+    if rec.schema_id != SCHEMA_HTTP_RESPONSE || rec.obj_len < 4 {
+        return None;
+    }
+    let Obj::Record(desc) = rec.get_obj(3) else {
+        return None;
+    };
+    if desc.schema_id != SCHEMA_HTTP_STREAM_BODY {
+        return None;
+    }
+    let chan_id = desc.get_scalar(0);
+    let is_sse = desc.get_scalar(1) != 0;
+    let keep_alive_ms = desc.get_scalar(2);
+    let channel = get_channel(chan_id)?;
+    let kind = if is_sse {
+        HttpStreamKind::Sse {
+            keep_alive: (keep_alive_ms > 0).then(|| Duration::from_millis(keep_alive_ms)),
+        }
+    } else {
+        HttpStreamKind::Raw
+    };
+    Some(HttpStreamSpec { channel, kind })
+}
+
 pub fn map_from_pairs(pairs: Vec<(String, String)>) -> Obj {
     if pairs.is_empty() {
         return HEADERS_EMPTY.clone();
@@ -2417,6 +2508,181 @@ pub fn write_http_response_head_with_cookies<W: Write>(
     }
     wire.extend_from_slice(b"\r\n");
     writer.write_all(&wire)
+}
+
+pub fn write_http_chunked_response_head_with_cookies<W: Write>(
+    writer: &mut W,
+    status: i64,
+    headers: Option<&OrderedMap>,
+    extra_set_cookies: &[Obj],
+) -> io::Result<()> {
+    if !(100..=999).contains(&status) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP status code",
+        ));
+    }
+    let has_extra_cookies = !extra_set_cookies.is_empty();
+    if let Some(map) = headers {
+        for (k, v) in map.entries.iter() {
+            if let (MapKey::Str(ks), MapVal::Obj(Obj::Str(vs))) = (k, v) {
+                let k_str = ks.as_str();
+                if should_skip_response_header(k_str, has_extra_cookies) {
+                    continue;
+                }
+                if !is_valid_header_name(k_str) || !is_valid_header_value(vs.as_str()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid HTTP response header",
+                    ));
+                }
+            }
+        }
+    }
+    for cookie in extra_set_cookies {
+        let Obj::Str(val) = cookie else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP Set-Cookie entry",
+            ));
+        };
+        if !is_valid_header_value(val.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP Set-Cookie header value",
+            ));
+        }
+    }
+
+    let s = status as u32;
+    let status_digits = [
+        b'0' + ((s / 100) % 10) as u8,
+        b'0' + ((s / 10) % 10) as u8,
+        b'0' + (s % 10) as u8,
+    ];
+    let mut wire = Vec::with_capacity(256);
+    wire.extend_from_slice(b"HTTP/1.1 ");
+    wire.extend_from_slice(&status_digits);
+    wire.extend_from_slice(b" ");
+    wire.extend_from_slice(reason_phrase(status).as_bytes());
+    wire.extend_from_slice(b"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n");
+    if let Some(map) = headers {
+        for (k, v) in map.entries.iter() {
+            if let (MapKey::Str(ks), MapVal::Obj(Obj::Str(vs))) = (k, v) {
+                let k_str = ks.as_str();
+                if should_skip_response_header(k_str, has_extra_cookies) {
+                    continue;
+                }
+                wire.extend_from_slice(k_str.as_bytes());
+                wire.extend_from_slice(b": ");
+                wire.extend_from_slice(vs.as_bytes());
+                wire.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    for cookie in extra_set_cookies {
+        if let Obj::Str(val) = cookie {
+            wire.extend_from_slice(b"Set-Cookie: ");
+            wire.extend_from_slice(val.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+    }
+    wire.extend_from_slice(b"\r\n");
+    writer.write_all(&wire)
+}
+
+#[inline]
+pub fn append_http_chunk(out: &mut Vec<u8>, payload: &[u8]) {
+    if payload.is_empty() {
+        return;
+    }
+    use std::fmt::Write as _;
+    let mut len_buf = String::with_capacity(20);
+    let _ = write!(&mut len_buf, "{:x}\r\n", payload.len());
+    out.extend_from_slice(len_buf.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\r\n");
+}
+
+pub fn format_sse_event_obj(obj: &Obj) -> Option<Vec<u8>> {
+    let Obj::Record(rec) = obj.resolved() else {
+        return None;
+    };
+    if rec.schema_id != SCHEMA_HTTP_SSE_EVENT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(128);
+    if let Obj::Str(ev) = rec.get_obj(0) {
+        let cleaned: String = ev
+            .as_str()
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        if !cleaned.is_empty() {
+            out.extend_from_slice(b"event: ");
+            out.extend_from_slice(cleaned.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    if let Obj::Str(id) = rec.get_obj(1) {
+        out.extend_from_slice(b"id: ");
+        for b in id.as_bytes() {
+            if *b != b'\0' && *b != b'\r' && *b != b'\n' {
+                out.push(*b);
+            }
+        }
+        out.push(b'\n');
+    }
+    if let Obj::Record(retry_rec) = rec.get_obj(3)
+        && retry_rec.schema_id == SCHEMA_BOXED_INT
+    {
+        let ms = retry_rec.get_scalar(0) as i64;
+        if ms >= 0 {
+            out.extend_from_slice(b"retry: ");
+            out.extend_from_slice(ms.to_string().as_bytes());
+            out.push(b'\n');
+        }
+    }
+    if let Obj::Str(data) = rec.get_obj(2) {
+        let bytes = data.as_bytes();
+        if bytes.is_empty() {
+            out.extend_from_slice(b"data: \n");
+        } else {
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' || bytes[i] == b'\n' {
+                    out.extend_from_slice(b"data: ");
+                    out.extend_from_slice(&bytes[start..i]);
+                    out.push(b'\n');
+                    if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(b"data: ");
+            out.extend_from_slice(&bytes[start..]);
+            out.push(b'\n');
+        }
+    }
+    out.push(b'\n');
+    Some(out)
+}
+
+pub fn format_stream_item_payload(kind: HttpStreamKind, obj: &Obj) -> Option<Vec<u8>> {
+    match kind {
+        HttpStreamKind::Sse { .. } => format_sse_event_obj(obj),
+        HttpStreamKind::Raw => match obj.resolved() {
+            Obj::Bytes(b) => Some(b.as_ref().clone()),
+            Obj::Str(s) => Some(s.as_bytes().to_vec()),
+            _ => None,
+        },
+    }
 }
 
 pub fn write_http_response_head<W: Write>(
@@ -4691,5 +4957,59 @@ mod tests {
         let mut cursor = Cursor::new(raw_resp);
         let (decoded, _) = parse_http_response_raw(&mut cursor, "GET", false).unwrap();
         assert_eq!(decoded.body, payload);
+
+        // SSE event formatting, sanitization, and chunked framing
+        let mut s_full = StructData::new(SCHEMA_HTTP_SSE_EVENT, 0, 4);
+        s_full.set_obj(0, Obj::str("msg\r\ninject"));
+        s_full.set_obj(1, Obj::str("42\0\n\r"));
+        s_full.set_obj(2, Obj::str("line1\r\nline2\nline3\r"));
+        s_full.set_obj(3, Obj::Record(Arc::new({
+            let mut b = StructData::new(SCHEMA_BOXED_INT, 1, 0);
+            b.inline_scalars[0] = 2500u64;
+            b
+        })));
+        let sse_bytes = format_sse_event_obj(&Obj::Record(Arc::new(s_full))).unwrap();
+        assert_eq!(
+            String::from_utf8(sse_bytes).unwrap(),
+            "event: msginject\nid: 42\nretry: 2500\ndata: line1\ndata: line2\ndata: line3\ndata: \n\n"
+        );
+
+        let mut s_empty = StructData::new(SCHEMA_HTTP_SSE_EVENT, 0, 4);
+        s_empty.set_obj(0, Obj::str(""));
+        s_empty.set_obj(1, Obj::str(""));
+        s_empty.set_obj(2, Obj::str(""));
+        s_empty.set_obj(3, Obj::Record(Arc::new({
+            let mut b = StructData::new(SCHEMA_BOXED_INT, 1, 0);
+            b.inline_scalars[0] = (-5i64) as u64;
+            b
+        })));
+        let empty_bytes = format_sse_event_obj(&Obj::Record(Arc::new(s_empty))).unwrap();
+        assert_eq!(String::from_utf8(empty_bytes).unwrap(), "id: \ndata: \n\n");
+
+        let mut chunked = Vec::new();
+        append_http_chunk(&mut chunked, b"");
+        assert!(chunked.is_empty());
+        append_http_chunk(&mut chunked, b"hello!");
+        assert_eq!(&chunked, b"6\r\nhello!\r\n");
+
+        let mut hdrs = OrderedMap::with_capacity(2);
+        hdrs.set(MapKey::Str(header_key("Content-Type")), MapVal::Obj(Obj::str("text/event-stream")));
+        hdrs.set(MapKey::Str(header_key("Content-Length")), MapVal::Obj(Obj::str("99")));
+        hdrs.set(MapKey::Str(header_key("Cache-Control")), MapVal::Obj(Obj::str("no-cache")));
+        let mut head_wire = Vec::new();
+        write_http_chunked_response_head_with_cookies(
+            &mut head_wire,
+            200,
+            Some(&hdrs),
+            &[Obj::str("sid=abc; Path=/")],
+        )
+        .unwrap();
+        let head_str = String::from_utf8(head_wire).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"));
+        assert!(!head_str.contains("Content-Length:"));
+        assert!(head_str.contains("Content-Type: text/event-stream\r\n"));
+        assert!(head_str.contains("Cache-Control: no-cache\r\n"));
+        assert!(head_str.contains("Set-Cookie: sid=abc; Path=/\r\n"));
+        assert!(head_str.ends_with("\r\n\r\n"));
     }
 }

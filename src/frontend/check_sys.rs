@@ -232,16 +232,34 @@ impl Checker<'_> {
                 }
                 Ok(Type::Bool)
             }
-            "verify_password" | "constant_time_eq" => {
+            "verify_password" => {
                 if !type_args.is_empty() || !named_args.is_empty() || args.len() != 2 {
-                    return Err(format!("crypto.{}(a, b) expects 2 String arguments", sym));
+                    return Err(
+                        "crypto.verify_password(password, encoded) expects 2 String arguments"
+                            .to_string(),
+                    );
                 }
                 for (i, arg) in args.iter_mut().enumerate() {
                     self.check_expr(arg, Some(&Type::String))?;
                     if arg.ty != Type::String {
                         return Err(format!(
-                            "crypto.{} argument {} expects String, got {}",
-                            sym,
+                            "crypto.verify_password argument {} expects String, got {}",
+                            i + 1,
+                            arg.ty
+                        ));
+                    }
+                }
+                Ok(Type::union(vec![Type::Bool, crypto_err]))
+            }
+            "constant_time_eq" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() != 2 {
+                    return Err("crypto.constant_time_eq(a, b) expects 2 String arguments".to_string());
+                }
+                for (i, arg) in args.iter_mut().enumerate() {
+                    self.check_expr(arg, Some(&Type::String))?;
+                    if arg.ty != Type::String {
+                        return Err(format!(
+                            "crypto.constant_time_eq argument {} expects String, got {}",
                             i + 1,
                             arg.ty
                         ));
@@ -928,6 +946,143 @@ impl Checker<'_> {
                 }
                 Ok(cookie_ty)
             }
+            "SseEvent" => {
+                if !type_args.is_empty() {
+                    return Err("SseEvent does not accept type arguments".to_string());
+                }
+                let sse_event_ty = Type::Custom(TypeId::native("cdt.http", "SseEvent"));
+                let opt_str = Type::Optional(Box::new(Type::String));
+                let opt_int = Type::Optional(Box::new(Type::Int));
+                if !named_args.is_empty() {
+                    if !args.is_empty() {
+                        return Err("Cannot mix positional and named arguments in SseEvent".to_string());
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    let mut has_data = false;
+                    for na in named_args.iter_mut() {
+                        if !seen.insert(na.name.clone()) {
+                            return Err(format!("Duplicate field '{}' in 'SseEvent'", na.name));
+                        }
+                        let fty = match na.name.as_str() {
+                            "event" | "id" => &opt_str,
+                            "data" => {
+                                has_data = true;
+                                &Type::String
+                            }
+                            "retry" => &opt_int,
+                            other => return Err(format!("Type 'SseEvent' has no field '{}'", other)),
+                        };
+                        self.check_expr(&mut na.value, Some(fty))?;
+                        if !na.value.ty.is_assignable_to(fty) {
+                            return Err(format!(
+                                "Field '{}' expected {}, got {}",
+                                na.name, fty, na.value.ty
+                            ));
+                        }
+                    }
+                    if !has_data {
+                        return Err("SseEvent requires field 'data: String'".to_string());
+                    }
+                } else if args.len() == 1 {
+                    self.check_expr(&mut args[0], Some(&Type::String))?;
+                    if args[0].ty != Type::String {
+                        return Err(format!("SseEvent(data) expects String, got {}", args[0].ty));
+                    }
+                } else if args.len() == 4 {
+                    let expected = [&opt_str, &opt_str, &Type::String, &opt_int];
+                    let names = ["event", "id", "data", "retry"];
+                    for ((arg, fty), fname) in args.iter_mut().zip(expected).zip(names) {
+                        self.check_expr(arg, Some(fty))?;
+                        if !arg.ty.is_assignable_to(fty) {
+                            return Err(format!(
+                                "Field '{}' expected {}, got {}",
+                                fname, fty, arg.ty
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(
+                        "SseEvent expects (data), (event, id, data, retry), or named arguments"
+                            .to_string(),
+                    );
+                }
+                Ok(sse_event_ty)
+            }
+            "sse" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !(1..=2).contains(&args.len()) {
+                    return Err(
+                        "http.sse(ch: Chan<SseEvent>, keep_alive_ms?: Int) expects 1 or 2 arguments"
+                            .to_string(),
+                    );
+                }
+                let sse_event_ty = Type::Custom(TypeId::native("cdt.http", "SseEvent"));
+                let expected_chan = Type::Generic {
+                    type_id: TypeId::native("cdt.chan", "Chan"),
+                    type_args: vec![sse_event_ty.clone()],
+                };
+                self.check_expr(&mut args[0], Some(&expected_chan))?;
+                let is_valid = matches!(
+                    &args[0].ty,
+                    Type::Generic { type_id, type_args: tas }
+                    if *type_id == TypeId::native("cdt.chan", "Chan")
+                        && tas.as_slice() == [sse_event_ty]
+                );
+                if !is_valid {
+                    return Err(format!(
+                        "http.sse expects Chan<http.SseEvent>, got {}",
+                        args[0].ty
+                    ));
+                }
+                if args.len() == 2 {
+                    self.check_expr(&mut args[1], Some(&Type::Int))?;
+                    if args[1].ty != Type::Int {
+                        return Err(format!(
+                            "http.sse keep_alive_ms expects Int, got {}",
+                            args[1].ty
+                        ));
+                    }
+                }
+                Ok(resp_ty)
+            }
+            "stream" => {
+                if !type_args.is_empty() || !named_args.is_empty() || !(1..=2).contains(&args.len()) {
+                    return Err(
+                        "http.stream(ch: Chan<Bytes | String>, content_type?: String) expects 1 or 2 arguments"
+                            .to_string(),
+                    );
+                }
+                self.check_expr(&mut args[0], None)?;
+                let is_valid = match &args[0].ty {
+                    Type::Generic { type_id, type_args: tas }
+                        if *type_id == TypeId::native("cdt.chan", "Chan") && tas.len() == 1 =>
+                    {
+                        match &tas[0] {
+                            Type::Bytes | Type::String => true,
+                            Type::Union(variants) => variants
+                                .iter()
+                                .all(|v| matches!(v, Type::Bytes | Type::String)),
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if !is_valid {
+                    return Err(format!(
+                        "http.stream expects Chan<Bytes>, Chan<String>, or Chan<Bytes | String>, got {}",
+                        args[0].ty
+                    ));
+                }
+                if args.len() == 2 {
+                    self.check_expr(&mut args[1], Some(&Type::String))?;
+                    if args[1].ty != Type::String {
+                        return Err(format!(
+                            "http.stream content_type expects String, got {}",
+                            args[1].ty
+                        ));
+                    }
+                }
+                Ok(resp_ty)
+            }
             "get_json" => {
                 if type_args.len() != 1 || !(1..=2).contains(&args.len()) || !named_args.is_empty() {
                     return Err("http.get_json<T>(url, query?) expects 1 type argument and 1 or 2 arguments".to_string());
@@ -1498,6 +1653,79 @@ impl Checker<'_> {
                 }
                 Ok(Type::Void)
             }
+            ("Router", "ws") => {
+                if args.len() != 2 {
+                    return Err("Router.ws(pattern, handler) expects 2 arguments".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Router.ws pattern expects String, got {}", args[0].ty));
+                }
+                let ws_conn_ty = Type::Custom(TypeId::native("cdt.ws", "WsConn"));
+                let hint = match &args[1].kind {
+                    ExprKind::Closure { params, .. } if params.len() == 2 => Some(Type::Function {
+                        params: vec![ws_conn_ty.clone(), req_ty.clone()],
+                        return_type: Box::new(Type::Void),
+                    }),
+                    ExprKind::Closure { .. } => Some(Type::Function {
+                        params: vec![ws_conn_ty.clone()],
+                        return_type: Box::new(Type::Void),
+                    }),
+                    _ => None,
+                };
+                self.check_expr(&mut args[1], hint.as_ref())?;
+                let Type::Function { params, return_type } = &args[1].ty else {
+                    return Err(format!(
+                        "Router.ws handler must be (ws.WsConn) -> Void or (ws.WsConn, http.Request) -> Void, got {}",
+                        args[1].ty
+                    ));
+                };
+                let ok_sig = **return_type == Type::Void
+                    && (params.as_slice() == [ws_conn_ty.clone()]
+                        || params.as_slice() == [ws_conn_ty, req_ty]);
+                if !ok_sig {
+                    return Err(format!(
+                        "Router.ws handler must be (ws.WsConn) -> Void or (ws.WsConn, http.Request) -> Void, got {}",
+                        args[1].ty
+                    ));
+                }
+                Ok(Type::Void)
+            }
+            ("Router", "ws_limits") => {
+                if args.len() != 2 {
+                    return Err(
+                        "Router.ws_limits(max_frame_bytes: Int, max_message_bytes: Int) expects 2 Int arguments"
+                            .to_string(),
+                    );
+                }
+                for (i, label) in [(0, "max_frame_bytes"), (1, "max_message_bytes")] {
+                    self.check_expr(&mut args[i], Some(&Type::Int))?;
+                    if args[i].ty != Type::Int {
+                        return Err(format!(
+                            "Router.ws_limits {} expects Int, got {}",
+                            label, args[i].ty
+                        ));
+                    }
+                }
+                Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
+            }
+            ("Router", "ws_protocols") => {
+                if args.len() != 1 {
+                    return Err(
+                        "Router.ws_protocols(protocols: [String]) expects 1 [String] argument"
+                            .to_string(),
+                    );
+                }
+                let expected = Type::List(Box::new(Type::String));
+                self.check_expr(&mut args[0], Some(&expected))?;
+                if args[0].ty != expected {
+                    return Err(format!(
+                        "Router.ws_protocols expects [String], got {}",
+                        args[0].ty
+                    ));
+                }
+                Ok(Type::Custom(TypeId::native("cdt.http", "Router")))
+            }
             _ => Err(format!("Type 'http.{}' has no method '.{}()'", type_name, method)),
         }
     }
@@ -1928,6 +2156,45 @@ pub(crate) fn ensure_http_router_plan(
                     format!("Unknown handler '{}' in router '{}'", handler_name, router_name)
                 })?;
                 let sig = &checked.funcs[fid as usize];
+                if method == "ws" {
+                    let ws_conn_ty = Type::Custom(TypeId::native("cdt.ws", "WsConn"));
+                    let ok = if let Some((ref gname, ref ctx_ty)) = guard_info {
+                        if sig.return_type == Type::Void
+                            && sig.params.len() == 3
+                            && sig.params[0] == ws_conn_ty
+                            && sig.params[1] == *req_ty
+                            && sig.params[2] == *ctx_ty
+                        {
+                            true
+                        } else {
+                            return Err(format!(
+                                "router '{}' guarded ws '{}' handler '{}' must have signature (ws.WsConn, http.Request, {}) -> Void (guard '{}')",
+                                router_name, pat, handler_name, ctx_ty, gname
+                            ));
+                        }
+                    } else if sig.return_type == Type::Void
+                        && (sig.params.as_slice() == [ws_conn_ty.clone()]
+                            || sig.params.as_slice() == [ws_conn_ty, req_ty.clone()])
+                    {
+                        true
+                    } else {
+                        return Err(format!(
+                            "router '{}' ws '{}' handler '{}' must have signature (ws.WsConn) -> Void or (ws.WsConn, http.Request) -> Void",
+                            router_name, pat, handler_name
+                        ));
+                    };
+                    if ok {
+                        entries.push(HttpRouterDeclEntry {
+                            kind: HttpRouterDeclKind::Ws(pat.clone()),
+                            handler_name: handler_name.clone(),
+                            query_struct: None,
+                            body_struct: None,
+                            guard_handler: guard_info.map(|(g, _)| g),
+                            auto_response: false,
+                        });
+                    }
+                    continue;
+                }
                 let auto_response = validate_http_handler_return_type(
                     &sig.return_type,
                     resp_ty,
@@ -3167,6 +3434,188 @@ impl<'a> Checker<'a> {
                 Ok(Type::Bool)
             }
             _ => Err(format!("Unknown method '.{}()' on app.App", method)),
+        }
+    }
+
+    pub(crate) fn check_ws_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        let ws_conn = Type::Custom(TypeId::native("cdt.ws", "WsConn"));
+        let ws_err = Type::Custom(TypeId::native("cdt.ws", "WsError"));
+        let str_map = Type::Map(Box::new(Type::String), Box::new(Type::String));
+
+        if !type_args.is_empty() {
+            return Err(format!("ws.{} does not accept type arguments", sym));
+        }
+        match sym {
+            "WsError" => check_fields_ctor(
+                self,
+                "WsError",
+                &[("kind", Type::String), ("message", Type::String)],
+                args,
+                named_args,
+                ws_err,
+            ),
+            "connect" => {
+                if !named_args.is_empty() || !(1..=3).contains(&args.len()) {
+                    return Err(
+                        "ws.connect(url: String, headers?: Map<String, String>, deny_private?: Bool) expects 1 to 3 arguments"
+                            .to_string(),
+                    );
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("ws.connect url expects String, got {}", args[0].ty));
+                }
+                if let Some(h) = args.get_mut(1) {
+                    self.check_expr(h, Some(&str_map))?;
+                    if h.ty != str_map {
+                        return Err(format!(
+                            "ws.connect headers expects Map<String, String>, got {}",
+                            h.ty
+                        ));
+                    }
+                }
+                if let Some(dp) = args.get_mut(2) {
+                    self.check_expr(dp, Some(&Type::Bool))?;
+                    if dp.ty != Type::Bool {
+                        return Err(format!(
+                            "ws.connect deny_private expects Bool, got {}",
+                            dp.ty
+                        ));
+                    }
+                }
+                Ok(Type::union(vec![ws_conn, ws_err]))
+            }
+            other => Err(format!("Unknown cdt.ws symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_ws_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        let ws_err = Type::Custom(TypeId::native("cdt.ws", "WsError"));
+        let ws_msg = Type::Custom(TypeId::native("cdt.ws", "WsMessage"));
+        match (type_name, method) {
+            ("WsConn", "send_text") => {
+                if args.len() != 1 {
+                    return Err("WsConn.send_text(text: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("WsConn.send_text expects String, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![Type::Void, ws_err]))
+            }
+            ("WsConn", "send_bytes") => {
+                if args.len() != 1 {
+                    return Err("WsConn.send_bytes(data: Bytes) expects 1 Bytes argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::Bytes))?;
+                if args[0].ty != Type::Bytes {
+                    return Err(format!("WsConn.send_bytes expects Bytes, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![Type::Void, ws_err]))
+            }
+            ("WsConn", "recv") => {
+                if !args.is_empty() {
+                    return Err("WsConn.recv() takes 0 arguments".to_string());
+                }
+                Ok(Type::union(vec![ws_msg, Type::Nil, ws_err]))
+            }
+            ("WsConn", "recv_timeout") => {
+                if args.len() != 1 {
+                    return Err("WsConn.recv_timeout(timeout_ms: Int) expects 1 Int argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::Int))?;
+                if args[0].ty != Type::Int {
+                    return Err(format!("WsConn.recv_timeout expects Int, got {}", args[0].ty));
+                }
+                Ok(Type::union(vec![ws_msg, Type::Nil, ws_err]))
+            }
+            ("WsConn", "ping") => {
+                if args.len() > 1 {
+                    return Err("WsConn.ping(payload?: Bytes) expects 0 or 1 Bytes argument".to_string());
+                }
+                if let Some(arg) = args.first_mut() {
+                    self.check_expr(arg, Some(&Type::Bytes))?;
+                    if arg.ty != Type::Bytes {
+                        return Err(format!("WsConn.ping expects Bytes, got {}", arg.ty));
+                    }
+                }
+                Ok(Type::union(vec![Type::Void, ws_err]))
+            }
+            ("WsConn", "close") => {
+                if args.len() > 2 {
+                    return Err(
+                        "WsConn.close(code?: Int, reason?: String) expects 0 to 2 arguments"
+                            .to_string(),
+                    );
+                }
+                if let Some(arg) = args.first_mut() {
+                    self.check_expr(arg, Some(&Type::Int))?;
+                    if arg.ty != Type::Int {
+                        return Err(format!("WsConn.close code expects Int, got {}", arg.ty));
+                    }
+                }
+                if let Some(arg) = args.get_mut(1) {
+                    self.check_expr(arg, Some(&Type::String))?;
+                    if arg.ty != Type::String {
+                        return Err(format!("WsConn.close reason expects String, got {}", arg.ty));
+                    }
+                }
+                Ok(Type::union(vec![Type::Void, ws_err]))
+            }
+            ("WsConn", "is_closed") => {
+                if !args.is_empty() {
+                    return Err("WsConn.is_closed() takes 0 arguments".to_string());
+                }
+                Ok(Type::Bool)
+            }
+            ("WsConn", "path") => {
+                if !args.is_empty() {
+                    return Err("WsConn.path() takes 0 arguments".to_string());
+                }
+                Ok(Type::String)
+            }
+            ("WsConn", "protocol") => {
+                if !args.is_empty() {
+                    return Err("WsConn.protocol() takes 0 arguments".to_string());
+                }
+                Ok(Type::Optional(Box::new(Type::String)))
+            }
+            ("WsConn", "set_limits") => {
+                if args.len() != 2 {
+                    return Err(
+                        "WsConn.set_limits(max_frame_bytes: Int, max_message_bytes: Int) expects 2 Int arguments"
+                            .to_string(),
+                    );
+                }
+                for (i, label) in [(0, "max_frame_bytes"), (1, "max_message_bytes")] {
+                    self.check_expr(&mut args[i], Some(&Type::Int))?;
+                    if args[i].ty != Type::Int {
+                        return Err(format!(
+                            "WsConn.set_limits {} expects Int, got {}",
+                            label, args[i].ty
+                        ));
+                    }
+                }
+                Ok(Type::Void)
+            }
+            ("WsMessage", "is_text" | "is_binary") => {
+                if !args.is_empty() {
+                    return Err(format!("WsMessage.{}() takes 0 arguments", method));
+                }
+                Ok(Type::Bool)
+            }
+            _ => Err(format!("Unknown cdt.ws method '.{}()' on {}", method, type_name)),
         }
     }
 }

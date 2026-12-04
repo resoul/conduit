@@ -119,7 +119,11 @@ pub fn parse_mysql_url(url: &str) -> Result<MysqlConfig, String> {
     };
     let mut connect_timeout = Duration::from_secs(10);
     let mut prepare = true;
-    let mut ssl_mode = MysqlSslMode::Disabled;
+    let mut ssl_mode = if crate::native::tls::is_loopback_host(&host) {
+        MysqlSslMode::Disabled
+    } else {
+        MysqlSslMode::VerifyIdentity
+    };
     let mut ssl_root_cert = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
@@ -175,73 +179,16 @@ pub fn parse_mysql_url(url: &str) -> Result<MysqlConfig, String> {
     })
 }
 
-// Compact SHA-1 (RFC 3174) strictly for MySQL `mysql_native_password` handshake.
-fn sha1_bytes(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 fn mysql_native_password_scramble(password: &str, scramble: &[u8]) -> Vec<u8> {
     if password.is_empty() {
         return Vec::new();
     }
-    let s1 = sha1_bytes(password.as_bytes());
-    let s2 = sha1_bytes(&s1);
+    let s1 = crate::native::crypto::sha1_bytes(password.as_bytes());
+    let s2 = crate::native::crypto::sha1_bytes(&s1);
     let mut input = Vec::with_capacity(scramble.len() + 20);
     input.extend_from_slice(scramble);
     input.extend_from_slice(&s2);
-    let s3 = sha1_bytes(&input);
+    let s3 = crate::native::crypto::sha1_bytes(&input);
     s1.iter().zip(s3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
@@ -1192,6 +1139,36 @@ mod tests {
         assert_eq!(cfg.password, "p@ss");
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.ssl_mode, MysqlSslMode::Disabled);
+
+        for url in [
+            "mysql://root@127.0.0.1/app",
+            "mysql://root@localhost/app",
+            "mysql://root@[::1]:3306/app",
+        ] {
+            assert_eq!(
+                parse_mysql_url(url).unwrap().ssl_mode,
+                MysqlSslMode::Disabled,
+                "{url}"
+            );
+        }
+
+        for url in [
+            "mysql://root@db.example.com/app",
+            "mysql://root@10.0.0.5/app",
+        ] {
+            assert_eq!(
+                parse_mysql_url(url).unwrap().ssl_mode,
+                MysqlSslMode::VerifyIdentity,
+                "{url}"
+            );
+        }
+
+        assert_eq!(
+            parse_mysql_url("mysql://root@db.example.com/app?ssl-mode=disabled")
+                .unwrap()
+                .ssl_mode,
+            MysqlSslMode::Disabled
+        );
 
         let cfg2 = parse_mysql_url(
             "mysql://root:pw@db.example.com/app?ssl-mode=verify_identity&sslrootcert=/tmp/ca.pem",

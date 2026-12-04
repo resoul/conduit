@@ -26,7 +26,7 @@ func sign_payload(secret: String, body: String) -> String | crypto.CryptoError {
 - `CONDUIT_PASSWORD_HASH_MAX_QUEUE` (`0..=1024`; default `max(concurrency, 2)`)
 - `CONDUIT_PASSWORD_HASH_QUEUE_TIMEOUT_MS` (`10..=60000`; default `2000`)
 
-When both active slots and the wait queue are full (or waiting times out), `hash_password` returns `CryptoError { kind: "overloaded", ... }` and `verify_password` sheds load so HTTP servers automatically respond with `503 Service Unavailable` and `Retry-After`.
+When both active slots and the wait queue are full (or waiting times out), both `hash_password` and `verify_password` return `CryptoError { kind: "overloaded", ... }` (and propagating that error with `?` triggers automatic `503 Service Unavailable` with `Retry-After: 1` on the HTTP layer).
 
 ## API
 
@@ -42,6 +42,6 @@ When both active slots and the wait queue are full (or waiting times out), `hash
 | `random_bytes_hex` | `(len: Int) -> String \| CryptoError` | `len` random bytes as lowercase hex |
 | `random_int` | `(min: Int, max: Int) -> Int \| CryptoError` | Random integer in `[min, max)` |
 | `hash_password` | `(password: String) -> String \| CryptoError` | Argon2id (RFC 9106) salted password hash (`$argon2id$v=19$m=19456,t=2,p=1$...`) |
-| `verify_password` | `(password: String, encoded: String) -> Bool` | Constant-time password verification against `$argon2id$...` and legacy `pbkdf2-sha256$...` hashes |
+| `verify_password` | `(password: String, encoded: String) -> Bool \| CryptoError` | Constant-time password verification against `$argon2id$...` and legacy `pbkdf2-sha256$...` hashes |
 | `password_needs_rehash` | `(encoded: String) -> Bool` | Returns `true` if a stored password hash uses legacy PBKDF2, weak/short Argon2id parameters, or is malformed |
 | `constant_time_eq` | `(a: String, b: String) -> Bool` | Constant-time string comparison |

@@ -16,10 +16,19 @@ pub const CHAN_CAP: u8 = 8;
 pub const CHAN_IS_EMPTY: u8 = 9;
 pub const CHAN_IS_CLOSED: u8 = 10;
 
+pub enum ChanTryRecv {
+    Item(Obj),
+    Empty,
+    Closed,
+}
+
+type StreamWaker = Arc<dyn Fn() + Send + Sync>;
+
 struct ChanInner {
     queue: VecDeque<Obj>,
     capacity: usize,
     closed: bool,
+    waker: Option<StreamWaker>,
 }
 
 /// Thread-safe bounded or unbounded FIFO channel shared across `spawn` and HTTP worker threads.
@@ -36,32 +45,54 @@ impl ChannelState {
                 queue: VecDeque::with_capacity(capacity.min(256)),
                 capacity,
                 closed: false,
+                waker: None,
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
         }
     }
 
-    pub fn send(&self, val: Obj) -> bool {
+    pub fn set_waker(&self, waker: Option<StreamWaker>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while !guard.closed && guard.capacity > 0 && guard.queue.len() >= guard.capacity {
-            guard = self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
+        guard.waker = waker;
+    }
+
+    pub fn clear_waker(&self) {
+        self.set_waker(None);
+    }
+
+    pub fn send(&self, val: Obj) -> bool {
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.closed && guard.capacity > 0 && guard.queue.len() >= guard.capacity {
+                guard = self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.closed {
+                return false;
+            }
+            guard.queue.push_back(val);
+            self.not_empty.notify_one();
+            guard.waker.clone()
+        };
+        if let Some(w) = waker {
+            w();
         }
-        if guard.closed {
-            return false;
-        }
-        guard.queue.push_back(val);
-        self.not_empty.notify_one();
         true
     }
 
     pub fn try_send(&self, val: Obj) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed || (guard.capacity > 0 && guard.queue.len() >= guard.capacity) {
-            return false;
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed || (guard.capacity > 0 && guard.queue.len() >= guard.capacity) {
+                return false;
+            }
+            guard.queue.push_back(val);
+            self.not_empty.notify_one();
+            guard.waker.clone()
+        };
+        if let Some(w) = waker {
+            w();
         }
-        guard.queue.push_back(val);
-        self.not_empty.notify_one();
         true
     }
 
@@ -85,6 +116,18 @@ impl ChannelState {
             Some(val)
         } else {
             None
+        }
+    }
+
+    pub fn try_recv_stream(&self) -> ChanTryRecv {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = guard.queue.pop_front() {
+            self.not_full.notify_one();
+            ChanTryRecv::Item(val)
+        } else if guard.closed {
+            ChanTryRecv::Closed
+        } else {
+            ChanTryRecv::Empty
         }
     }
 
@@ -117,10 +160,16 @@ impl ChannelState {
     }
 
     pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-        self.not_empty.notify_all();
-        self.not_full.notify_all();
+        let waker = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+            guard.waker.clone()
+        };
+        if let Some(w) = waker {
+            w();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -167,4 +216,64 @@ pub fn make_chan_handle(id: u64) -> Obj {
     let mut s = StructData::new(SCHEMA_CHAN_HANDLE, 1, 0);
     s.inline_scalars[0] = id;
     Obj::Record(Arc::new(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn try_recv_stream_and_waker_lifecycle() {
+        let ch = Arc::new(ChannelState::new(1));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        ch.set_waker(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        assert!(matches!(ch.try_recv_stream(), ChanTryRecv::Empty));
+        assert!(ch.try_send(Obj::str("first")));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(!ch.try_send(Obj::str("full")));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // Blocked bounded producer wakes up with false when closed.
+        let ch_prod = Arc::clone(&ch);
+        let handle = std::thread::spawn(move || ch_prod.send(Obj::str("blocked")));
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        match ch.try_recv_stream() {
+            ChanTryRecv::Item(Obj::Str(s)) => assert_eq!(s.as_str(), "first"),
+            _ => panic!("expected first item"),
+        }
+        assert!(handle.join().unwrap());
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        match ch.try_recv_stream() {
+            ChanTryRecv::Item(Obj::Str(s)) => assert_eq!(s.as_str(), "blocked"),
+            _ => panic!("expected blocked item"),
+        }
+        assert!(matches!(ch.try_recv_stream(), ChanTryRecv::Empty));
+
+        // Blocking send when full -> close wakes producer cleanly and returns false.
+        assert!(ch.try_send(Obj::str("fill")));
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        let ch_prod2 = Arc::clone(&ch);
+        let handle2 = std::thread::spawn(move || ch_prod2.send(Obj::str("dropped")));
+        std::thread::sleep(Duration::from_millis(20));
+        ch.close();
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+        assert!(!handle2.join().unwrap());
+
+        match ch.try_recv_stream() {
+            ChanTryRecv::Item(Obj::Str(s)) => assert_eq!(s.as_str(), "fill"),
+            _ => panic!("expected fill item before Closed"),
+        }
+        assert!(matches!(ch.try_recv_stream(), ChanTryRecv::Closed));
+
+        ch.clear_waker();
+        ch.close();
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    }
 }

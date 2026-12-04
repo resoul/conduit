@@ -1,0 +1,93 @@
+name: Security & Fuzz
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/native/tls/**"
+      - "src/native/crypto.rs"
+      - "src/native/ws.rs"
+      - "src/native/compress.rs"
+      - "src/native/http_forms.rs"
+      - "src/native/regex.rs"
+      - "src/native/json_decode.rs"
+      - "src/ir/bundle.rs"
+      - "fuzz/**"
+      - "tools/wycheproof/**"
+      - ".github/workflows/security.yml"
+  pull_request:
+    paths:
+      - "src/native/tls/**"
+      - "src/native/crypto.rs"
+      - "src/native/ws.rs"
+      - "src/native/compress.rs"
+      - "src/native/http_forms.rs"
+      - "src/native/regex.rs"
+      - "src/native/json_decode.rs"
+      - "src/ir/bundle.rs"
+      - "fuzz/**"
+      - "tools/wycheproof/**"
+      - ".github/workflows/security.yml"
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds to run each libFuzzer target"
+        required: false
+        default: "15"
+        type: string
+
+jobs:
+  wycheproof:
+    name: C2SP Wycheproof Cryptographic Vectors
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout C2SP/wycheproof vectors
+        uses: actions/checkout@v4
+        with:
+          repository: C2SP/wycheproof
+          path: _wycheproof
+          sparse-checkout: testvectors_v1
+          fetch-depth: 1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy & offline unit tests
+        run: |
+          cargo clippy --manifest-path tools/wycheproof/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path tools/wycheproof/Cargo.toml
+
+      - name: Run full Wycheproof vector suite
+        run: |
+          cargo run --release --manifest-path tools/wycheproof/Cargo.toml -- _wycheproof/testvectors_v1
+
+  fuzz-smoke:
+    name: cargo-fuzz Smoke Run
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build all fuzz targets
+        run: cargo +nightly fuzz build --fuzz-dir fuzz
+
+      - name: Smoke-fuzz all targets
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_seconds || '15' }}
+        run: |
+          set -euo pipefail
+          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode json_decode; do
+            echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
+            cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
+          done

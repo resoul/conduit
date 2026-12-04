@@ -14,6 +14,7 @@ pub(crate) mod exec_metrics;
 pub(crate) mod exec_redis;
 pub(crate) mod exec_sys;
 pub(crate) mod exec_union;
+pub(crate) mod exec_ws;
 pub mod opcode;
 pub mod permissions;
 pub mod pipeline;

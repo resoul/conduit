@@ -1,0 +1,102 @@
+import * as cache from "cdt.cache"
+import * as chan from "cdt.chan"
+import * as http from "cdt.http"
+import * as json from "cdt.json"
+import * as log from "cdt.log"
+import * as metrics from "cdt.metrics"
+import * as ws from "cdt.ws"
+
+struct ChatEvent {
+    room: String
+    sender: String
+    text: String
+}
+
+func health(_req: http.Request) -> http.Response {
+    return http.ok_json(Map.from([("status", "ok")]))
+}
+
+func index_page(_req: http.Request) -> http.Response {
+    html := "<!doctype html><html><body><h1>Conduit Realtime Chat</h1><p>WS: /ws/chat/general | SSE: /events | Stream: /export</p></body></html>"
+    return http.html(html)
+}
+
+func sse_feed(_req: http.Request) -> http.Response {
+    ch := chan.open<http.SseEvent>(4)
+    ch.try_send(http.SseEvent(event: "welcome", id: "1", data: "connected to chat feed", retry: 2000))
+    ch.try_send(http.SseEvent(event: "room", id: "2", data: "general: online"))
+    ch.close()
+    return http.sse(ch)
+}
+
+func stream_history(_req: http.Request) -> http.Response {
+    ch := chan.open<Bytes | String>(4)
+    ch.try_send("[general] system: room initialized\n")
+    ch.try_send(Bytes("[general] system: streaming ready\n"))
+    ch.close()
+    return http.stream(ch, "text/plain; charset=utf-8")
+}
+
+func ws_chat(conn: ws.WsConn, req: http.Request) -> Void {
+    room := req.param("room") ?? "general"
+    history := cache.open("chat_history", 256)
+    switch metrics.counter("chat_ws_connections_total", "Total WebSocket chat connections") {
+        case metrics.Counter(c):
+            _res := c.inc(Map.from([("room", room)]))
+        case metrics.MetricsError(_e):
+    }
+    c_path := conn.path()
+    log.info("WS joined room={room} path={c_path}")
+    _sent := conn.send_text("joined:{room}")
+    while true {
+        switch conn.recv() {
+            case ws.WsMessage(msg):
+                if msg.is_text() {
+                    ev := ChatEvent(room: room, sender: "peer", text: msg.text)
+                    switch json.encode(ev) {
+                        case String(encoded):
+                            _cached := history.set("last:{room}", encoded, 300)
+                            _ack := conn.send_text(encoded)
+                        case json.EncodeError(je):
+                            _err := conn.send_text("encode_error:{je.message}")
+                    }
+                } else {
+                    _echo := conn.send_bytes(msg.data)
+                }
+            case Nil:
+                return
+            case ws.WsError(_e):
+                return
+        }
+    }
+}
+
+router ChatApi "Realtime Chat (WebSocket + SSE + Streaming)" {
+    cors "*"
+    metrics "/metrics"
+    request_id
+    get "/health" => health
+    get "/" => index_page
+    get "/events" => sse_feed
+    get "/export" => stream_history
+    group "/ws" {
+        ws "/chat/:room" => ws_chat
+    }
+}
+
+func build_chat_router() -> http.Router {
+    r := http.build<ChatApi>()
+    r.ws_protocols(["chat.v1"]).ws_limits(65536, 262144)
+    return r
+}
+
+func main() -> Void {
+    r := build_chat_router()
+    log.info("Starting realtime_chat server on http://127.0.0.1:8080")
+    switch r.serve("127.0.0.1:8080") {
+        case http.HttpError(e):
+            log.warn("Server failed: {e.message}")
+        case _:
+            log.info("Server stopped")
+    }
+}

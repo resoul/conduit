@@ -1669,10 +1669,17 @@ fn cdt_db_migrations_bundle_and_crypto_passwords_e2e() {
 
     export func main() -> String | crypto.CryptoError {
         pw_hash := crypto.hash_password("hunter2")?
-        ok1 := crypto.verify_password("hunter2", pw_hash)
-        ok2 := crypto.verify_password("wrong", pw_hash)
+        ok1 := crypto.verify_password("hunter2", pw_hash)?
+        ok2 := crypto.verify_password("wrong", pw_hash)?
+        var ok3 = true
+        switch crypto.verify_password("bad", "malformed") {
+            case Bool(b):
+                ok3 = b
+            case crypto.CryptoError(_e):
+                ok3 = true
+        }
         eq := crypto.constant_time_eq("abc", "abc")
-        return "{ok1}:{ok2}:{eq}"
+        return "{ok1}:{ok2}:{ok3}:{eq}"
     }
 
     export func bad_url() -> String | db.DbError {
@@ -1694,7 +1701,7 @@ fn cdt_db_migrations_bundle_and_crypto_passwords_e2e() {
     let out = vm
         .call_obj(&decoded_mod, decoded_mod.func_id("main").unwrap(), &[], &[])
         .unwrap();
-    assert_eq!(out, Obj::str("true:false:true"));
+    assert_eq!(out, Obj::str("true:false:false:true"));
 
     let bad = vm
         .call_obj(&decoded_mod, decoded_mod.func_id("bad_url").unwrap(), &[], &[])
@@ -5114,4 +5121,281 @@ fn cdt_metrics_observability_and_bundle_e2e() {
         }
     "#;
     assert!(crate::frontend::compile_source(bad_app_metrics).is_err());
+}
+
+#[test]
+fn cdt_http_sse_stream_and_bundle_e2e() {
+    let src = r#"
+        import * as http from "cdt.http"
+        import * as chan from "cdt.chan"
+
+        export func test_streams() -> String {
+            e1 := http.SseEvent("one-arg")
+            e2 := http.SseEvent(event: "update", data: "hello\nworld")
+            e3 := http.SseEvent("ev", "42", "four-arg", 1500)
+            ev_name := e2.event ?? "none"
+            ev_id := e3.id ?? "none"
+            ev_retry := (e3.retry ?? 0).to_string()
+
+            sse_ch := chan.open<http.SseEvent>(4)
+            sse_ch.try_send(e1)
+            sse_ch.try_send(e2)
+            sse_ch.close()
+
+            raw_ch := chan.open<Bytes | String>(4)
+            raw_ch.try_send("alpha-")
+            raw_ch.try_send(Bytes(""))
+            raw_ch.try_send(Bytes("omega"))
+            raw_ch.close()
+
+            bin_ch := chan.open<Bytes>(2)
+            bin_ch.try_send(Bytes("raw"))
+            bin_ch.close()
+
+            str_ch := chan.open<String>(2)
+            str_ch.try_send("text")
+            str_ch.close()
+
+            r := http.router()
+            r.get("/sse", func(_req: http.Request) -> http.Response {
+                resp := http.sse(sse_ch)
+                switch resp.set_cookie(http.cookie("sid", "abc").path("/")) {
+                    case http.Response(ok):
+                        return ok
+                    case http.HttpError(err):
+                        return http.response(500, err.message)
+                }
+            })
+            r.get("/mix", func(_req: http.Request) -> http.Response {
+                return http.stream(raw_ch, "text/plain")
+            })
+            r.get("/bin", func(_req: http.Request) -> http.Response {
+                return http.stream(bin_ch)
+            })
+            r.get("/str", func(_req: http.Request) -> http.Response {
+                return http.stream(str_ch, "text/plain; charset=utf-8")
+            })
+
+            empty := Map.from([("x", "1")])
+            empty.remove("x")
+
+            d_sse := r.dispatch(http.Request(method: "GET", path: "/sse", body: "", headers: empty, query: empty, params: empty))
+            sse_ct := d_sse.headers.get("content-type") ?? ""
+            sse_cc := d_sse.headers.get("cache-control") ?? ""
+            sse_ck := d_sse.cookie("sid") ?? ""
+            sse_ok := sse_ct == "text/event-stream" && sse_cc == "no-cache" && sse_ck == "abc"
+                && d_sse.body == "data: one-arg\n\nevent: update\ndata: hello\ndata: world\n\n"
+
+            d_mix := r.dispatch(http.Request(method: "GET", path: "/mix", body: "", headers: empty, query: empty, params: empty))
+            d_bin := r.dispatch(http.Request(method: "GET", path: "/bin", body: "", headers: empty, query: empty, params: empty))
+            d_str := r.dispatch(http.Request(method: "GET", path: "/str", body: "", headers: empty, query: empty, params: empty))
+
+            bin_ct := d_bin.headers.get("content-type") ?? ""
+            return "{ev_name}:{ev_id}:{ev_retry}:{e3.data}|{sse_ok}|{d_mix.body}:{d_bin.body}:{bin_ct}:{d_str.body}"
+        }
+    "#;
+
+    let module = crate::frontend::compile_source(src).expect("compile http.sse + http.stream");
+    let fid = module.func_id("test_streams").unwrap();
+
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    let expected = Obj::str(
+        "update:42:1500:four-arg|true|alpha-omega:raw:application/octet-stream:text",
+    );
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    // Negative type-check tests
+    let bad_sse_chan = r#"
+        import * as http from "cdt.http"
+        import * as chan from "cdt.chan"
+        export func main() -> http.Response {
+            ch := chan.open<String>(2)
+            return http.sse(ch)
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_sse_chan).is_err());
+
+    let bad_stream_chan = r#"
+        import * as http from "cdt.http"
+        import * as chan from "cdt.chan"
+        export func main() -> http.Response {
+            ch := chan.open<Int>(2)
+            return http.stream(ch)
+        }
+    "#;
+    assert!(crate::frontend::compile_source(bad_stream_chan).is_err());
+
+    let missing_data = r#"
+        import * as http from "cdt.http"
+        export func main() -> http.SseEvent {
+            return http.SseEvent(event: "ping")
+        }
+    "#;
+    assert!(crate::frontend::compile_source(missing_data).is_err());
+}
+
+#[test]
+fn cdt_ws_dsl_types_and_bundle_e2e() {
+    let src = r#"
+        import * as http from "cdt.http"
+        import * as ws from "cdt.ws"
+
+        func ws_echo(conn: ws.WsConn) -> Void {
+            conn.set_limits(4096, 16384)
+            _p := conn.path()
+            _proto := conn.protocol()
+            _closed := conn.is_closed()
+            conn.send_text("hi")
+            conn.send_bytes(Bytes("hi"))
+            conn.ping()
+            conn.close(1000, "bye")
+        }
+
+        func auth_guard(req: http.Request) -> String | http.Response {
+            tok := req.header("x-auth") ?? ""
+            if tok != "ok" {
+                return http.response(401, "unauthorized")
+            }
+            return "alice"
+        }
+
+        func ws_room(conn: ws.WsConn, req: http.Request, user: String) -> Void {
+            room := req.param("room") ?? ""
+            conn.send_text("{user}@{room}")
+            switch conn.recv_timeout(5) {
+                case ws.WsMessage(m):
+                    if m.is_text() {
+                        conn.send_text(m.text)
+                    } else if m.is_binary() {
+                        conn.send_bytes(m.data)
+                    }
+                case Nil:
+                case ws.WsError(e):
+                    conn.send_text("{e.kind}:{e.message}")
+            }
+        }
+
+        router ChatApi "Realtime WS API" {
+            cors "http://allowed.example"
+            ws "/echo" => ws_echo
+            group "/chat" {
+                guard auth_guard {
+                    ws "/:room" => ws_room
+                }
+            }
+        }
+
+        export func test_dispatch() -> String {
+            r := http.build<ChatApi>()
+            r.ws_protocols(["chat.v1", "chat.v2"]).ws_limits(4096, 16384)
+
+            up_hdrs := Map.from([
+                ("upgrade", "websocket"),
+                ("connection", "Upgrade"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("sec-websocket-protocol", "chat.v2"),
+                ("origin", "http://allowed.example")
+            ])
+            empty := Map.from([("x", "1")])
+            empty.remove("x")
+
+            d_ok := r.dispatch(http.Request(method: "GET", path: "/echo", body: "", headers: up_hdrs, query: empty, params: empty))
+            d_426 := r.dispatch(http.Request(method: "GET", path: "/echo", body: "", headers: empty, query: empty, params: empty))
+            d_401 := r.dispatch(http.Request(method: "GET", path: "/chat/general", body: "", headers: up_hdrs, query: empty, params: empty))
+
+            accept := d_ok.headers.get("sec-websocket-accept") ?? ""
+            proto := d_ok.headers.get("sec-websocket-protocol") ?? ""
+            upg := d_ok.headers.get("upgrade") ?? ""
+            return "{d_ok.status}:{upg}:{accept}:{proto}|{d_426.status}|{d_401.status}"
+        }
+    "#;
+
+    let (_prog, checked) = check_source(src).expect("check ws DSL");
+    let routes_txt = crate::openapi::format_routes(&checked, None).unwrap();
+    assert!(routes_txt.contains("WS"));
+    assert!(routes_txt.contains("/echo"));
+    assert!(routes_txt.contains("/chat/:room"));
+
+    let module = compile_source(src).expect("compile ws DSL");
+    let fid = module.func_id("test_dispatch").unwrap();
+
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode bundle");
+    decoded.validate().unwrap();
+
+    let expected = Obj::str("101:websocket:s3pPLMBiTxaQ9kYGzzhZRbK+xOo=:chat.v2|426|401");
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    // Sandbox permission check (--deny-net equivalent: Permissions::deny_all())
+    let net_src = r#"
+        import * as ws from "cdt.ws"
+        export func try_connect() -> String {
+            switch ws.connect("ws://127.0.0.1:1/ws") {
+                case ws.WsConn(c):
+                    c.close()
+                    return "ok"
+                case ws.WsError(e):
+                    return "{e.kind}:{e.message}"
+            }
+        }
+    "#;
+    let net_mod = compile_source(net_src).expect("compile ws net test");
+    let net_fid = net_mod.func_id("try_connect").unwrap();
+    let mut denied_vm = Vm::with_permissions(crate::vm::Permissions::deny_all());
+    let err = denied_vm
+        .call_obj(&net_mod, net_fid, &[], &[])
+        .expect_err("ws.connect without net permission must be rejected");
+    assert!(err.message.contains("Permission denied"), "got: {}", err.message);
+
+    // Negative type checks
+    let bad_ws_handler = r#"
+        import * as ws from "cdt.ws"
+        func bad(x: Int) -> Void {}
+        router BadApi {
+            ws "/bad" => bad
+        }
+        export func main() -> Void {}
+    "#;
+    assert!(compile_source(bad_ws_handler).is_err());
+
+    let bad_ws_ret = r#"
+        import * as ws from "cdt.ws"
+        func bad(c: ws.WsConn) -> Int { return 1 }
+        router BadApi {
+            ws "/bad" => bad
+        }
+        export func main() -> Void {}
+    "#;
+    assert!(compile_source(bad_ws_ret).is_err());
+
+    let bad_guard_ws_handler = r#"
+        import * as http from "cdt.http"
+        import * as ws from "cdt.ws"
+        func g(req: http.Request) -> String | http.Response { return "u" }
+        func bad_room(c: ws.WsConn) -> Void {}
+        router BadApi {
+            guard g {
+                ws "/room" => bad_room
+            }
+        }
+        export func main() -> Void {}
+    "#;
+    assert!(compile_source(bad_guard_ws_handler).is_err());
+
+    let bad_connect_arg = r#"
+        import * as ws from "cdt.ws"
+        export func main() -> String {
+            _c := ws.connect(123)
+            return ""
+        }
+    "#;
+    assert!(compile_source(bad_connect_arg).is_err());
 }

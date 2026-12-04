@@ -94,7 +94,7 @@ export func run_db_demo(dsn: String) -> Void | db.DbError | crypto.CryptoError |
         uid := u.id
         uemail := u.email
         uactive := u.active
-        ok := crypto.verify_password("hunter2", u.pw_hash)
+        ok := crypto.verify_password("hunter2", u.pw_hash)?
         print("user[{uid}] email={uemail} active={uactive} pw_match={ok}")
     }
 }

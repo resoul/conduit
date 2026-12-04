@@ -355,7 +355,7 @@ pub(crate) fn warn_db_insecure_tls_once(driver: &str, host: &str, detail: &str, 
         .unwrap_or(false);
     if inserted {
         eprintln!(
-            "[{driver}] WARNING: connecting to non-loopback host '{host}' without verified TLS ({detail}). Add {hint} (Conduit 0.4.0 will require verified TLS by default for non-loopback hosts)."
+            "[{driver}] WARNING: connecting to non-loopback host '{host}' without verified TLS ({detail}). Add {hint}."
         );
     }
 }

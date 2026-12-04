@@ -162,8 +162,12 @@ pub fn format_routes(
 
         let mut rows: Vec<[String; 5]> = Vec::new();
         for e in entries {
-            let HttpRouterDeclKind::Route(method, pattern) = &e.kind else {
-                continue;
+            let (method, pattern) = match &e.kind {
+                HttpRouterDeclKind::Route(method, pattern) => {
+                    (method.to_ascii_uppercase(), pattern.as_str())
+                }
+                HttpRouterDeclKind::Ws(pattern) => ("WS".to_string(), pattern.as_str()),
+                _ => continue,
             };
             let norm_path = normalize_display_path(pattern);
             let (before, after) = collect_route_middleware(entries, &norm_path);
@@ -189,7 +193,7 @@ pub fn format_routes(
                 .unwrap_or("-")
                 .to_string();
             rows.push([
-                method.to_ascii_uppercase(),
+                method,
                 norm_path,
                 clean_symbol_name(&e.handler_name).to_string(),
                 body_str,

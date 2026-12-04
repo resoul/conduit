@@ -117,7 +117,11 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
     let mut connect_timeout = Duration::from_secs(10);
     let mut search_path = None;
     let mut prepare = true;
-    let mut ssl_mode = PgSslMode::Disable;
+    let mut ssl_mode = if crate::native::tls::is_loopback_host(&host) {
+        PgSslMode::Disable
+    } else {
+        PgSslMode::VerifyFull
+    };
     let mut ssl_root_cert = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1451,12 +1455,46 @@ mod tests {
         assert_eq!(cfg.database, "shop");
         assert_eq!(cfg.ssl_mode, PgSslMode::Disable);
 
+        // Loopback defaults to plaintext Disable when sslmode is omitted.
+        for url in [
+            "postgres://ann@127.0.0.1/app",
+            "postgres://ann@localhost/app",
+            "postgres://ann@[::1]:5432/app",
+        ] {
+            assert_eq!(parse_pg_url(url).unwrap().ssl_mode, PgSslMode::Disable, "{url}");
+        }
+
+        // Non-loopback hosts default to VerifyFull when sslmode is omitted.
+        for url in [
+            "postgres://ann@db.internal/app",
+            "postgres://ann@10.0.0.5/app",
+            "postgres://ann@db.example.com:5432/app",
+        ] {
+            assert_eq!(parse_pg_url(url).unwrap().ssl_mode, PgSslMode::VerifyFull, "{url}");
+        }
+
+        // Explicit opt-out remains allowed for trusted internal networks.
+        assert_eq!(
+            parse_pg_url("postgres://ann@db.internal/app?sslmode=disable")
+                .unwrap()
+                .ssl_mode,
+            PgSslMode::Disable
+        );
+
         let cfg2 = parse_pg_url(
             "postgres://ann:pw@db.internal/app?sslmode=verify-full&sslrootcert=/tmp/ca.pem",
         )
         .unwrap();
         assert_eq!(cfg2.ssl_mode, PgSslMode::VerifyFull);
         assert_eq!(cfg2.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
+
+        let cfg3 = parse_pg_url(
+            "postgres://ann:pw@db.internal/app?sslmode=verify-ca&sslrootcert=/tmp/ca.pem",
+        )
+        .unwrap();
+        assert_eq!(cfg3.ssl_mode, PgSslMode::VerifyCa);
+        assert_eq!(cfg3.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
+
         assert!(parse_pg_url("postgres://ann@localhost/app?sslmode=bogus").is_err());
     }
 

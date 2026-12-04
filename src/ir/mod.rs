@@ -1062,7 +1062,7 @@ impl Module {
                                     }
                                     check_o(b, &ctx)?;
                                 }
-                                1 => {
+                                1 | 10 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;
@@ -1077,7 +1077,7 @@ impl Module {
                                     check_s(b, &ctx)?;
                                     check_s(c, &ctx)?;
                                 }
-                                10 | 11 => {
+                                11 => {
                                     check_s(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;
@@ -1226,12 +1226,21 @@ impl Module {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                 }
-                                57..=59 | 63..=65 | 67 | 69 | 72 | 73 => {
+                                57..=59 | 63..=65 | 67 | 69 | 72 | 73 | 80 | 81 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;
                                 }
-                                60..=62 => {
+                                82 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                83 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                60..=62 | 79 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_s(c, &ctx)?;
@@ -1502,6 +1511,32 @@ impl Module {
                                     check_o(c, &ctx)?;
                                 }
                                 _ => return Err(format!("Invalid metrics aux {}", aux)),
+                            },
+                            crate::vm::opcode::EXT_WS_OP => match aux {
+                                0..=2 | 5 | 6 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                3 | 8 | 9 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                4 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                7 | 11 | 12 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                10 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid ws aux {}", aux)),
                             },
                             _ => return Err(format!("Invalid ExtOp kind {}", kind)),
                         }

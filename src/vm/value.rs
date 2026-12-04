@@ -292,6 +292,11 @@ pub const SCHEMA_METRICS_COUNTER: u32 = 0xFFFF_005F;
 pub const SCHEMA_METRICS_GAUGE: u32 = 0xFFFF_0060;
 pub const SCHEMA_METRICS_HISTOGRAM: u32 = 0xFFFF_0061;
 pub const SCHEMA_METRICS_ERROR: u32 = 0xFFFF_0062;
+pub const SCHEMA_HTTP_SSE_EVENT: u32 = 0xFFFF_0063;
+pub const SCHEMA_HTTP_STREAM_BODY: u32 = 0xFFFF_0064;
+pub const SCHEMA_WS_ERROR: u32 = 0xFFFF_0065;
+pub const SCHEMA_WS_MESSAGE: u32 = 0xFFFF_0066;
+pub const SCHEMA_WS_CONN: u32 = 0xFFFF_0067;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -322,6 +327,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_APP_ERROR
             | SCHEMA_REGEX_ERROR
             | SCHEMA_METRICS_ERROR
+            | SCHEMA_WS_ERROR
     )
 }
 

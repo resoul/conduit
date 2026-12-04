@@ -104,6 +104,7 @@ impl<'a> Checker<'a> {
             "cdt.chan" => self.check_chan_call(sym, type_args, args, named_args),
             "cdt.app" => self.check_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.check_metrics_call(sym, type_args, args, named_args),
+            "cdt.ws" => self.check_ws_call(sym, type_args, args, named_args),
             other => Err(format!("Unknown native module '{}'", other)),
         }
     }

@@ -16,6 +16,7 @@ import * as http from "cdt.http"
 - `Cookie { name: String, value: String, path: String, domain: String, max_age: Int, http_only: Bool, secure: Bool, same_site: String }`
 - `UploadedFile { name: String, filename: String, content_type: String, data: Bytes, size: Int }`
 - `MultipartForm { fields: Map<String, String>, files: [UploadedFile] }`
+- `SseEvent { event: String?, id: String?, data: String, retry: Int? }`
 - `HttpError { kind: String, message: String }`
 - `Router`
 - `Client` — Reusable HTTP/1.1 client with base URL, default headers, configurable timeout, and a thread-safe Keep-Alive TCP/TLS connection pool.
@@ -37,6 +38,8 @@ import * as http from "cdt.http"
 | `no_content` | `http.no_content() -> Response` | `204 No Content` empty response. |
 | `response` | `http.response(status: Int, body: String) -> Response` | Custom status code and body. |
 | `response_with` | `http.response_with(status: Int, body: String, headers: Map<String, String>) -> Response` | Custom status code, body, and headers. |
+| `sse` | `http.sse(ch: Chan<SseEvent>, keep_alive_ms?: Int) -> Response` | Streams `Server-Sent Events` (`text/event-stream`, `Cache-Control: no-cache`, chunked encoding) from `ch` on the non-blocking reactor, emitting `: keep-alive` comments every `keep_alive_ms` (default `15000` ms). |
+| `stream` | `http.stream(ch: Chan<Bytes \| String>, content_type?: String) -> Response` | Streams chunked HTTP response payloads from `Chan<Bytes \| String>`, `Chan<Bytes>`, or `Chan<String>` (default `content_type`: `"application/octet-stream"`). |
 | `cookie` | `http.cookie(name: String, value: String) -> Cookie` | Creates a `Cookie` builder (`path="/"`, `http_only=true`, `secure=false`, `same_site="Lax"`, `max_age=-1`). |
 | `get` | `http.get(url: String) -> Response \| HttpError` | Sends an HTTP/HTTPS `GET` request (follows up to 10 redirects; `http://` and `https://` via built-in TCP/TLS client). |
 | `post` | `http.post(url: String, body: String) -> Response \| HttpError` | Sends an HTTP `POST` request with `body`. |
@@ -148,6 +151,9 @@ api.close()
 | `metrics` | `r.metrics(path?: String) -> Router` | Exposes Prometheus text `0.0.4` metrics at `path` (default `"/metrics"`) and enables built-in HTTP metrics (`http_requests_total`, `http_request_duration_seconds`, `http_in_flight_requests`, `http_rejected_total`). |
 | `request_id` | `r.request_id(enabled?: Bool) -> Router` | Enables (`true` by default) `X-Request-Id` generation / sanitized passthrough on incoming requests and all outgoing responses. |
 | `access_log` | `r.access_log(enabled?: Bool) -> Router` | Enables (`true` by default) structured HTTP request logging (`method`, `path`, `status`, `duration_ms`, `bytes`, `request_id`, `remote_ip`) via `cdt.log` format (`stderr`, text or JSON). |
+| `ws` | `r.ws(pattern: String, handler: (ws.WsConn) -> Void \| (ws.WsConn, Request) -> Void) -> Void` | Registers an RFC 6455 WebSocket upgrade route (see [`cdt.ws`](ws.md)). |
+| `ws_limits` | `r.ws_limits(max_frame_bytes: Int, max_message_bytes: Int) -> Router` | Sets router-wide incoming WebSocket frame and message size limits (default `1 MiB` / `4 MiB`). |
+| `ws_protocols` | `r.ws_protocols(protocols: [String]) -> Router` | Configures allowed `Sec-WebSocket-Protocol` subprotocols negotiated during upgrade. |
 
 ### Server Configuration Precedence
 
@@ -172,9 +178,33 @@ When per-IP limits, reactor capacity, worker queues, or the password-hashing con
 | `param` | `req.param(name: String) -> String?` | Route `:param` / `*wildcard` lookup. |
 | `query_param` | `req.query_param(name: String) -> String?` | Query-string parameter lookup. |
 
+## Streaming Responses & SSE (`http.stream` / `http.sse`)
+
+Use `http.sse(...)` or `http.stream(...)` backed by a `cdt.chan` channel to push incremental chunks without blocking HTTP worker threads in `http_reactor`:
+
+```conduit
+import * as chan from "cdt.chan"
+import * as http from "cdt.http"
+
+func events(_req: http.Request) -> http.Response {
+    ch := chan.open<http.SseEvent>(16)
+    spawn {
+        ch.send(http.SseEvent(event: "open", id: "1", data: "connected", retry: 2000))
+        ch.send(http.SseEvent("update: line 1\nline 2"))
+        ch.close()
+    }
+    return http.sse(ch)
+}
+```
+
+* `http.SseEvent(data)` or `http.SseEvent(event?: String?, id?: String?, data: String, retry?: Int?)` formats optional `event:`, `id:`, `retry:`, and multi-line `data:` fields followed by `\n\n`.
+* On `kqueue`/`epoll` targets, `ConnPhase::Streaming` wakes the reactor directly when items arrive on `ch`, pauses reading under socket write backpressure, emits `: keep-alive\n\n` on idle intervals, and closes `ch` immediately if the client disconnects or the server shuts down (so blocked `ch.send(...)` producers exit cleanly).
+* In-memory `r.dispatch(...)` drains closed/buffered channel payloads synchronously for fast offline unit tests.
+
 ## Declarative `router` DSL Features
 
 Inside `router Name { ... }`:
+- `ws "/chat/:room" => ws_chat` — Declares an RFC 6455 WebSocket upgrade route (supports `group` prefixes, `guard` authentication context `(ws.WsConn, http.Request, Ctx) -> Void`, CORS `Origin` validation, and `conduit routes`). See [`cdt.ws`](ws.md).
 - `group "/api/v1" { before auth; get "/users" => list_users }` — Route prefix grouping with local `before`/`after` middleware scoped to that prefix.
 - `guard auth_user { get "/me" => me }` — Typed route guard block: `auth_user(req: http.Request) -> Ctx | http.Response` short-circuits on `http.Response` or passes `Ctx` as the last typed parameter to handlers inside the block.
 - `@http.query` struct binding — Annotate a struct with `@http.query` to automatically parse and validate `:param` path parameters and `?key=val` query parameters (with defaults and `@validation.*` -> `400 invalid_query` / `422 validation_failed`). Handlers can accept `(http.Request, QueryStruct)`, `(http.Request, QueryStruct, BodyStruct)`, and/or `GuardCtx`.

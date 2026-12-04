@@ -27,13 +27,14 @@ All standard libraries reside in the reserved `cdt.*` namespace.
 | [cdt.path](path.md) | `cdt.path` | Cross-platform lexical path manipulation (`join`, `dirname`, `basename`, `ext`, `stem`, `normalize`). |
 | [cdt.regex](regex.md) | `cdt.regex` | Zero-dependency linear-time Thompson NFA regular expressions (`compile`, `is_match`, `find`, `captures`, `replace_all`, `split`) immune to ReDoS. |
 | [cdt.process](process.md) | `cdt.process` | External command execution (`run`, `status`, `pipe`), working directory (`cwd`, `set_cwd`), `pid`, and `exit`. |
-| [cdt.crypto](crypto.md) | `cdt.crypto` | Hardware-accelerated SHA-256/HMAC, PBKDF2-SHA256 password hashing, SIMD Base64, Hex, and OS-backed CSPRNG (`uuid_v4`, `random_int`). |
+| [cdt.crypto](crypto.md) | `cdt.crypto` | Hardware-accelerated SHA-256/HMAC, Argon2id password hashing (`hash_password`/`verify_password`), SIMD Base64, Hex, and OS-backed CSPRNG (`uuid_v4`, `random_int`). |
 | [cdt.url](url.md) | `cdt.url` | URL parser (`Url`), RFC 3986 percent-encoding, and query-string encoding/decoding. |
 | [cdt.csv](csv.md) | `cdt.csv` | RFC 4180 CSV parsing (`parse`, `parse_with`, `parse_records`) and serialization (`stringify`, `stringify_with`). |
 | [cdt.math](math.md) | `cdt.math` | `Float` math functions (`sqrt`, `pow`, `sin`, `cos`, `ln`, `floor`, `ceil`, `round`, `hypot`) and constants (`pi`, `e`, `tau`). |
 | [cdt.log](log.md) | `cdt.log` | Leveled `stderr` logger (`debug`, `info`, `warn`, `error`, `set_level`, `set_json`) and HTTP access-log formatting. |
 | [cdt.metrics](metrics.md) | `cdt.metrics` | Zero-dependency process-wide Prometheus metrics registry (`counter`, `gauge`, `histogram`, `render`, `reset`) with built-in HTTP & `app` observability. |
-| [cdt.http](http.md) | `cdt.http` | Zero-dependency HTTP/1.1 client (`get`, `post`, `request_timeout`, `get_bytes`, native `https://` TLS 1.2/1.3), declarative `router { ... }` (`http.build<T>()`, `http.serve<T>()`, typed `guard` blocks, `on_start`/`on_stop`), `Router` middleware, and graceful shutdown (`SIGINT`/`SIGTERM`). |
+| [cdt.http](http.md) | `cdt.http` | Zero-dependency HTTP/1.1 client (`get`, `post`, `request_timeout`, `get_bytes`, native `https://` TLS 1.2/1.3), declarative `router { ... }` (`http.build<T>()`, `http.serve<T>()`, typed `guard` blocks, `on_start`/`on_stop`), SSE/chunked streaming (`http.sse`, `http.stream`), `Router` middleware, and graceful shutdown (`SIGINT`/`SIGTERM`). |
+| [cdt.ws](ws.md) | `cdt.ws` | Zero-dependency RFC 6455 WebSockets: server Upgrade routes (`ws "/path" => handler`, reactor-driven `ConnPhase::WebSocket`) and `ws.connect` client (`ws://` and `wss://`) with Ping/Pong, fragmentation, subprotocols, limits, and SSRF guard. |
 | [cdt.db](db.md) | `cdt.db` | Zero-dependency SQL driver for PostgreSQL and MySQL (`connect`, `exec`, `query<T>`, `@db.*` table models, transactions) and declarative `migration`s. |
 | [cdt.cron](cron.md) | `cdt.cron` | Zero-dependency declarative `schedule` and `job` blocks, 5-field UTC cron & fixed-interval runner (`run<T>`, `start<T>`, `run_once<T>`). |
 | [cdt.jwt](jwt.md) | `cdt.jwt` | Zero-dependency HS256/HS512 JWT signing (`sign`, `sign_alg`), verification (`verify<T>`, `verify_alg<T>`), and payload inspection. |

@@ -13,12 +13,18 @@ mod imp {
     use std::net::{IpAddr, TcpListener, TcpStream};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
+    use crate::native::chan::{ChanTryRecv, ChannelState};
     use crate::native::http::{
-        BODY_INITIAL_CAP, MAX_HEADER_BYTES, ParsedHttpHead, RawHttpRequest, ReadHttpError,
-        find_crlf_crlf, format_error_response_bytes, has_bare_lf, parse_http_head,
+        BODY_INITIAL_CAP, HttpStreamKind, HttpStreamSpec, MAX_HEADER_BYTES, ParsedHttpHead,
+        RawHttpRequest, ReadHttpError, append_http_chunk, find_crlf_crlf,
+        format_error_response_bytes, format_stream_item_payload, has_bare_lf, parse_http_head,
+    };
+    use crate::native::ws::{
+        OP_PING, OP_PONG, WsConnState, WsDecodedFrame, WsErr, WsFrameDecoder,
+        encode_ws_close_frame, encode_ws_frame,
     };
     use crate::vm::value::FxBuildHasher;
 
@@ -28,6 +34,11 @@ mod imp {
     const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
     const READ_CHUNK_SIZE: usize = 16 * 1024;
     const FILE_WRITE_CHUNK_SIZE: usize = 64 * 1024;
+    const MAX_STREAM_CHUNKS_PER_TURN: usize = 64;
+    const SSE_KEEP_ALIVE_BYTES: &[u8] = b": keep-alive\n\n";
+    const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+    const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+    const MAX_WS_FRAMES_PER_TURN: usize = 64;
 
     pub(crate) struct ReactorJob {
         pub conn_id: u64,
@@ -88,10 +99,16 @@ mod imp {
         pub remaining: u64,
     }
 
+    pub(crate) struct ReactorWsUpgrade {
+        pub state: Arc<WsConnState>,
+    }
+
     pub(crate) struct ReactorResponse {
         pub conn_id: u64,
         pub bytes: Vec<u8>,
         pub file_body: Option<ReactorFileBody>,
+        pub stream_body: Option<HttpStreamSpec>,
+        pub ws_upgrade: Option<ReactorWsUpgrade>,
         pub keep_alive: bool,
     }
 
@@ -788,6 +805,29 @@ mod imp {
             keep_alive: bool,
             deadline: Instant,
         },
+        Streaming {
+            buf: Vec<u8>,
+            written: usize,
+            channel: Arc<ChannelState>,
+            kind: HttpStreamKind,
+            finishing: bool,
+            waker_armed: Arc<AtomicBool>,
+            write_deadline: Option<Instant>,
+            keep_alive_deadline: Option<Instant>,
+        },
+        WebSocket {
+            decoder: WsFrameDecoder,
+            write_buf: Vec<u8>,
+            written: usize,
+            state: Arc<WsConnState>,
+            closing_after_flush: bool,
+            close_sent: bool,
+            waker_armed: Arc<AtomicBool>,
+            write_deadline: Option<Instant>,
+            heartbeat_deadline: Instant,
+            last_rx: Instant,
+            limits_gen: u64,
+        },
     }
 
     struct ReactorConn<P> {
@@ -810,6 +850,23 @@ mod imp {
                 ConnPhase::ReadingHead { deadline, .. }
                 | ConnPhase::ReadingBody { deadline, .. }
                 | ConnPhase::Writing { deadline, .. } => Some(*deadline),
+                ConnPhase::Streaming {
+                    write_deadline,
+                    keep_alive_deadline,
+                    ..
+                } => match (*write_deadline, *keep_alive_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                },
+                ConnPhase::WebSocket {
+                    write_deadline,
+                    heartbeat_deadline,
+                    ..
+                } => match *write_deadline {
+                    Some(wd) => Some(wd.min(*heartbeat_deadline)),
+                    None => Some(*heartbeat_deadline),
+                },
                 ConnPhase::Dispatching => None,
             }
         }
@@ -822,6 +879,8 @@ mod imp {
         cfg: ReactorConfig,
         next_token: u64,
         in_flight: usize,
+        waker: ReactorWaker,
+        stream_ready: Arc<Mutex<Vec<u64>>>,
     }
 
     impl<P> Reactor<P> {
@@ -864,6 +923,13 @@ mod imp {
 
         fn close_conn(&mut self, token: u64) {
             if let Some(conn) = self.conns.remove(&token) {
+                if let ConnPhase::Streaming { channel, .. } = &conn.phase {
+                    channel.clear_waker();
+                    channel.close();
+                } else if let ConnPhase::WebSocket { state, .. } = &conn.phase {
+                    state.clear_waker();
+                    state.mark_closed();
+                }
                 self.poller
                     .deregister(conn.fd, conn.armed_read, conn.armed_write);
                 if self.conns.is_empty() {
@@ -920,6 +986,777 @@ mod imp {
             };
             self.arm_deadline(token, write_dl);
             self.drive_write(token, now, stop_flag, job_tx);
+        }
+
+        fn start_streaming(
+            &mut self,
+            token: u64,
+            bytes: Vec<u8>,
+            stream: HttpStreamSpec,
+            now: Instant,
+            stop_flag: &AtomicBool,
+        ) {
+            if stop_flag.load(Ordering::Acquire) {
+                stream.channel.close();
+                self.close_conn(token);
+                return;
+            }
+            let waker_armed = Arc::new(AtomicBool::new(false));
+            let armed_cb = Arc::clone(&waker_armed);
+            let ready_q = Arc::clone(&self.stream_ready);
+            let reactor_waker = self.waker.clone();
+            stream.channel.set_waker(Some(Arc::new(move || {
+                if !armed_cb.swap(true, Ordering::SeqCst) {
+                    ready_q
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(token);
+                    reactor_waker.wake();
+                }
+            })));
+            let write_dl = now + self.cfg.write_timeout;
+            let Some(conn) = self.conns.get_mut(&token) else {
+                stream.channel.clear_waker();
+                stream.channel.close();
+                return;
+            };
+            conn.phase = ConnPhase::Streaming {
+                buf: bytes,
+                written: 0,
+                channel: stream.channel,
+                kind: stream.kind,
+                finishing: false,
+                waker_armed,
+                write_deadline: Some(write_dl),
+                keep_alive_deadline: None,
+            };
+            self.arm_deadline(token, write_dl);
+            self.drive_stream(token, now);
+        }
+
+        fn drive_stream(&mut self, token: u64, now: Instant) {
+            let mut chunks_sent = 0usize;
+            loop {
+                enum FlushStep {
+                    Flushed { finish_now: bool },
+                    Continue(Option<Instant>),
+                    WouldBlock(Option<Instant>),
+                    Close,
+                    Missing,
+                }
+
+                let flush = loop {
+                    let has_more = match self.conns.get_mut(&token).map(|c| &mut c.phase) {
+                        Some(ConnPhase::Streaming {
+                            buf,
+                            written,
+                            finishing,
+                            write_deadline,
+                            ..
+                        }) => {
+                            if *written >= buf.len() {
+                                buf.clear();
+                                *written = 0;
+                                *write_deadline = None;
+                                Some(*finishing)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => break FlushStep::Missing,
+                    };
+                    if let Some(finish_now) = has_more {
+                        break FlushStep::Flushed { finish_now };
+                    }
+                    let write_res = {
+                        let Some(conn) = self.conns.get_mut(&token) else {
+                            break FlushStep::Missing;
+                        };
+                        let ConnPhase::Streaming { buf, written, .. } = &conn.phase else {
+                            break FlushStep::Missing;
+                        };
+                        conn.stream.write(&buf[*written..])
+                    };
+                    match write_res {
+                        Ok(0) => break FlushStep::Close,
+                        Ok(n) => {
+                            let Some(conn) = self.conns.get_mut(&token) else {
+                                break FlushStep::Missing;
+                            };
+                            let ConnPhase::Streaming {
+                                buf,
+                                written,
+                                finishing,
+                                write_deadline,
+                                ..
+                            } = &mut conn.phase
+                            else {
+                                break FlushStep::Missing;
+                            };
+                            *written += n;
+                            if *written >= buf.len() {
+                                buf.clear();
+                                *written = 0;
+                                *write_deadline = None;
+                                break FlushStep::Flushed {
+                                    finish_now: *finishing,
+                                };
+                            }
+                            let refreshed = if write_deadline
+                                .is_none_or(|dl| dl.saturating_duration_since(now) < self.cfg.write_timeout / 2)
+                            {
+                                let dl = now + self.cfg.write_timeout;
+                                *write_deadline = Some(dl);
+                                Some(dl)
+                            } else {
+                                None
+                            };
+                            if refreshed.is_some() {
+                                break FlushStep::Continue(refreshed);
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let dl = {
+                                let Some(conn) = self.conns.get_mut(&token) else {
+                                    break FlushStep::Missing;
+                                };
+                                let ConnPhase::Streaming { write_deadline, .. } = &mut conn.phase
+                                else {
+                                    break FlushStep::Missing;
+                                };
+                                if write_deadline.is_none() {
+                                    let new_dl = now + self.cfg.write_timeout;
+                                    *write_deadline = Some(new_dl);
+                                    Some(new_dl)
+                                } else {
+                                    None
+                                }
+                            };
+                            break FlushStep::WouldBlock(dl);
+                        }
+                        Err(_) => break FlushStep::Close,
+                    }
+                };
+
+                match flush {
+                    FlushStep::Missing => return,
+                    FlushStep::Close => {
+                        self.close_conn(token);
+                        return;
+                    }
+                    FlushStep::Continue(dl) => {
+                        if let Some(dl) = dl {
+                            self.arm_deadline(token, dl);
+                        }
+                        continue;
+                    }
+                    FlushStep::WouldBlock(dl) => {
+                        if let Some(dl) = dl {
+                            self.arm_deadline(token, dl);
+                        }
+                        let _ = self.set_interest(token, true, true);
+                        return;
+                    }
+                    FlushStep::Flushed { finish_now: true } => {
+                        self.close_conn(token);
+                        return;
+                    }
+                    FlushStep::Flushed { finish_now: false } => {}
+                }
+
+                // Fairness cap: yield reactor turn after sending MAX_STREAM_CHUNKS_PER_TURN chunks.
+                if chunks_sent >= MAX_STREAM_CHUNKS_PER_TURN {
+                    let should_requeue = match self.conns.get_mut(&token).map(|c| &mut c.phase) {
+                        Some(ConnPhase::Streaming {
+                            waker_armed,
+                            write_deadline,
+                            keep_alive_deadline,
+                            ..
+                        }) => {
+                            *write_deadline = None;
+                            *keep_alive_deadline = None;
+                            !waker_armed.swap(true, Ordering::SeqCst)
+                        }
+                        _ => return,
+                    };
+                    self.clear_deadline(token);
+                    let _ = self.set_interest(token, true, false);
+                    if should_requeue {
+                        self.stream_ready
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(token);
+                        self.waker.wake();
+                    }
+                    return;
+                }
+
+                enum PullAction {
+                    EnqueuedChunk(Instant),
+                    YieldEmpty(Option<Instant>),
+                    RetryPull,
+                }
+
+                let action = {
+                    let Some(conn) = self.conns.get_mut(&token) else {
+                        return;
+                    };
+                    let ConnPhase::Streaming {
+                        buf,
+                        written,
+                        channel,
+                        kind,
+                        finishing,
+                        waker_armed,
+                        write_deadline,
+                        keep_alive_deadline,
+                    } = &mut conn.phase
+                    else {
+                        return;
+                    };
+                    // Reset waker_armed BEFORE try_recv_stream so concurrent sends never lose a wakeup.
+                    waker_armed.store(false, Ordering::SeqCst);
+                    match channel.try_recv_stream() {
+                        ChanTryRecv::Item(obj) => {
+                            if let Some(payload) = format_stream_item_payload(*kind, &obj)
+                                && !payload.is_empty()
+                            {
+                                append_http_chunk(buf, &payload);
+                                *written = 0;
+                                chunks_sent += 1;
+                                *keep_alive_deadline = None;
+                                let dl = now + self.cfg.write_timeout;
+                                *write_deadline = Some(dl);
+                                PullAction::EnqueuedChunk(dl)
+                            } else {
+                                PullAction::RetryPull
+                            }
+                        }
+                        ChanTryRecv::Closed => {
+                            buf.extend_from_slice(b"0\r\n\r\n");
+                            *written = 0;
+                            *finishing = true;
+                            *keep_alive_deadline = None;
+                            let dl = now + self.cfg.write_timeout;
+                            *write_deadline = Some(dl);
+                            PullAction::EnqueuedChunk(dl)
+                        }
+                        ChanTryRecv::Empty => {
+                            *write_deadline = None;
+                            let next_ka = match *kind {
+                                HttpStreamKind::Sse { keep_alive: Some(ka) } => {
+                                    let dl = now + ka;
+                                    *keep_alive_deadline = Some(dl);
+                                    Some(dl)
+                                }
+                                _ => {
+                                    *keep_alive_deadline = None;
+                                    None
+                                }
+                            };
+                            PullAction::YieldEmpty(next_ka)
+                        }
+                    }
+                };
+
+                match action {
+                    PullAction::RetryPull => continue,
+                    PullAction::EnqueuedChunk(dl) => {
+                        self.arm_deadline(token, dl);
+                        continue;
+                    }
+                    PullAction::YieldEmpty(next_ka) => {
+                        if let Some(dl) = next_ka {
+                            self.arm_deadline(token, dl);
+                        } else {
+                            self.clear_deadline(token);
+                        }
+                        let _ = self.set_interest(token, true, false);
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn drive_stream_read(&mut self, token: u64) {
+            let mut buf = [0u8; 256];
+            for _ in 0..4 {
+                let res = {
+                    let Some(conn) = self.conns.get_mut(&token) else {
+                        return;
+                    };
+                    if !matches!(conn.phase, ConnPhase::Streaming { .. }) {
+                        return;
+                    }
+                    conn.stream.read(&mut buf)
+                };
+                match res {
+                    Ok(0) => {
+                        self.close_conn(token);
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                    Err(_) => {
+                        self.close_conn(token);
+                        return;
+                    }
+                }
+            }
+            // Client sent >1 KiB of unsolicited data on a server-push stream; drop cleanly.
+            self.close_conn(token);
+        }
+
+        fn drive_async_ready(&mut self, token: u64, now: Instant) {
+            let kind = match self.conns.get(&token).map(|c| &c.phase) {
+                Some(ConnPhase::Streaming { .. }) => 1u8,
+                Some(ConnPhase::WebSocket { .. }) => 2u8,
+                _ => return,
+            };
+            if kind == 1 {
+                self.drive_stream(token, now);
+            } else {
+                self.drive_ws(token, now);
+            }
+        }
+
+        fn start_websocket(
+            &mut self,
+            token: u64,
+            head_101: Vec<u8>,
+            upgrade: ReactorWsUpgrade,
+            now: Instant,
+            stop_flag: &AtomicBool,
+        ) {
+            if stop_flag.load(Ordering::Acquire) {
+                upgrade.state.mark_closed();
+                self.close_conn(token);
+                return;
+            }
+            let Some(queues) = upgrade.state.server_queues() else {
+                upgrade.state.mark_closed();
+                self.close_conn(token);
+                return;
+            };
+            let waker_armed = Arc::new(AtomicBool::new(false));
+            let armed_cb = Arc::clone(&waker_armed);
+            let ready_q = Arc::clone(&self.stream_ready);
+            let reactor_waker = self.waker.clone();
+            queues.set_waker(Some(Arc::new(move || {
+                if !armed_cb.swap(true, Ordering::SeqCst) {
+                    ready_q
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(token);
+                    reactor_waker.wake();
+                }
+            })));
+
+            let (limits_gen, mf, mm) = queues.limits();
+            let write_dl = now + self.cfg.write_timeout;
+            let hb_dl = now + WS_HEARTBEAT_INTERVAL;
+            let Some(conn) = self.conns.get_mut(&token) else {
+                queues.clear_waker();
+                upgrade.state.mark_closed();
+                return;
+            };
+            let leftover = std::mem::take(&mut conn.pending_read);
+            let mut decoder = WsFrameDecoder::new(true, mf, mm);
+            decoder.feed(&leftover);
+            conn.phase = ConnPhase::WebSocket {
+                decoder,
+                write_buf: head_101,
+                written: 0,
+                state: upgrade.state,
+                closing_after_flush: false,
+                close_sent: false,
+                waker_armed,
+                write_deadline: Some(write_dl),
+                heartbeat_deadline: hb_dl,
+                last_rx: now,
+                limits_gen,
+            };
+            self.arm_deadline(token, write_dl.min(hb_dl));
+            self.drive_ws(token, now);
+        }
+
+        fn drive_ws(&mut self, token: u64, now: Instant) {
+            let mut tx_frames = 0usize;
+            let mut read_budget = 4usize;
+
+            loop {
+                enum WsFlush {
+                    Flushed { closing: bool },
+                    Continue(Instant),
+                    WouldBlock(Instant),
+                    Close,
+                    Missing,
+                }
+
+                let flush = loop {
+                    let has_more = match self.conns.get_mut(&token).map(|c| &mut c.phase) {
+                        Some(ConnPhase::WebSocket {
+                            write_buf,
+                            written,
+                            closing_after_flush,
+                            write_deadline,
+                            ..
+                        }) => {
+                            if *written >= write_buf.len() {
+                                write_buf.clear();
+                                *written = 0;
+                                *write_deadline = None;
+                                Some(*closing_after_flush)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => break WsFlush::Missing,
+                    };
+                    if let Some(closing) = has_more {
+                        break WsFlush::Flushed { closing };
+                    }
+                    let write_res = {
+                        let Some(conn) = self.conns.get_mut(&token) else {
+                            break WsFlush::Missing;
+                        };
+                        let ConnPhase::WebSocket {
+                            write_buf, written, ..
+                        } = &conn.phase
+                        else {
+                            break WsFlush::Missing;
+                        };
+                        conn.stream.write(&write_buf[*written..])
+                    };
+                    match write_res {
+                        Ok(0) => break WsFlush::Close,
+                        Ok(n) => {
+                            let Some(conn) = self.conns.get_mut(&token) else {
+                                break WsFlush::Missing;
+                            };
+                            let ConnPhase::WebSocket {
+                                write_buf,
+                                written,
+                                closing_after_flush,
+                                write_deadline,
+                                heartbeat_deadline,
+                                ..
+                            } = &mut conn.phase
+                            else {
+                                break WsFlush::Missing;
+                            };
+                            *written += n;
+                            if *written >= write_buf.len() {
+                                write_buf.clear();
+                                *written = 0;
+                                *write_deadline = None;
+                                break WsFlush::Flushed {
+                                    closing: *closing_after_flush,
+                                };
+                            }
+                            if n > 0
+                                && write_deadline.is_none_or(|dl| {
+                                    dl.saturating_duration_since(now) < self.cfg.write_timeout / 2
+                                })
+                            {
+                                let dl = now + self.cfg.write_timeout;
+                                *write_deadline = Some(dl);
+                                break WsFlush::Continue(dl.min(*heartbeat_deadline));
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let arm_at = {
+                                let Some(conn) = self.conns.get_mut(&token) else {
+                                    break WsFlush::Missing;
+                                };
+                                let ConnPhase::WebSocket {
+                                    write_deadline,
+                                    heartbeat_deadline,
+                                    ..
+                                } = &mut conn.phase
+                                else {
+                                    break WsFlush::Missing;
+                                };
+                                if write_deadline.is_none() {
+                                    *write_deadline = Some(now + self.cfg.write_timeout);
+                                }
+                                write_deadline
+                                    .unwrap()
+                                    .min(*heartbeat_deadline)
+                            };
+                            break WsFlush::WouldBlock(arm_at);
+                        }
+                        Err(_) => break WsFlush::Close,
+                    }
+                };
+
+                match flush {
+                    WsFlush::Missing => return,
+                    WsFlush::Close => {
+                        self.close_conn(token);
+                        return;
+                    }
+                    WsFlush::Continue(dl) => {
+                        self.arm_deadline(token, dl);
+                        continue;
+                    }
+                    WsFlush::WouldBlock(dl) => {
+                        self.arm_deadline(token, dl);
+                        let want_read = self.conns.get(&token).is_some_and(|c| match &c.phase {
+                            ConnPhase::WebSocket {
+                                state,
+                                closing_after_flush,
+                                ..
+                            } => {
+                                !*closing_after_flush
+                                    && state
+                                        .server_queues()
+                                        .is_some_and(|q| q.inbound_has_capacity())
+                            }
+                            _ => false,
+                        });
+                        let _ = self.set_interest(token, want_read, true);
+                        return;
+                    }
+                    WsFlush::Flushed { closing: true } => {
+                        self.close_conn(token);
+                        return;
+                    }
+                    WsFlush::Flushed { closing: false } => {}
+                }
+
+                // Pull outbound frames queued by the Conduit WS handler task.
+                let pulled_bytes = {
+                    let Some(conn) = self.conns.get_mut(&token) else {
+                        return;
+                    };
+                    let ConnPhase::WebSocket {
+                        decoder,
+                        write_buf,
+                        state,
+                        closing_after_flush,
+                        close_sent,
+                        waker_armed,
+                        write_deadline,
+                        limits_gen,
+                        ..
+                    } = &mut conn.phase
+                    else {
+                        return;
+                    };
+                    let Some(queues) = state.server_queues() else {
+                        return;
+                    };
+                    let (cur_gen, mf, mm) = queues.limits();
+                    if cur_gen != *limits_gen {
+                        decoder.set_limits(mf, mm);
+                        *limits_gen = cur_gen;
+                    }
+                    let mut got_any = false;
+                    if tx_frames < MAX_WS_FRAMES_PER_TURN {
+                        waker_armed.store(false, Ordering::SeqCst);
+                        while tx_frames < MAX_WS_FRAMES_PER_TURN {
+                            let Some(action) = queues.pop_outbound() else {
+                                break;
+                            };
+                            got_any = true;
+                            tx_frames += 1;
+                            if action.initiates_close {
+                                if !*close_sent {
+                                    *close_sent = true;
+                                    write_buf.extend_from_slice(&action.bytes);
+                                }
+                                *closing_after_flush = true;
+                                break;
+                            }
+                            write_buf.extend_from_slice(&action.bytes);
+                            if write_buf.len() >= 32 * 1024 {
+                                break;
+                            }
+                        }
+                    }
+                    if got_any && !write_buf.is_empty() {
+                        *write_deadline = Some(now + self.cfg.write_timeout);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if pulled_bytes {
+                    continue;
+                }
+
+                // Drain buffered/incoming client WS frames while inbound queue has room.
+                let mut rx_buf = [0u8; READ_CHUNK_SIZE];
+                let mut need_flush = false;
+                let mut close_now = false;
+                let mut park_want_read = false;
+                let next_dl;
+
+                {
+                    let Some(conn) = self.conns.get_mut(&token) else {
+                        return;
+                    };
+                    let stream = &mut conn.stream;
+                    let ConnPhase::WebSocket {
+                        decoder,
+                        write_buf,
+                        state,
+                        closing_after_flush,
+                        close_sent,
+                        write_deadline,
+                        heartbeat_deadline,
+                        last_rx,
+                        limits_gen,
+                        ..
+                    } = &mut conn.phase
+                    else {
+                        return;
+                    };
+                    let Some(queues) = state.server_queues() else {
+                        return;
+                    };
+                    let (cur_gen, mf, mm) = queues.limits();
+                    if cur_gen != *limits_gen {
+                        decoder.set_limits(mf, mm);
+                        *limits_gen = cur_gen;
+                    }
+
+                    'rx: loop {
+                        loop {
+                            match decoder.next_frame() {
+                                Ok(Some(WsDecodedFrame::Text(t))) => {
+                                    *last_rx = now;
+                                    queues.push_inbound_text(t);
+                                    if !queues.inbound_has_capacity() {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(WsDecodedFrame::Binary(b))) => {
+                                    *last_rx = now;
+                                    queues.push_inbound_binary(b);
+                                    if !queues.inbound_has_capacity() {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(WsDecodedFrame::Ping(p))) => {
+                                    *last_rx = now;
+                                    write_buf.extend_from_slice(&encode_ws_frame(OP_PONG, &p, None));
+                                    need_flush = true;
+                                }
+                                Ok(Some(WsDecodedFrame::Pong(_))) => {
+                                    *last_rx = now;
+                                }
+                                Ok(Some(WsDecodedFrame::Close(code, _))) => {
+                                    *last_rx = now;
+                                    if !*close_sent {
+                                        *close_sent = true;
+                                        write_buf.extend_from_slice(&encode_ws_close_frame(
+                                            Some(code.unwrap_or(1000)),
+                                            "",
+                                            None,
+                                        ));
+                                    }
+                                    *closing_after_flush = true;
+                                    queues.mark_peer_closed();
+                                    need_flush = true;
+                                    break 'rx;
+                                }
+                                Ok(None) => break,
+                                Err(proto) => {
+                                    if !*close_sent {
+                                        *close_sent = true;
+                                        write_buf.extend_from_slice(&encode_ws_close_frame(
+                                            Some(proto.close_code),
+                                            &proto.message,
+                                            None,
+                                        ));
+                                    }
+                                    *closing_after_flush = true;
+                                    queues.push_inbound_item(Err(WsErr::new(
+                                        "protocol_error",
+                                        proto.message,
+                                    )));
+                                    need_flush = true;
+                                    break 'rx;
+                                }
+                            }
+                        }
+
+                        if !queues.inbound_has_capacity() || read_budget == 0 {
+                            park_want_read = queues.inbound_has_capacity() && !*closing_after_flush;
+                            break;
+                        }
+                        read_budget -= 1;
+                        match stream.read(&mut rx_buf) {
+                            Ok(0) => {
+                                queues.mark_peer_closed();
+                                if write_buf.is_empty() {
+                                    close_now = true;
+                                } else {
+                                    *closing_after_flush = true;
+                                    need_flush = true;
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                decoder.feed(&rx_buf[..n]);
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                park_want_read = true;
+                                break;
+                            }
+                            Err(_) => {
+                                queues.mark_peer_closed();
+                                close_now = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if need_flush && !write_buf.is_empty() {
+                        *write_deadline = Some(now + self.cfg.write_timeout);
+                    }
+                    next_dl = match *write_deadline {
+                        Some(wd) => wd.min(*heartbeat_deadline),
+                        None => *heartbeat_deadline,
+                    };
+                }
+
+                if close_now {
+                    self.close_conn(token);
+                    return;
+                }
+                if need_flush {
+                    continue;
+                }
+
+                // Yield if outbound hit MAX_WS_FRAMES_PER_TURN with more outbound frames waiting.
+                if tx_frames >= MAX_WS_FRAMES_PER_TURN {
+                    let requeue = if let Some(conn) = self.conns.get_mut(&token)
+                        && let ConnPhase::WebSocket { waker_armed, .. } = &mut conn.phase
+                    {
+                        !waker_armed.swap(true, Ordering::SeqCst)
+                    } else {
+                        false
+                    };
+                    if requeue {
+                        self.stream_ready
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(token);
+                        self.waker.wake();
+                    }
+                }
+
+                self.arm_deadline(token, next_dl);
+                let _ = self.set_interest(token, park_want_read, false);
+                return;
+            }
         }
 
         fn queue_http_error(
@@ -1452,6 +2289,83 @@ mod imp {
                     }
                     Some(ConnPhase::ReadingBody { .. }) => false,
                     Some(ConnPhase::Writing { .. }) => true,
+                    Some(ConnPhase::Streaming { .. }) => {
+                        let send_ka = {
+                            let Some(conn) = self.conns.get_mut(&token) else {
+                                continue;
+                            };
+                            let ConnPhase::Streaming {
+                                buf,
+                                written,
+                                finishing,
+                                write_deadline,
+                                keep_alive_deadline,
+                                ..
+                            } = &mut conn.phase
+                            else {
+                                continue;
+                            };
+                            if write_deadline.is_some_and(|dl| dl <= now) {
+                                false
+                            } else if !*finishing && keep_alive_deadline.is_some_and(|dl| dl <= now) {
+                                append_http_chunk(buf, SSE_KEEP_ALIVE_BYTES);
+                                if *written >= buf.len() {
+                                    *written = 0;
+                                }
+                                *keep_alive_deadline = None;
+                                *write_deadline = Some(now + self.cfg.write_timeout);
+                                true
+                            } else {
+                                continue;
+                            }
+                        };
+                        if send_ka {
+                            self.arm_deadline(token, now + self.cfg.write_timeout);
+                            self.drive_stream(token, now);
+                            continue;
+                        }
+                        true
+                    }
+                    Some(ConnPhase::WebSocket { .. }) => {
+                        let send_ping = {
+                            let Some(conn) = self.conns.get_mut(&token) else {
+                                continue;
+                            };
+                            let ConnPhase::WebSocket {
+                                write_buf,
+                                written,
+                                closing_after_flush,
+                                write_deadline,
+                                heartbeat_deadline,
+                                last_rx,
+                                ..
+                            } = &mut conn.phase
+                            else {
+                                continue;
+                            };
+                            if write_deadline.is_some_and(|dl| dl <= now)
+                                || now.saturating_duration_since(*last_rx) >= WS_IDLE_TIMEOUT
+                            {
+                                false
+                            } else if !*closing_after_flush && *heartbeat_deadline <= now {
+                                *heartbeat_deadline = now + WS_HEARTBEAT_INTERVAL;
+                                write_buf.extend_from_slice(&encode_ws_frame(OP_PING, b"", None));
+                                if *written >= write_buf.len() {
+                                    *written = 0;
+                                }
+                                *write_deadline = Some(now + self.cfg.write_timeout);
+                                true
+                            } else {
+                                continue;
+                            }
+                        };
+                        if send_ping {
+                            self.arm_deadline(token, now + self.cfg.write_timeout);
+                            self.drive_ws(token, now);
+                            continue;
+                        }
+                        true
+                    }
                     Some(ConnPhase::Dispatching) | None => continue,
                 };
                 if close_without_408 {
@@ -1529,6 +2443,7 @@ mod imp {
             return;
         }
 
+        let waker = wake_pair.waker();
         let mut reactor = Reactor {
             poller,
             conns: HashMap::with_hasher(FxBuildHasher),
@@ -1536,6 +2451,8 @@ mod imp {
             cfg,
             next_token: FIRST_CLIENT_TOKEN,
             in_flight: 0,
+            waker,
+            stream_ready: Arc::new(Mutex::new(Vec::new())),
         };
 
         let mut events = [PollEvent {
@@ -1560,9 +2477,10 @@ mod imp {
                         .conns
                         .iter()
                         .filter_map(|(&tok, c)| match c.phase {
-                            ConnPhase::ReadingHead { .. } | ConnPhase::ReadingBody { .. } => {
-                                Some(tok)
-                            }
+                            ConnPhase::ReadingHead { .. }
+                            | ConnPhase::ReadingBody { .. }
+                            | ConnPhase::Streaming { .. }
+                            | ConnPhase::WebSocket { .. } => Some(tok),
                             ConnPhase::Dispatching | ConnPhase::Writing { .. } => None,
                         })
                         .collect();
@@ -1670,6 +2588,8 @@ mod imp {
                             ConnPhase::ReadingHead { .. } | ConnPhase::ReadingBody { .. } => 0u8,
                             ConnPhase::Writing { .. } => 1u8,
                             ConnPhase::Dispatching => 2u8,
+                            ConnPhase::Streaming { .. } => 3u8,
+                            ConnPhase::WebSocket { .. } => 4u8,
                         });
                         match phase_kind {
                             Some(0) if ev.readable || ev.error_or_eof => {
@@ -1679,6 +2599,17 @@ mod imp {
                                 reactor.drive_write(client_token, now, &stop_flag, &job_tx);
                             }
                             Some(2) if ev.error_or_eof => {}
+                            Some(3) => {
+                                if ev.readable || ev.error_or_eof {
+                                    reactor.drive_stream_read(client_token);
+                                }
+                                if ev.writable && reactor.conns.contains_key(&client_token) {
+                                    reactor.drive_stream(client_token, now);
+                                }
+                            }
+                            Some(4) if ev.readable || ev.writable || ev.error_or_eof => {
+                                reactor.drive_ws(client_token, now);
+                            }
                             _ => {}
                         }
                     }
@@ -1693,16 +2624,49 @@ mod imp {
             while let Ok(resp) = res_rx.try_recv() {
                 reactor.in_flight = reactor.in_flight.saturating_sub(1);
                 if reactor.conns.contains_key(&resp.conn_id) {
-                    reactor.start_writing(
-                        resp.conn_id,
-                        resp.bytes,
-                        resp.file_body,
-                        resp.keep_alive,
-                        now,
-                        &stop_flag,
-                        &job_tx,
-                    );
+                    if let Some(ws_up) = resp.ws_upgrade {
+                        reactor.start_websocket(
+                            resp.conn_id,
+                            resp.bytes,
+                            ws_up,
+                            now,
+                            &stop_flag,
+                        );
+                    } else if let Some(stream) = resp.stream_body {
+                        reactor.start_streaming(
+                            resp.conn_id,
+                            resp.bytes,
+                            stream,
+                            now,
+                            &stop_flag,
+                        );
+                    } else {
+                        reactor.start_writing(
+                            resp.conn_id,
+                            resp.bytes,
+                            resp.file_body,
+                            resp.keep_alive,
+                            now,
+                            &stop_flag,
+                            &job_tx,
+                        );
+                    }
+                } else {
+                    if let Some(ws_up) = resp.ws_upgrade {
+                        ws_up.state.mark_closed();
+                    }
+                    if let Some(stream) = resp.stream_body {
+                        stream.channel.close();
+                    }
                 }
+            }
+
+            let ready_tokens = {
+                let mut q = reactor.stream_ready.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *q)
+            };
+            for tok in ready_tokens {
+                reactor.drive_async_ready(tok, now);
             }
 
             reactor.sweep_timeouts(now, &stop_flag, &job_tx);
@@ -1969,6 +2933,8 @@ mod imp {
                             conn_id: job.conn_id,
                             bytes,
                             file_body,
+                            stream_body: None,
+                            ws_upgrade: None,
                             keep_alive,
                         });
                         worker_waker.wake();
@@ -2516,5 +3482,5 @@ mod imp {
 ))]
 pub(crate) use imp::{
     ReactorConfig, ReactorFileBody, ReactorJob, ReactorJobDispatch, ReactorResponse,
-    ReactorWakePair, run_http_reactor,
+    ReactorWakePair, ReactorWsUpgrade, run_http_reactor,
 };

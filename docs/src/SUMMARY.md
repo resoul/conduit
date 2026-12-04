@@ -36,6 +36,7 @@
 - [cdt.log](library/log.md)
 - [cdt.metrics](library/metrics.md)
 - [cdt.http](library/http.md)
+- [cdt.ws](library/ws.md)
 - [cdt.db](library/db.md)
 - [cdt.cron](library/cron.md)
 - [cdt.jwt](library/jwt.md)
@@ -48,6 +49,7 @@
 # Practical Guides
 - [Working with Errors](guides/working-with-errors.md)
 - [Structuring Modules](guides/creating-modules.md)
+- [Migrating to 0.4.0](guides/migrating-0.4.md)
 
 # Internals
 - [Architecture & Pipeline](internals/architecture.md)

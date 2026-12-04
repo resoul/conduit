@@ -66,7 +66,7 @@ struct Account {
 export func main() -> Void | crypto.CryptoError {
     ddl := db.ddl<Account>("postgres")
     h := crypto.hash_password("s3cr3t")?
-    ok := crypto.verify_password("s3cr3t", h)
+    ok := crypto.verify_password("s3cr3t", h)?
     print("{ok}:{ddl}")
 }
 "#;

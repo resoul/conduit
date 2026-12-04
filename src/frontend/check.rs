@@ -52,6 +52,7 @@ pub enum HttpRouterDeclKind {
     OnStart,
     OnStop,
     Route(String, String),
+    Ws(String),
 }
 
 #[derive(Debug, Clone)]

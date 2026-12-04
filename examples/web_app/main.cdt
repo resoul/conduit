@@ -132,7 +132,17 @@ func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
     cfg := cache.open(STATE_CACHE)
     email := cfg.get("email") ?? ""
     hash := cfg.get("password_hash") ?? ""
-    password_ok := crypto.verify_password(body.password, hash)
+    var password_ok = false
+    switch crypto.verify_password(body.password, hash) {
+        case Bool(ok):
+            password_ok = ok
+        case crypto.CryptoError(e):
+            if e.kind == "overloaded" {
+                hdrs := Map.from([("retry-after", "1")])
+                return http.response_with(503, e.message, hdrs)
+            }
+            return http.status_json(500, ErrReply(code: e.message))
+    }
     if !password_ok || body.email != email {
         return http.status_json(401, ErrReply(code: "invalid_credentials"))
     }

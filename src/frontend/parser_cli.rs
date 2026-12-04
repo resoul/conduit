@@ -557,7 +557,7 @@ impl Parser {
                         span,
                     }
                 }
-                "get" | "post" | "put" | "delete" | "patch" | "options" | "head" | "any" => {
+                "get" | "post" | "put" | "delete" | "patch" | "options" | "head" | "any" | "ws" => {
                     let pspan = self.peek().span;
                     let Some(pat) = self.try_take_string() else {
                         return Err(ParserError {

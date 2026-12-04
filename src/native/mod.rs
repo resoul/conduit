@@ -33,6 +33,7 @@ pub mod time;
 pub mod tls;
 pub mod url;
 pub mod validation;
+pub mod ws;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

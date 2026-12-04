@@ -7,6 +7,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Added
+
+* **Server-Sent Events (`http.sse`, `http.SseEvent`) & Streaming Responses (`http.stream`)**:
+  * Added `http.SseEvent { event: String?, id: String?, data: String, retry: Int? }`, `http.sse(ch: Chan<SseEvent>, keep_alive_ms?: Int) -> http.Response`, and `http.stream(ch: Chan<Bytes | String>, content_type?: String) -> http.Response` (`HTTP_SSE = 79`, `HTTP_STREAM = 80`, `SCHEMA_HTTP_SSE_EVENT`, `SCHEMA_HTTP_STREAM_BODY`, `src/native/http.rs`, `src/vm/exec_http.rs`).
+  * Integrated non-blocking `ConnPhase::Streaming` into the `kqueue`/`epoll` HTTP reactor (`src/native/http_reactor.rs`) with `cdt.chan` wakers (`ChanTryRecv`), write backpressure, periodic `: keep-alive\n\n` comments, automatic channel closure on client disconnect or server shutdown, and blocking fallback on Windows + synchronous `r.dispatch(...)` drain for tests.
+* **Zero-Dependency RFC 6455 WebSockets (`cdt.ws`)**:
+  * Implemented full RFC 6455 codec & client in `src/native/ws.rs` (sharing `crypto::sha1_bytes`): Upgrade handshake validation, streaming `WsFrameDecoder`, masking/unmasking, Continuation reassembly with interleaved control frames, strict UTF-8 & close-code checks, bounded inbound/outbound queues, and `ws.connect(url, headers?, deny_private?) -> WsConn | WsError` (`ws://` and `wss://` over `native::tls` with `Permissions::check_net` and optional SSRF filtering).
+  * Wired `cdt.ws` (`WsConn`, `WsMessage`, `WsError`), `EXT_WS_OP = 56` (`src/vm/exec_ws.rs`), declarative `router` `ws "/path" => handler` (including `group` and `guard` context), `Router.{ws, ws_limits, ws_protocols}` (`HTTP_ROUTE_WS = 81`, `HTTP_ROUTER_WS_LIMITS = 82`, `HTTP_ROUTER_WS_PROTOCOLS = 83`), `conduit routes` `WS` output, `.cdtb` bundle serialization, `ConnPhase::WebSocket` in `http_reactor.rs`, and blocking Windows fallback.
+  * Added unit, fuzz, OpenSSL `s_server` `wss://` interop, `.cdtb` bundle, sandbox, and loopback churn/FD-leak/shutdown E2E tests.
+* **Isolated Fuzzing & C2SP Wycheproof Security Suite (zero dependencies in root `Cargo.toml`)**:
+  * Added standalone `fuzz/` (`cargo-fuzz`) workspace with 7 targets (`ws_frames`, `tls_x509_handshake`, `compress_deflate`, `http_forms`, `regex_compile_match`, `bundle_decode`, `json_decode`).
+  * Added zero-dependency `tools/wycheproof/` CLI runner (`conduit-wycheproof`) validating Conduit's `native::tls::crypto` primitives (AES-GCM hw+portable, ChaCha20-Poly1305, X25519, ECDH P-256, ECDSA P-256/P-384, RSA PKCS#1 v1.5 & PSS, HMAC, HKDF) against official C2SP Wycheproof JSON vectors (`testvectors_v1/`, `7282` vectors passed across `28` suites).
+  * Added `.github/workflows/security.yml` running C2SP Wycheproof validation and `cargo-fuzz` smoke runs in CI and weekly schedules.
+
+### Changed (Breaking)
+
+* **Verified TLS by Default for Non-Loopback `pg` and `mysql` Connections**:
+  * `parse_pg_url` (`src/native/pg.rs`) now defaults non-loopback hosts to `sslmode=verify-full` (`PgSslMode::VerifyFull`) and `parse_mysql_url` (`src/native/mysql.rs`) defaults non-loopback hosts to `ssl-mode=verify_identity` (`MysqlSslMode::VerifyIdentity`), while keeping loopback hosts (`localhost`, `127.0.0.1`, `::1`) plaintext by default and preserving explicit opt-out (`?sslmode=disable` / `?ssl-mode=disabled`).
+* **`crypto.verify_password` Returns `Bool | CryptoError`**:
+  * Changed signature from `(password: String, encoded: String) -> Bool` to `(password: String, encoded: String) -> Bool | CryptoError` (`CRYPTO_VERIFY_PASSWORD` in `src/native/crypto.rs`, `src/frontend/check_sys.rs`, `src/ir/lower_native.rs`, `src/ir/mod.rs`, `src/vm/exec_sys.rs`) so Argon2id gate saturation surfaces explicitly via `CryptoError { kind: "overloaded", ... }` (preserving constant-time work on malformed inputs and automatic `503` when propagated with `?`).
+
+### Documentation & Examples
+
+* Added `examples/realtime_chat/` (`main.cdt`, `README.md`) showcasing WebSockets, SSE, and chunked streaming, and updated `examples/web_app/` and `examples/README.md`.
+* Created `docs/src/library/ws.md` and `docs/src/guides/migrating-0.4.md`, updated `docs/src/library/{index,http,db,redis,crypto}.md`, `docs/src/SUMMARY.md`, `docs/.vitepress/config.ts`, `docs/src/getting-started/installation.md`, `README.md`, `src/lsp_docs.rs`, `editors/textmate/`, `ROADMAP.md`, and bumped version to `0.4.0`.
+
 ## [0.3.9] - 2026-12-04
 
 ### Added

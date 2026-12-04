@@ -13,7 +13,9 @@ use crate::ir::Module;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use crate::native::http::{format_error_response_bytes, write_http_response_head_with_cookies};
+use crate::native::http::{
+    format_error_response_bytes, write_http_response_head_with_cookies,
+};
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -22,18 +24,27 @@ use crate::native::http::{format_error_response_bytes, write_http_response_head_
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-use crate::native::http_reactor::{ReactorFileBody, ReactorJobDispatch};
+use crate::native::http_reactor::{
+    ReactorFileBody, ReactorJobDispatch, ReactorWsUpgrade,
+};
+use crate::native::ws::{
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_MESSAGE_BYTES, WsConnState, build_ws_101_response,
+    clamp_ws_limit, is_ws_upgrade_request, make_ws_101_preview_response, make_ws_conn_obj,
+    validate_ws_upgrade_headers,
+};
 use crate::native::crypto::PasswordHashGate;
 use crate::native::compress;
 use crate::native::http::{
-    HttpClientState, IpNet, MatchedParams, RateLimitDecision, RateLimitInfo, RateLimitRule,
-    RouteEntry, RouterServerOptions, RouterState, StaticFileBody, StaticFileMeta,
-    StaticFileOutcome, extract_raw_header_str, format_503_response_bytes, header_key,
+    HttpClientState, HttpStreamSpec, IpNet, MatchedParams, RateLimitDecision, RateLimitInfo,
+    RateLimitRule, RouteEntry, RouterServerOptions, RouterState, StaticFileBody, StaticFileMeta,
+    StaticFileOutcome, extract_raw_header_str, extract_response_stream_spec,
+    format_503_response_bytes, format_stream_item_payload, header_key,
     http_client_bytes_request_checked, http_client_pooled_request_with_options_checked,
     http_client_request_checked, http_client_request_with_timeout_checked, lookup_raw_query_param,
     make_http_client_obj, make_http_error, make_response_obj, make_response_with_body_obj,
-    make_router_obj, resolve_client_ip, resolve_client_url, resolve_static_file_with_headers,
-    route_prefix_matches, sanitize_request_id, write_http_response_bytes_with_cookies,
+    make_router_obj, make_stream_response_obj, resolve_client_ip, resolve_client_url,
+    resolve_static_file_with_headers, route_prefix_matches, sanitize_request_id,
+    write_http_chunked_response_head_with_cookies, write_http_response_bytes_with_cookies,
     write_http_response_ext_with_cookies,
 };
 use crate::native::http_forms::{
@@ -241,14 +252,20 @@ fn make_response_with_headers(status: i64, body: Obj, headers: OrderedMap) -> Ob
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
 use crate::native::http::{
-    ReadHttpError, deadline_reader_writer_pair, read_http_request_deadline, write_error_response,
-    write_http_file_response_with_cookies,
+    HttpStreamKind, ReadHttpError, append_http_chunk, deadline_reader_writer_pair,
+    read_http_request_deadline, write_error_response, write_http_file_response_with_cookies,
 };
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+use crate::native::ws::drive_ws_connection_blocking;
 use crate::vm::exec_cold::err_msg;
 use crate::vm::string::VmString;
 use crate::vm::value::{
-    FxBuildHasher, ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_HTTP_CLIENT,
-    SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, StructData,
+    FxBuildHasher, ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_CHAN_HANDLE,
+    SCHEMA_HTTP_CLIENT, SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, StructData,
 };
 use crate::vm::{ExecResult, Permissions, RuntimeError, Vm};
 
@@ -581,6 +598,11 @@ pub const HTTP_ROUTER_COMPRESS: u8 = 75;
 pub const HTTP_ROUTER_METRICS: u8 = 76;
 pub const HTTP_ROUTER_REQUEST_ID: u8 = 77;
 pub const HTTP_ROUTER_ACCESS_LOG: u8 = 78;
+pub const HTTP_SSE: u8 = 79;
+pub const HTTP_STREAM: u8 = 80;
+pub const HTTP_ROUTE_WS: u8 = 81;
+pub const HTTP_ROUTER_WS_LIMITS: u8 = 82;
+pub const HTTP_ROUTER_WS_PROTOCOLS: u8 = 83;
 
 struct HttpInFlightGuard(bool);
 
@@ -771,7 +793,13 @@ fn dispatch_one_reactor_job(
     req_obj: Obj,
     head_only: bool,
     keep_alive: bool,
-) -> (Vec<u8>, Option<ReactorFileBody>, bool) {
+) -> (
+    Vec<u8>,
+    Option<ReactorFileBody>,
+    Option<HttpStreamSpec>,
+    Option<ReactorWsUpgrade>,
+    bool,
+) {
     let dispatched =
         match vm.dispatch_router_request_with_peer(module, 0, 0, rid, Some(peer_ip), req_obj, true)
         {
@@ -786,13 +814,15 @@ fn dispatch_one_reactor_job(
                 if metrics_on {
                     crate::native::metrics::record_http_rejected("overload");
                 }
-                return (format_503_response_bytes(secs), None, false);
+                return (format_503_response_bytes(secs), None, None, None, false);
             }
             if metrics_on {
                 crate::native::metrics::record_http_rejected("handler_error");
             }
             return (
                 format_error_response_bytes(500, "Internal Server Error"),
+                None,
+                None,
                 None,
                 false,
             );
@@ -803,6 +833,8 @@ fn dispatch_one_reactor_job(
             let Ok((status, body, headers)) = vm.extract_response_fields(&resp_obj) else {
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
+                    None,
+                    None,
                     None,
                     false,
                 );
@@ -823,10 +855,12 @@ fn dispatch_one_reactor_job(
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
                     None,
+                    None,
+                    None,
                     false,
                 );
             }
-            (out, None, keep_alive)
+            (out, None, None, None, keep_alive)
         }
         DispatchedHttpResponse::CompressedObj {
             status,
@@ -849,10 +883,12 @@ fn dispatch_one_reactor_job(
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
                     None,
+                    None,
+                    None,
                     false,
                 );
             }
-            (out, None, keep_alive)
+            (out, None, None, None, keep_alive)
         }
         DispatchedHttpResponse::StaticFile {
             status,
@@ -867,6 +903,8 @@ fn dispatch_one_reactor_job(
                 let Some(file) = file else {
                     return (
                         format_error_response_bytes(500, "Internal Server Error"),
+                        None,
+                        None,
                         None,
                         false,
                     );
@@ -890,10 +928,45 @@ fn dispatch_one_reactor_job(
                 return (
                     format_error_response_bytes(500, "Internal Server Error"),
                     None,
+                    None,
+                    None,
                     false,
                 );
             }
-            (out, file_body, keep_alive)
+            (out, file_body, None, None, keep_alive)
+        }
+        DispatchedHttpResponse::Stream {
+            status,
+            headers,
+            set_cookies,
+            stream,
+        } => {
+            let mut out = Vec::with_capacity(256);
+            if write_http_chunked_response_head_with_cookies(
+                &mut out,
+                status,
+                Some(&headers),
+                &set_cookies,
+            )
+            .is_err()
+            {
+                stream.channel.close();
+                return (
+                    format_error_response_bytes(500, "Internal Server Error"),
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            if head_only {
+                stream.channel.close();
+                return (out, None, None, None, false);
+            }
+            (out, None, Some(stream), None, false)
+        }
+        DispatchedHttpResponse::WsUpgrade { head_101, state } => {
+            (head_101, None, None, Some(ReactorWsUpgrade { state }), false)
         }
     }
 }
@@ -995,8 +1068,8 @@ fn serve_http_listener_impl(
                             keep_alive,
                         )
                     }));
-                    let (bytes, file_body, keep_alive) = match result {
-                        Ok(triple) => triple,
+                    let (bytes, file_body, stream_body, ws_upgrade, keep_alive) = match result {
+                        Ok(tuple) => tuple,
                         Err(_) => {
                             eprintln!("[http] worker recovered from request panic");
                             worker_vm.frame_depth = 0;
@@ -1004,6 +1077,8 @@ fn serve_http_listener_impl(
                             worker_vm.clear_obj_range(0, obj_len);
                             (
                                 format_error_response_bytes(500, "Internal Server Error"),
+                                None,
+                                None,
                                 None,
                                 false,
                             )
@@ -1013,6 +1088,8 @@ fn serve_http_listener_impl(
                         conn_id,
                         bytes,
                         file_body,
+                        stream_body,
+                        ws_upgrade,
                         keep_alive,
                     });
                     waker.wake();
@@ -1261,6 +1338,16 @@ enum DispatchedHttpResponse {
         file: Option<std::fs::File>,
         len: u64,
     },
+    Stream {
+        status: i64,
+        headers: OrderedMap,
+        set_cookies: Vec<Obj>,
+        stream: HttpStreamSpec,
+    },
+    WsUpgrade {
+        head_101: Vec<u8>,
+        state: Arc<WsConnState>,
+    },
 }
 
 #[inline]
@@ -1283,6 +1370,91 @@ impl Vm {
         {
             wake_socket_addr(addr);
         }
+    }
+
+    fn spawn_ws_handler(
+        &mut self,
+        module: &Module,
+        handler: &Obj,
+        ws_obj: Obj,
+        req_obj: Obj,
+        guard_ctx: Option<Obj>,
+        ws_state: Arc<WsConnState>,
+    ) -> Result<(), RuntimeError> {
+        struct WsSpawnGuard {
+            tracker: Arc<crate::vm::SpawnTracker>,
+            state: Arc<WsConnState>,
+        }
+        impl Drop for WsSpawnGuard {
+            fn drop(&mut self) {
+                let _ = self.state.close(Some(1000), "");
+                self.tracker.on_finish();
+            }
+        }
+
+        let func_id = match handler {
+            Obj::Func(fid) => *fid,
+            Obj::Closure(cd) => cd.func_id,
+            _ => return Err(err_msg("Expected WebSocket handler function")),
+        };
+        let obj_params = module
+            .functions
+            .get(func_id as usize)
+            .map(|f| f.obj_params)
+            .unwrap_or(1);
+        let mut call_args = Vec::with_capacity(3);
+        call_args.push(ws_obj);
+        if let Some(ctx) = guard_ctx {
+            call_args.push(req_obj);
+            call_args.push(ctx);
+        } else if obj_params >= 2 {
+            call_args.push(req_obj);
+        }
+
+        let mod_arc = self
+            .host
+            .shared_module
+            .get_or_insert_with(|| Arc::new(module.clone()))
+            .clone();
+        let tracker = Arc::clone(&self.host.spawn_tracker);
+        let script_args = self.script_args.clone();
+        let routers = self.host.routers.clone();
+        let http_clients = self.host.http_clients.clone();
+        let db_pools = self.host.db_pools.clone();
+        let db_pool_free = self.host.db_pool_free.clone();
+        let permissions = Arc::clone(&self.host.permissions);
+        let password_hash_gate = self.host.password_hash_gate.clone();
+        let handler_clone = handler.clone();
+
+        tracker.on_spawn();
+        std::thread::spawn(move || {
+            let _guard = WsSpawnGuard {
+                tracker: Arc::clone(&tracker),
+                state: ws_state,
+            };
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut child_vm = Vm::new();
+                child_vm.script_args = script_args;
+                child_vm.host.routers = routers;
+                child_vm.host.http_clients = http_clients;
+                child_vm.host.db_pools = db_pools;
+                child_vm.host.db_pool_free = db_pool_free;
+                child_vm.host.spawn_tracker = tracker;
+                child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
+                child_vm.host.permissions = permissions;
+                child_vm.host.password_hash_gate = password_hash_gate;
+                if let Err(e) = child_vm.invoke_http_fn_raw(&mod_arc, 0, 0, &handler_clone, &call_args) {
+                    eprintln!("[ws] handler error: {}", e.message);
+                }
+                crate::vm::exec_map::flush_stdout();
+            }))
+            .is_err();
+            if panicked {
+                eprintln!("[ws] handler task panicked");
+                crate::vm::exec_map::flush_stdout();
+            }
+        });
+        Ok(())
     }
 
     fn invoke_http_fn_raw(
@@ -1424,7 +1596,9 @@ impl Vm {
         match self.dispatch_router_request_inner(module, s_top, o_top, router_id, req_obj, false)? {
             DispatchedHttpResponse::Obj(obj) => Ok(obj),
             DispatchedHttpResponse::CompressedObj { .. }
-            | DispatchedHttpResponse::StaticFile { .. } => unreachable!(),
+            | DispatchedHttpResponse::StaticFile { .. }
+            | DispatchedHttpResponse::Stream { .. }
+            | DispatchedHttpResponse::WsUpgrade { .. } => unreachable!(),
         }
     }
 
@@ -1672,6 +1846,161 @@ impl Vm {
                     );
                     make_response_with_headers(200, Obj::str(body), hdrs)
                 } else {
+                    let ws_candidate = {
+                        let router = &self.host.routers[router_id];
+                        router.lookup_ws_route(req_path).map(|(entry, params)| {
+                            let pat = if entry.trimmed_pattern.is_empty() {
+                                std::borrow::Cow::Borrowed("/")
+                            } else {
+                                std::borrow::Cow::Owned(format!("/{}", entry.trimmed_pattern))
+                            };
+                            (entry.handler.clone(), entry.guard.clone(), params, pat)
+                        })
+                    };
+                    let req_upgrade = request_header_str(&source, "upgrade");
+                    let req_conn = request_header_str(&source, "connection");
+                    let prefer_ws = ws_candidate.is_some()
+                        && (is_ws_upgrade_request(
+                            req_method,
+                            req_upgrade.as_deref(),
+                            req_conn.as_deref(),
+                        ) || req_upgrade.is_some()
+                            || self.host.routers[router_id]
+                                .lookup_route(req_method, req_path)
+                                .is_err());
+                    if prefer_ws {
+                        let (ws_handler, ws_guard, ws_params, pat) = ws_candidate.unwrap();
+                        route_label = pat;
+                        if !matches!(ws_params, MatchedParams::None)
+                            && let Obj::Record(ref mut rec_arc) = req_obj
+                        {
+                            set_matched_params_on_record(Arc::make_mut(rec_arc), ws_params);
+                        }
+                        let guard_ctx = if let Some(ref g) = ws_guard {
+                            let gres = self.invoke_http_fn(
+                                module,
+                                s_top,
+                                o_top,
+                                g,
+                                std::slice::from_ref(&req_obj),
+                            )?;
+                            if matches!(&gres, Obj::Record(rec) if rec.schema_id == SCHEMA_HTTP_RESPONSE) {
+                                gres
+                            } else {
+                                Obj::Record(Arc::new({
+                                    // Marker carried only locally below; store context in Option.
+                                    let mut wrapper = StructData::new(0xFFFF_FFFF, 0, 1);
+                                    wrapper.set_obj(0, gres);
+                                    wrapper
+                                }))
+                            }
+                        } else {
+                            Obj::Empty
+                        };
+                        match guard_ctx {
+                            Obj::Record(ref wrec) if wrec.schema_id == crate::vm::value::SCHEMA_HTTP_RESPONSE => {
+                                guard_ctx
+                            }
+                            other_ctx => {
+                                let extracted_ctx = match other_ctx {
+                                    Obj::Record(ref wrec) if wrec.schema_id == 0xFFFF_FFFF => {
+                                        Some(wrec.get_obj(0).clone())
+                                    }
+                                    _ => None,
+                                };
+                                let ver_hdr = request_header_str(&source, "sec-websocket-version");
+                                let key_hdr = request_header_str(&source, "sec-websocket-key");
+                                let origin_hdr = request_header_str(&source, "origin");
+                                let proto_hdr = request_header_str(&source, "sec-websocket-protocol");
+                                let (ws_mf, ws_mm, supported_protos) = {
+                                    let r = &self.host.routers[router_id];
+                                    (
+                                        clamp_ws_limit(r.ws_max_frame_bytes, DEFAULT_MAX_FRAME_BYTES),
+                                        clamp_ws_limit(r.ws_max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES),
+                                        r.ws_protocols.clone(),
+                                    )
+                                };
+                                match validate_ws_upgrade_headers(
+                                    req_method,
+                                    req_upgrade.as_deref(),
+                                    req_conn.as_deref(),
+                                    ver_hdr.as_deref(),
+                                    key_hdr.as_deref(),
+                                    origin_hdr.as_deref(),
+                                    proto_hdr.as_deref(),
+                                    cors_origin.as_deref(),
+                                    &supported_protos,
+                                ) {
+                                    Err(rej) => {
+                                        let mut hdrs = OrderedMap::with_capacity(2);
+                                        hdrs.set(
+                                            MapKey::Str(header_key("content-type")),
+                                            MapVal::Obj(Obj::str("text/plain; charset=utf-8")),
+                                        );
+                                        if let Some((hk, hv)) = rej.extra_header {
+                                            hdrs.set(
+                                                MapKey::Str(header_key(&hk.to_ascii_lowercase())),
+                                                MapVal::Obj(Obj::str(hv)),
+                                            );
+                                        }
+                                        make_response_with_headers(rej.status, Obj::str(rej.body), hdrs)
+                                    }
+                                    Ok(accepted) if !allow_file_stream => {
+                                        make_ws_101_preview_response(
+                                            &accepted.accept,
+                                            accepted.protocol.as_deref(),
+                                        )
+                                    }
+                                    Ok(accepted) => {
+                                        let mut extra_hdrs = OrderedMap::with_capacity(2);
+                                        attach_response_observability(
+                                            &mut extra_hdrs,
+                                            cors_origin.as_deref(),
+                                            allowed_rate_limit,
+                                            request_id.as_deref(),
+                                        );
+                                        let head_101 = build_ws_101_response(
+                                            &accepted.accept,
+                                            accepted.protocol.as_deref(),
+                                            Some(&extra_hdrs),
+                                            &[],
+                                        );
+                                        let (ws_id, ws_state) = WsConnState::open_server(
+                                            req_path.to_string(),
+                                            accepted.protocol,
+                                            ws_mf,
+                                            ws_mm,
+                                        );
+                                        let ws_obj = make_ws_conn_obj(ws_id);
+                                        record_http_observability(
+                                            metrics_enabled,
+                                            access_log_enabled,
+                                            started_at,
+                                            req_method,
+                                            &route_label,
+                                            req_path,
+                                            101,
+                                            0,
+                                            request_id.as_deref(),
+                                            peer_ip,
+                                        );
+                                        self.spawn_ws_handler(
+                                            module,
+                                            &ws_handler,
+                                            ws_obj,
+                                            req_obj,
+                                            extracted_ctx,
+                                            Arc::clone(&ws_state),
+                                        )?;
+                                        return Ok(DispatchedHttpResponse::WsUpgrade {
+                                            head_101,
+                                            state: ws_state,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else {
                     let matched = match self.host.routers[router_id].lookup_route(req_method, req_path) {
                         Ok((entry, params)) => {
                             let pat = if entry.trimmed_pattern.is_empty() {
@@ -1969,6 +2298,7 @@ impl Vm {
                             }
                         }
                     }
+                    }
                 }
             }
         };
@@ -2052,6 +2382,52 @@ impl Vm {
                 file: file_opt,
                 len: static_len,
             });
+        }
+        if let Some(stream) = extract_response_stream_spec(&resp) {
+            let Ok((status, _, headers_opt)) = self.extract_response_fields(&resp) else {
+                return Err(err_msg("Expected Response"));
+            };
+            let headers = headers_opt.cloned().unwrap_or_default();
+            let set_cookies = self.extract_response_set_cookies(&resp).to_vec();
+            record_http_observability(
+                metrics_enabled,
+                access_log_enabled,
+                started_at,
+                req_method,
+                &route_label,
+                req_path,
+                status,
+                0,
+                request_id.as_deref(),
+                peer_ip,
+            );
+            if allow_file_stream {
+                return Ok(DispatchedHttpResponse::Stream {
+                    status,
+                    headers,
+                    set_cookies,
+                    stream,
+                });
+            }
+            let mut drained = Vec::new();
+            while let crate::native::chan::ChanTryRecv::Item(obj) = stream.channel.try_recv_stream() {
+                if let Some(payload) = format_stream_item_payload(stream.kind, &obj) {
+                    drained.extend_from_slice(&payload);
+                }
+            }
+            let body_str = String::from_utf8_lossy(&drained).into_owned();
+            let mut materialized = StructData::new(
+                SCHEMA_HTTP_RESPONSE,
+                1,
+                if set_cookies.is_empty() { 2 } else { 3 },
+            );
+            materialized.set_scalar(0, status as u64);
+            materialized.set_obj(0, Obj::str(body_str));
+            materialized.set_obj(1, Obj::Map(Arc::new(headers)));
+            if !set_cookies.is_empty() {
+                materialized.set_obj(2, Obj::List(ListStorage::Obj(Arc::new(set_cookies))));
+            }
+            return Ok(DispatchedHttpResponse::Obj(Obj::Record(Arc::new(materialized))));
         }
         if allow_file_stream
             && self.host.routers[router_id].compress_enabled
@@ -2472,9 +2848,48 @@ impl Vm {
             HTTP_ROUTE_GUARD => {
                 let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
                 let g = self.objs[o_base + b as usize].clone();
-                if let Some(last) = self.host.routers[rid].routes.last_mut() {
+                let router = &mut self.host.routers[rid];
+                if router.last_route_was_ws {
+                    if let Some(last) = router.ws_routes.last_mut() {
+                        last.guard = Some(g);
+                    }
+                } else if let Some(last) = router.routes.last_mut() {
                     last.guard = Some(g);
                 }
+            }
+            HTTP_ROUTE_WS => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let pat = self.sys_str(o_base, b, "Router.ws()")?;
+                let handler = self.objs[o_base + c as usize].clone();
+                self.host.routers[rid].push_ws_route(RouteEntry::new(
+                    "GET",
+                    pat.as_str(),
+                    handler,
+                ));
+            }
+            HTTP_ROUTER_WS_LIMITS => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let mf = self.scalars[s_base + b as usize] as i64;
+                let mm = self.scalars[s_base + c as usize] as i64;
+                let router = &mut self.host.routers[rid];
+                router.ws_max_frame_bytes =
+                    clamp_ws_limit(if mf <= 0 { 0 } else { mf as usize }, DEFAULT_MAX_FRAME_BYTES);
+                router.ws_max_message_bytes =
+                    clamp_ws_limit(if mm <= 0 { 0 } else { mm as usize }, DEFAULT_MAX_MESSAGE_BYTES);
+            }
+            HTTP_ROUTER_WS_PROTOCOLS => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let Obj::List(ListStorage::Obj(items)) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected [String] in Router.ws_protocols()"));
+                };
+                let mut protos = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let Obj::Str(s) = item else {
+                        return Err(err_msg("Expected [String] in Router.ws_protocols()"));
+                    };
+                    protos.push(s.as_str().to_string());
+                }
+                self.host.routers[rid].ws_protocols = protos;
             }
             HTTP_ROUTE_TYPED_QUERY => {
                 let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
@@ -3269,6 +3684,40 @@ impl Vm {
                     multipart_fields_all(&self.objs[o_base + b as usize], name.as_str())
                         .map_err(|e| err_msg(&e))?;
             }
+            HTTP_SSE => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected Chan<SseEvent> in http.sse()"));
+                };
+                if rec.schema_id != SCHEMA_CHAN_HANDLE {
+                    return Err(err_msg("Expected Chan<SseEvent> in http.sse()"));
+                }
+                let chan_id = rec.get_scalar(0);
+                if crate::native::chan::get_channel(chan_id).is_none() {
+                    return Err(err_msg("Invalid Chan handle in http.sse()"));
+                }
+                let raw_ka = self.scalars[s_base + c as usize] as i64;
+                let keep_alive_ms = if raw_ka <= 0 { 0 } else { raw_ka as u64 };
+                self.objs[o_base + a as usize] =
+                    make_stream_response_obj(chan_id, true, keep_alive_ms, "text/event-stream");
+            }
+            HTTP_STREAM => {
+                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                    return Err(err_msg("Expected Chan in http.stream()"));
+                };
+                if rec.schema_id != SCHEMA_CHAN_HANDLE {
+                    return Err(err_msg("Expected Chan in http.stream()"));
+                }
+                let chan_id = rec.get_scalar(0);
+                if crate::native::chan::get_channel(chan_id).is_none() {
+                    return Err(err_msg("Invalid Chan handle in http.stream()"));
+                }
+                let ct = match &self.objs[o_base + c as usize] {
+                    Obj::Str(s) if !s.as_str().is_empty() => s.as_str(),
+                    _ => "application/octet-stream",
+                };
+                self.objs[o_base + a as usize] =
+                    make_stream_response_obj(chan_id, false, 0, ct);
+            }
             _ => return Err(err_msg("Unknown http sub-op")),
         }
         Ok(())
@@ -3452,6 +3901,39 @@ fn serve_connection(
                             break;
                         }
                     }
+                    Ok(DispatchedHttpResponse::Stream {
+                        status,
+                        headers,
+                        set_cookies,
+                        stream,
+                    }) => {
+                        stream_connection_blocking(
+                            &mut writer,
+                            status,
+                            &headers,
+                            &set_cookies,
+                            stream,
+                            head_only,
+                            &vm.host.routers[rid].stop_flag,
+                        );
+                        break;
+                    }
+                    Ok(DispatchedHttpResponse::WsUpgrade { head_101, state }) => {
+                        if writer.write_all(&head_101).is_err() || writer.flush().is_err() {
+                            state.mark_closed();
+                            break;
+                        }
+                        if let Ok(ws_tcp) = writer.get_ref().try_clone() {
+                            drive_ws_connection_blocking(
+                                ws_tcp,
+                                &state,
+                                &vm.host.routers[rid].stop_flag,
+                            );
+                        } else {
+                            state.mark_closed();
+                        }
+                        break;
+                    }
                     Err(err) => {
                         let metrics_on = vm
                             .host
@@ -3499,6 +3981,94 @@ fn serve_connection(
     }
     let _ = writer.flush();
     let _ = writer.get_ref().shutdown(std::net::Shutdown::Write);
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+fn stream_connection_blocking(
+    writer: &mut std::io::BufWriter<TcpStream>,
+    status: i64,
+    headers: &OrderedMap,
+    set_cookies: &[Obj],
+    stream: HttpStreamSpec,
+    head_only: bool,
+    stop_flag: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::Write as _;
+    if let Err(err) =
+        write_http_chunked_response_head_with_cookies(writer, status, Some(headers), set_cookies)
+    {
+        if err.kind() == std::io::ErrorKind::InvalidInput {
+            write_error_response(writer, 500, "Internal Server Error");
+        }
+        stream.channel.close();
+        return;
+    }
+    if writer.flush().is_err() || head_only {
+        stream.channel.close();
+        return;
+    }
+
+    let mut chunk_buf = Vec::with_capacity(256);
+    let mut last_activity = std::time::Instant::now();
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let item = match stream.channel.try_recv_stream() {
+            crate::native::chan::ChanTryRecv::Item(obj) => Some(obj),
+            crate::native::chan::ChanTryRecv::Closed => {
+                let _ = writer.write_all(b"0\r\n\r\n");
+                let _ = writer.flush();
+                break;
+            }
+            crate::native::chan::ChanTryRecv::Empty => {
+                let wait_ms = match stream.kind {
+                    HttpStreamKind::Sse { keep_alive: Some(ka) } => {
+                        let rem = ka.saturating_sub(last_activity.elapsed());
+                        (rem.as_millis() as i64).clamp(1, 200)
+                    }
+                    _ => 200,
+                };
+                match stream.channel.recv_timeout(wait_ms) {
+                    Some(obj) => Some(obj),
+                    None => {
+                        if stream.channel.is_closed() {
+                            let _ = writer.write_all(b"0\r\n\r\n");
+                            let _ = writer.flush();
+                            break;
+                        }
+                        if let HttpStreamKind::Sse { keep_alive: Some(ka) } = stream.kind
+                            && last_activity.elapsed() >= ka
+                        {
+                            chunk_buf.clear();
+                            append_http_chunk(&mut chunk_buf, b": keep-alive\n\n");
+                            if writer.write_all(&chunk_buf).is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                            last_activity = std::time::Instant::now();
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Some(obj) = item
+            && let Some(payload) = format_stream_item_payload(stream.kind, &obj)
+            && !payload.is_empty()
+        {
+            chunk_buf.clear();
+            append_http_chunk(&mut chunk_buf, &payload);
+            if writer.write_all(&chunk_buf).is_err() || writer.flush().is_err() {
+                break;
+            }
+            last_activity = std::time::Instant::now();
+        }
+    }
+    stream.channel.close();
 }
 
 fn format_validation_error_response(violations: &[Obj]) -> Obj {
@@ -4248,7 +4818,9 @@ mod tests {
                 assert_eq!(body, "public");
             }
             DispatchedHttpResponse::StaticFile { .. }
-            | DispatchedHttpResponse::CompressedObj { .. } => panic!("unexpected StaticFile"),
+            | DispatchedHttpResponse::CompressedObj { .. }
+            | DispatchedHttpResponse::Stream { .. }
+            | DispatchedHttpResponse::WsUpgrade { .. } => panic!("unexpected StaticFile"),
         }
 
         let req_secret = crate::native::http::read_http_request(
@@ -4265,7 +4837,9 @@ mod tests {
                 assert_eq!(status, 404);
             }
             DispatchedHttpResponse::StaticFile { .. }
-            | DispatchedHttpResponse::CompressedObj { .. } => panic!("denied subdirectory was served"),
+            | DispatchedHttpResponse::CompressedObj { .. }
+            | DispatchedHttpResponse::Stream { .. }
+            | DispatchedHttpResponse::WsUpgrade { .. } => panic!("denied subdirectory was served"),
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4354,10 +4928,20 @@ mod tests {
                     return http.text("ok")
                 })
                 r.post("/login", (req: http.Request) -> http.Response => {
-                    if crypto.verify_password(req.body, stored_hash) {
-                        return http.text("logged-in")
+                    switch crypto.verify_password(req.body, stored_hash) {
+                        case Bool(ok):
+                            if ok {
+                                return http.text("logged-in")
+                            }
+                            return http.response(401, "unauthorized")
+                        case crypto.CryptoError(e):
+                            if e.kind == "overloaded" {
+                                hdrs := Map<String, String>()
+                                hdrs.set("retry-after", "1")
+                                return http.response_with(503, e.message, hdrs)
+                            }
+                            return http.response(500, e.message)
                     }
-                    return http.response(401, "unauthorized")
                 })
                 r.post("/register", (req: http.Request) -> http.Response => {
                     switch crypto.hash_password(req.body) {
@@ -5286,5 +5870,782 @@ mod tests {
         stop_flag.store(true, Ordering::Release);
         wake_socket_addr(addr);
         srv_thread.join().unwrap();
+    }
+
+    fn read_chunked_head_and_first(
+        reader: &mut std::io::BufReader<TcpStream>,
+    ) -> (String, std::collections::HashMap<String, String>) {
+        use std::io::BufRead as _;
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let mut hdrs = std::collections::HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (status_line, hdrs)
+    }
+
+    fn read_next_http_chunk(reader: &mut std::io::BufReader<TcpStream>) -> Option<Vec<u8>> {
+        use std::io::{BufRead as _, Read as _};
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for chunk size");
+        let hex = size_line.trim_end_matches(['\r', '\n']);
+        let hex_only = hex.split(';').next().unwrap_or(hex).trim();
+        let len = usize::from_str_radix(hex_only, 16)
+            .unwrap_or_else(|e| panic!("invalid chunk size line {:?}: {}", size_line, e));
+        if len == 0 {
+            let mut trailer = String::new();
+            reader.read_line(&mut trailer).unwrap();
+            assert_eq!(trailer, "\r\n");
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).unwrap();
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).unwrap();
+        assert_eq!(&crlf, b"\r\n");
+        Some(buf)
+    }
+
+    #[test]
+    fn http_sse_streaming_keepalive_and_clean_close_loopback_e2e() {
+        use std::io::Write as _;
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as chan from "cdt.chan"
+            import * as time from "cdt.time"
+
+            export func setup_router() -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                r.get("/events", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<http.SseEvent>(4)
+                    spawn {
+                        ch.send(http.SseEvent(event: "open", id: "1", data: "hi", retry: 1000))
+                        _s := time.sleep(120)
+                        ch.send(http.SseEvent(data: "line1\nline2"))
+                        ch.close()
+                    }
+                    return http.sse(ch, 50)
+                })
+
+                r.get("/chunks", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<Bytes | String>(4)
+                    spawn {
+                        ch.send("part1-")
+                        _s := time.sleep(15)
+                        ch.send(Bytes(""))
+                        ch.send(Bytes("part2"))
+                        ch.close()
+                    }
+                    return http.stream(ch, "text/plain; charset=utf-8")
+                })
+
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile SSE loopback test");
+        let setup_fid = module.func_id("setup_router").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(sd) = router_obj else {
+            panic!("expected Router");
+        };
+        let rid = sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        // 1. SSE incremental delivery + keep-alive + clean chunk termination
+        let mut sse_stream = TcpStream::connect(addr).unwrap();
+        sse_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sse_stream
+            .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        sse_stream.flush().unwrap();
+
+        let mut reader = std::io::BufReader::new(sse_stream);
+        let (status, hdrs) = read_chunked_head_and_first(&mut reader);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/event-stream"));
+        assert_eq!(hdrs.get("cache-control").map(String::as_str), Some("no-cache"));
+        assert_eq!(hdrs.get("transfer-encoding").map(String::as_str), Some("chunked"));
+
+        let mut chunks = Vec::new();
+        while let Some(c) = read_next_http_chunk(&mut reader) {
+            chunks.push(String::from_utf8(c).unwrap());
+        }
+        assert!(chunks.len() >= 3, "expected at least event + keepalive + event, got {:?}", chunks);
+        assert_eq!(chunks[0], "event: open\nid: 1\nretry: 1000\ndata: hi\n\n");
+        assert!(chunks[1..chunks.len() - 1].iter().any(|c| c == ": keep-alive\n\n"), "{:?}", chunks);
+        assert_eq!(chunks.last().unwrap(), "data: line1\ndata: line2\n\n");
+
+        // 2. http.stream with empty chunk skip + chunked parsing in client helper
+        let mut raw_stream = TcpStream::connect(addr).unwrap();
+        raw_stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        raw_stream
+            .write_all(b"GET /chunks HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        raw_stream.flush().unwrap();
+        let mut s_reader = std::io::BufReader::new(raw_stream);
+        let (s_status, s_hdrs) = read_chunked_head_and_first(&mut s_reader);
+        assert!(s_status.starts_with("HTTP/1.1 200"), "{s_status}");
+        assert_eq!(s_hdrs.get("transfer-encoding").map(String::as_str), Some("chunked"));
+        let mut body_parts = String::new();
+        while let Some(c) = read_next_http_chunk(&mut s_reader) {
+            body_parts.push_str(&String::from_utf8(c).unwrap());
+        }
+        assert_eq!(body_parts, "part1-part2");
+
+        // Also test client HTTP GET against chunked stream endpoint
+        let resp = crate::native::http::http_client_request_checked(
+            "GET",
+            &format!("http://{}/chunks", addr),
+            "",
+            &[],
+            &Permissions::allow_all(),
+        )
+        .unwrap();
+        let Obj::Record(rrec) = resp else { panic!("expected Response") };
+        assert_eq!(rrec.get_scalar(0), 200);
+        assert_eq!(rrec.get_obj(0).format_obj(), "part1-part2");
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+    }
+
+    #[test]
+    fn http_stream_disconnect_backpressure_and_shutdown_loopback_e2e() {
+        use std::io::Write as _;
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as chan from "cdt.chan"
+            import * as time from "cdt.time"
+
+            export func setup(st: chan.Chan<String>) -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                // Bounded Chan(2): producer will block once consumer stops reading / closes,
+                // then unblock with send() == false when reactor closes channel.
+                r.get("/flood", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<http.SseEvent>(2)
+                    spawn {
+                        var i = 0
+                        while true {
+                            ok := ch.send(http.SseEvent("msg-{i}"))
+                            if !ok {
+                                st.try_send("flood_stopped")
+                                return
+                            }
+                            i = i + 1
+                            _s := time.sleep(10)
+                        }
+                    }
+                    return http.sse(ch, 5000)
+                })
+
+                // Idle SSE connection: waits until channel closes on shutdown.
+                r.get("/idle", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<http.SseEvent>(2)
+                    spawn {
+                        ch.send(http.SseEvent("ready"))
+                        while ch.send(http.SseEvent("tick")) {
+                            _s := time.sleep(20)
+                        }
+                        st.try_send("idle_stopped")
+                    }
+                    return http.sse(ch, 5000)
+                })
+
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile disconnect/shutdown test");
+        let setup_fid = module.func_id("setup").unwrap();
+        let st_id = crate::native::chan::open_channel(16);
+        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
+        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        // 1. Abrupt client disconnect on /flood must close bounded Chan and wake blocked producer.
+        {
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(b"GET /flood HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            conn.flush().unwrap();
+            let mut reader = std::io::BufReader::new(conn);
+            let (st, _) = read_chunked_head_and_first(&mut reader);
+            assert!(st.starts_with("HTTP/1.1 200"), "{st}");
+            let first = read_next_http_chunk(&mut reader).unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("data: msg-"));
+            // Drop reader + socket abruptly!
+        }
+        let stopped_ev = st_chan
+            .recv_timeout(3_000)
+            .expect("producer must observe channel closure after client disconnect");
+        assert_eq!(stopped_ev.format_obj(), "flood_stopped");
+
+        // 2. Server stop() while an /idle SSE client is connected must close stream & channel promptly.
+        let mut idle_conn = TcpStream::connect(addr).unwrap();
+        idle_conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        idle_conn
+            .write_all(b"GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        idle_conn.flush().unwrap();
+        let mut idle_reader = std::io::BufReader::new(idle_conn);
+        let (ist, _) = read_chunked_head_and_first(&mut idle_reader);
+        assert!(ist.starts_with("HTTP/1.1 200"), "{ist}");
+        let ready = read_next_http_chunk(&mut idle_reader).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ready), "data: ready\n\n");
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        let idle_stopped = st_chan
+            .recv_timeout(3_000)
+            .expect("idle SSE producer must exit promptly on server shutdown");
+        assert_eq!(idle_stopped.format_obj(), "idle_stopped");
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+    }
+
+    #[test]
+    fn http_ws_server_client_echo_binary_fragmentation_ping_close_loopback_e2e() {
+        use std::io::{Read as _, Write as _};
+        use crate::native::ws::{
+            OP_CONT, OP_PING, OP_TEXT, WsDecodedFrame, WsFrameDecoder,
+            compute_ws_accept, encode_ws_close_frame, encode_ws_frame,
+        };
+
+        let raw_exchange = |addr: std::net::SocketAddr, req: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut r = std::io::BufReader::new(s);
+            let (st, hdrs) = read_chunked_head_and_first(&mut r);
+            (st, hdrs, String::new())
+        };
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as ws from "cdt.ws"
+
+            func handle_echo(conn: ws.WsConn) -> Void {
+                while true {
+                    switch conn.recv() {
+                        case ws.WsMessage(m):
+                            if m.is_text() {
+                                conn.send_text("echo:{m.text}")
+                            } else {
+                                conn.send_bytes(m.data)
+                            }
+                        case Nil:
+                            return
+                        case ws.WsError(_e):
+                            return
+                    }
+                }
+            }
+
+            func auth_guard(req: http.Request) -> String | http.Response {
+                tok := req.header("x-auth") ?? ""
+                if tok != "ok" {
+                    return http.response(401, "unauthorized")
+                }
+                return "ok"
+            }
+
+            func handle_guarded(conn: ws.WsConn, _req: http.Request, user: String) -> Void {
+                conn.send_text("guard:{user}")
+                conn.close(1000, "done")
+            }
+
+            router WsTestApi {
+                cors "http://allowed.example"
+                ws "/echo" => handle_echo
+                guard auth_guard {
+                    ws "/guarded" => handle_guarded
+                }
+            }
+
+            export func setup_router() -> http.Router {
+                r := http.build<WsTestApi>()
+                r.ws_protocols(["chat.v1", "chat.v2"]).ws_limits(1048576, 4194304)
+                r.workers(2)
+                return r
+            }
+
+            export func run_client_checks(url_echo: String, url_guarded: String) -> String {
+                hdrs := Map.from([
+                    ("Origin", "http://allowed.example"),
+                    ("Sec-WebSocket-Protocol", "chat.v2")
+                ])
+                c := ws.connect(url_echo, hdrs, false)
+                switch c {
+                    case ws.WsError(e):
+                        return "connect_err:{e.kind}:{e.message}"
+                    case ws.WsConn(conn):
+                        proto := conn.protocol() ?? "none"
+                        path := conn.path()
+                        closed_before := conn.is_closed()
+
+                        conn.send_text("hello")
+                        var r_txt = ""
+                        switch conn.recv() {
+                            case ws.WsMessage(m):
+                                if m.is_text() { r_txt = m.text }
+                            case Nil:
+                                return "unexpected_nil_1"
+                            case ws.WsError(e):
+                                return "recv1_err:{e.kind}"
+                        }
+
+                        conn.send_bytes(Bytes("bin-data"))
+                        var r_bin_len = 0
+                        var r_bin_flag = false
+                        switch conn.recv() {
+                            case ws.WsMessage(m):
+                                r_bin_flag = m.is_binary()
+                                r_bin_len = m.data.len()
+                            case Nil:
+                                return "unexpected_nil_2"
+                            case ws.WsError(e):
+                                return "recv2_err:{e.kind}"
+                        }
+
+                        conn.ping(Bytes("hi"))
+                        conn.close(1000, "bye")
+                        var closed_nil = false
+                        switch conn.recv_timeout(2000) {
+                            case Nil:
+                                closed_nil = true
+                            case ws.WsMessage(m):
+                                return "unexpected_msg_after_close:{m.kind}"
+                            case ws.WsError(e):
+                                return "unexpected_err_after_close:{e.kind}"
+                        }
+                        closed_after := conn.is_closed()
+
+                        var guard_msg = ""
+                        ghdrs := Map.from([
+                            ("Origin", "http://allowed.example"),
+                            ("X-Auth", "ok")
+                        ])
+                        switch ws.connect(url_guarded, ghdrs, false) {
+                            case ws.WsError(e):
+                                return "guard_conn_err:{e.kind}:{e.message}"
+                            case ws.WsConn(gc):
+                                switch gc.recv() {
+                                    case ws.WsMessage(gm):
+                                        guard_msg = gm.text
+                                    case Nil:
+                                    case ws.WsError(_):
+                                }
+                                gc.close()
+                        }
+
+                        var ssrf_kind = "none"
+                        switch ws.connect(url_echo, hdrs, true) {
+                            case ws.WsConn(sc):
+                                sc.close()
+                            case ws.WsError(e):
+                                ssrf_kind = e.kind
+                        }
+
+                        return "{proto}:{path}:{closed_before}:{r_txt}:{r_bin_flag}:{r_bin_len}:{closed_nil}:{closed_after}:{guard_msg}:{ssrf_kind}"
+                }
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile ws loopback test");
+        let setup_fid = module.func_id("setup_router").unwrap();
+        let client_fid = module.func_id("run_client_checks").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_mod = Arc::clone(&shared_mod);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                srv_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        // 1. Run Conduit ws.connect client checks (protocol, text, binary, ping, close, guard, SSRF).
+        let url_echo = format!("ws://{}/echo", addr);
+        let url_guarded = format!("ws://{}/guarded", addr);
+        let mut client_vm = Vm::new();
+        let res = client_vm
+            .call_obj(&shared_mod, client_fid, &[], &[Obj::str(&url_echo), Obj::str(&url_guarded)])
+            .unwrap();
+        assert_eq!(
+            res.format_obj(),
+            "chat.v2:/echo:false:echo:hello:true:8:true:true:guard:ok:blocked_addr"
+        );
+
+        // 2. Raw RFC 6455 fragmentation + interleaved Ping/Pong + Close handshake
+        {
+            let mut raw = TcpStream::connect(addr).unwrap();
+            raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let key = "dGhlIHNhbXBsZSBub25jZQ==";
+            let req = format!(
+                "GET /echo HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://allowed.example\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                addr, key
+            );
+            raw.write_all(req.as_bytes()).unwrap();
+            raw.flush().unwrap();
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let head_end;
+            loop {
+                let n = raw.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = crate::native::http::find_crlf_crlf(&buf) {
+                    head_end = pos;
+                    break;
+                }
+            }
+            let head = std::str::from_utf8(&buf[..head_end - 4]).unwrap();
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            let expected_accept = compute_ws_accept(key);
+            assert!(head.to_ascii_lowercase().contains(&expected_accept.to_ascii_lowercase()), "{head}");
+
+            // Masked client frames: OP_TEXT (fin=0), OP_PING, OP_CONT (fin=1)
+            let mask1 = [1u8, 2, 3, 4];
+            let mut f1 = encode_ws_frame(OP_TEXT, b"frag-", Some(mask1));
+            f1[0] &= !0x80; // clear FIN bit
+            let f_ping = encode_ws_frame(OP_PING, b"hb", Some([5, 6, 7, 8]));
+            let f2 = encode_ws_frame(OP_CONT, b"done", Some([9, 10, 11, 12]));
+            raw.write_all(&f1).unwrap();
+            raw.write_all(&f_ping).unwrap();
+            raw.write_all(&f2).unwrap();
+            raw.flush().unwrap();
+
+            let mut dec = WsFrameDecoder::new(false, 65536, 65536);
+            dec.feed(&buf[head_end..]);
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                if let Some(fr) = dec.next_frame().unwrap() {
+                    got.push(fr);
+                } else {
+                    let n = raw.read(&mut tmp).unwrap();
+                    assert!(n > 0);
+                    dec.feed(&tmp[..n]);
+                }
+            }
+            assert_eq!(got[0], WsDecodedFrame::Pong(b"hb".to_vec()));
+            assert_eq!(got[1], WsDecodedFrame::Text("echo:frag-done".to_string()));
+
+            let f_close = encode_ws_close_frame(Some(1000), "bye", Some([13, 14, 15, 16]));
+            raw.write_all(&f_close).unwrap();
+            raw.flush().unwrap();
+            loop {
+                if let Some(fr) = dec.next_frame().unwrap() {
+                    assert!(matches!(fr, WsDecodedFrame::Close(Some(1000), _)), "got {:?}", fr);
+                    break;
+                }
+                let n = raw.read(&mut tmp).unwrap();
+                assert!(n > 0, "expected Close echo before EOF");
+                dec.feed(&tmp[..n]);
+            }
+        }
+
+        // 3. Guard rejection (401)
+        let (st_401, _, _) = raw_exchange(
+            addr,
+            "GET /guarded HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://allowed.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        assert!(st_401.starts_with("HTTP/1.1 401"), "{st_401}");
+
+        // 4. Plain GET without Upgrade -> 426 Upgrade Required
+        let (st_426, hdr_426, _) = raw_exchange(
+            addr,
+            "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(st_426.starts_with("HTTP/1.1 426"), "{st_426}");
+        assert_eq!(hdr_426.get("upgrade").map(String::as_str), Some("websocket"));
+
+        // 5. Origin mismatch -> 403 Forbidden
+        let (st_403, _, _) = raw_exchange(
+            addr,
+            "GET /echo HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://evil.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        assert!(st_403.starts_with("HTTP/1.1 403"), "{st_403}");
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+    }
+
+    #[test]
+    fn http_ws_reactor_churn_fd_leak_and_shutdown_loopback_e2e() {
+        use std::io::{Read as _, Write as _};
+        use crate::native::ws::{
+            OP_TEXT, encode_ws_close_frame, encode_ws_frame,
+        };
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as ws from "cdt.ws"
+            import * as chan from "cdt.chan"
+
+            export func setup(st: chan.Chan<String>) -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                r.ws("/ws", func(conn: ws.WsConn) -> Void {
+                    while true {
+                        switch conn.recv() {
+                            case ws.WsMessage(m):
+                                if m.is_text() {
+                                    conn.send_text("ok:{m.text}")
+                                }
+                            case Nil:
+                                st.try_send("ws_done")
+                                return
+                            case ws.WsError(_e):
+                                st.try_send("ws_err")
+                                return
+                        }
+                    }
+                })
+
+                r.get("/events", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<http.SseEvent>(4)
+                    ch.try_send(http.SseEvent("tick"))
+                    ch.close()
+                    return http.sse(ch)
+                })
+
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile ws churn test");
+        let setup_fid = module.func_id("setup").unwrap();
+        let st_id = crate::native::chan::open_channel(64);
+        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
+        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let open_ws = || -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                addr
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if crate::native::http::find_crlf_crlf(&buf).is_some() {
+                    assert!(std::str::from_utf8(&buf).unwrap().starts_with("HTTP/1.1 101"));
+                    break;
+                }
+            }
+            s
+        };
+
+        // 1. Rapid churn: 20 WS connections (alternating clean close vs abrupt drop) + SSE calls
+        for i in 0..20usize {
+            let mut ws = open_ws();
+            let f = encode_ws_frame(OP_TEXT, format!("c{}", i).as_bytes(), Some([1, 2, 3, 4]));
+            ws.write_all(&f).unwrap();
+            if i % 2 == 0 {
+                let c = encode_ws_close_frame(Some(1000), "", Some([5, 6, 7, 8]));
+                let _ = ws.write_all(&c);
+                let _ = ws.flush();
+            }
+            drop(ws);
+
+            if i % 5 == 0 {
+                let mut sse = TcpStream::connect(addr).unwrap();
+                sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                sse.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                sse.flush().unwrap();
+                let mut r = std::io::BufReader::new(sse);
+                let (st, _) = read_chunked_head_and_first(&mut r);
+                assert!(st.starts_with("HTTP/1.1 200"), "{st}");
+                let chunk = read_next_http_chunk(&mut r).unwrap();
+                assert_eq!(chunk, b"data: tick\n\n");
+            }
+        }
+
+        // Wait for all 20 churned handlers to report exit
+        for i in 0..20 {
+            let ev = st_chan
+                .recv_timeout(3_000)
+                .unwrap_or_else(|| panic!("timed out waiting for churned handler {}", i));
+            let s = ev.format_obj();
+            assert!(s == "ws_done" || s == "ws_err", "{s}");
+        }
+
+        // 2. Leave 2 idle WS connections open and trigger clean server shutdown
+        let mut idle1 = open_ws();
+        let mut idle2 = open_ws();
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+
+        for _ in 0..2 {
+            let ev = st_chan
+                .recv_timeout(3_000)
+                .expect("idle WS handler must exit on server shutdown");
+            let s = ev.format_obj();
+            assert!(s == "ws_done" || s == "ws_err", "{s}");
+        }
+
+        // Idle sockets observe Close or EOF promptly without hanging
+        let mut drain = [0u8; 256];
+        let _ = idle1.read(&mut drain);
+        let _ = idle2.read(&mut drain);
+
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
     }
 }

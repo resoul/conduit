@@ -108,8 +108,9 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         name: "cdt.http",
         fns: &[
             "text", "html", "json", "ok_json", "status_json", "redirect", "no_content", "response",
-            "response_with", "cookie", "router", "build", "serve", "client", "get", "post",
-            "get_json", "post_json", "request", "request_timeout", "get_bytes", "request_bytes",
+            "response_with", "sse", "stream", "cookie", "router", "build", "serve", "client", "get",
+            "post", "get_json", "post_json", "request", "request_timeout", "get_bytes",
+            "request_bytes",
         ],
         types: &[
             "HttpError",
@@ -121,6 +122,7 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
             "Cookie",
             "UploadedFile",
             "MultipartForm",
+            "SseEvent",
         ],
     },
     NativeModuleSpec {
@@ -179,6 +181,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         name: "cdt.metrics",
         fns: &["counter", "gauge", "histogram", "render", "reset"],
         types: &["Counter", "Gauge", "Histogram", "MetricsError"],
+    },
+    NativeModuleSpec {
+        name: "cdt.ws",
+        fns: &["connect"],
+        types: &["WsConn", "WsMessage", "WsError"],
     },
 ];
 
@@ -430,6 +437,7 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
             "cdt.app" => name == "AppError",
             "cdt.regex" => name == "RegexError",
             "cdt.metrics" => name == "MetricsError",
+            "cdt.ws" => name == "WsError",
             _ => false,
         },
         Type::Custom(TypeId {
@@ -583,6 +591,10 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
             Type::List(Box::new(Type::Custom(TypeId::native("cdt.http", "UploadedFile")))),
             1,
         )),
+        ("cdt.http", "SseEvent", "event") => Ok((Type::Optional(Box::new(Type::String)), 0)),
+        ("cdt.http", "SseEvent", "id") => Ok((Type::Optional(Box::new(Type::String)), 1)),
+        ("cdt.http", "SseEvent", "data") => Ok((Type::String, 2)),
+        ("cdt.http", "SseEvent", "retry") => Ok((Type::Optional(Box::new(Type::Int)), 3)),
         ("cdt.db", "DbError", "kind") => Ok((Type::String, 0)),
         ("cdt.db", "DbError", "message") => Ok((Type::String, 1)),
         ("cdt.db", "DbError", "code") => Ok((Type::String, 2)),
@@ -607,6 +619,11 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
         ("cdt.regex", "RegexError", "message") => Ok((Type::String, 1)),
         ("cdt.metrics", "MetricsError", "kind") => Ok((Type::String, 0)),
         ("cdt.metrics", "MetricsError", "message") => Ok((Type::String, 1)),
+        ("cdt.ws", "WsError", "kind") => Ok((Type::String, 0)),
+        ("cdt.ws", "WsError", "message") => Ok((Type::String, 1)),
+        ("cdt.ws", "WsMessage", "kind") => Ok((Type::String, 0)),
+        ("cdt.ws", "WsMessage", "text") => Ok((Type::String, 1)),
+        ("cdt.ws", "WsMessage", "data") => Ok((Type::Bytes, 2)),
         _ => Err(format!("Type '{}' has no field '{}'", tid, field)),
     }
 }
@@ -1093,6 +1110,12 @@ impl<'a> Checker<'a> {
                     return Err(format!("Method '.{}()' does not accept type arguments", method));
                 }
                 self.check_metrics_method(&tid.name, method, args)
+            }
+            (ModuleId::Native(ref m), _, _) if m == "cdt.ws" => {
+                if !type_args.is_empty() {
+                    return Err(format!("Method '.{}()' does not accept type arguments", method));
+                }
+                self.check_ws_method(&tid.name, method, args)
             }
             (ModuleId::Native(ref m), "Timestamp", "unix_seconds" | "unix_milliseconds")
                 if m == "cdt.time" =>

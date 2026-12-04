@@ -285,7 +285,7 @@
     "http-routes": {
       "patterns": [
         {
-          "match": "^\\s*(get|post|put|patch|delete|head|options|any)\\b(?=\\s+\")",
+          "match": "^\\s*(get|post|put|patch|delete|head|options|any|ws)\\b(?=\\s+\")",
           "captures": {
             "1": { "name": "keyword.other.http-method.conduit" }
           }
