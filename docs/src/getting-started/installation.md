@@ -95,7 +95,7 @@ Conduit v0.4.1
 
 ## Verifying Release Provenance
 
-Release archives in `v0.3.9+` are published with Sigstore / GitHub Actions build provenance attestations. Using GitHub CLI (`gh`):
+Release archives in `v0.4.1+` are published with Sigstore / GitHub Actions build provenance attestations. Using GitHub CLI (`gh`):
 
 ```bash
 gh attestation verify conduit-<target>.tar.gz --repo resoul/conduit
