@@ -250,6 +250,10 @@ pub(crate) fn substitute_type_partial(
     match ty {
         Type::TypeParam(n) => subst.get(n).cloned().unwrap_or(Type::Any),
         Type::List(t) => Type::List(Box::new(substitute_type_partial(t, subst, checked))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(substitute_type_partial(k, subst, checked)),
+            Box::new(substitute_type_partial(v, subst, checked)),
+        ),
         Type::Optional(t) => Type::Optional(Box::new(substitute_type_partial(t, subst, checked))),
         Type::Tuple(ts) => Type::Tuple(
             ts.iter()
@@ -496,6 +500,12 @@ fn subst_expr(expr: &mut Expr, subst: &HashMap<String, TypeExpr>) {
         ExprKind::List(es) | ExprKind::Tuple(es) => {
             for e in es {
                 subst_expr(e, subst);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                subst_expr(k, subst);
+                subst_expr(v, subst);
             }
         }
         ExprKind::Call { callee, type_args, args, named_args } => {

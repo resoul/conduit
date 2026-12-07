@@ -72,6 +72,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
     },
     List(Vec<Expr>),
+    MapLit(Vec<(Expr, Expr)>),
     Tuple(Vec<Expr>),
     Try(Box<Expr>),
     Call {

@@ -902,20 +902,34 @@ impl<'a> Checker<'a> {
                 }
             }
             StmtKind::Assign { target, value } => {
-                if matches!(target.kind, ExprKind::Index { .. }) {
-                    return Err("Index assignment is not supported".to_string());
-                }
-                if let ExprKind::Ident(name) = &target.kind {
-                    if self.lookup(name).is_none()
-                        && self.checked.consts.contains_key(name)
-                    {
-                        return Err(format!("Cannot assign to constant '{}'", name));
+                match &target.kind {
+                    ExprKind::Index { .. } => {
+                        return Err("Index assignment is not supported".to_string());
                     }
-                    if self.lookup_mutability(name) == Some(false) {
-                        return Err(format!(
-                            "Cannot assign to immutable variable '{}' (declare with 'var' to allow reassignment)",
-                            name
-                        ));
+                    ExprKind::Member { .. } => {
+                        return Err(
+                            "Field assignment is not supported (structs are immutable values; use record spread)"
+                                .to_string(),
+                        );
+                    }
+                    ExprKind::Ident(name) => {
+                        if self.lookup(name).is_none()
+                            && self.checked.consts.contains_key(name)
+                        {
+                            return Err(format!("Cannot assign to constant '{}'", name));
+                        }
+                        if self.lookup_mutability(name) == Some(false) {
+                            return Err(format!(
+                                "Cannot assign to immutable variable '{}' (declare with 'var' to allow reassignment)",
+                                name
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "Invalid assignment target: only mutable 'var' variables can be assigned"
+                                .to_string(),
+                        );
                     }
                 }
                 self.check_expr(target, None)?;
@@ -1301,6 +1315,64 @@ impl<'a> Checker<'a> {
                     Type::List(Box::new(list_elem_ty))
                 }
             }
+            ExprKind::MapLit(entries) => {
+                let exp_kv = expected_map_type(expected);
+                if entries.is_empty() {
+                    if let Some((k, v)) = exp_kv {
+                        if *k != Type::Any {
+                            crate::frontend::check_native::validate_map_key_type(k)?;
+                        }
+                        Type::Map(Box::new(k.clone()), Box::new(v.clone()))
+                    } else {
+                        return Err(
+                            "Cannot infer type of empty map literal '[:]'; add a type annotation or use [K: V]() / Map<K, V>()"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    let (exp_k, exp_v) = match exp_kv {
+                        Some((k, v)) => (
+                            if *k != Type::Any { Some(k) } else { None },
+                            if *v != Type::Any { Some(v) } else { None },
+                        ),
+                        None => (None, None),
+                    };
+                    self.check_expr(&mut entries[0].0, exp_k)?;
+                    let key_ty = if let Some(ek) = exp_k
+                        && entries[0].0.ty.is_assignable_to(ek)
+                    {
+                        ek.clone()
+                    } else {
+                        entries[0].0.ty.clone()
+                    };
+                    crate::frontend::check_native::validate_map_key_type(&key_ty)?;
+                    self.check_expr(&mut entries[0].1, exp_v)?;
+                    let val_ty = if let Some(ev) = exp_v
+                        && entries[0].1.ty.is_assignable_to(ev)
+                    {
+                        ev.clone()
+                    } else {
+                        entries[0].1.ty.clone()
+                    };
+                    for (k, v) in entries.iter_mut().skip(1) {
+                        self.check_expr(k, Some(&key_ty))?;
+                        if !k.ty.is_assignable_to(&key_ty) {
+                            return Err(format!(
+                                "Map literal key type mismatch: expected {}, got {}",
+                                key_ty, k.ty
+                            ));
+                        }
+                        self.check_expr(v, Some(&val_ty))?;
+                        if !v.ty.is_assignable_to(&val_ty) {
+                            return Err(format!(
+                                "Map literal value type mismatch: expected {}, got {}",
+                                val_ty, v.ty
+                            ));
+                        }
+                    }
+                    Type::Map(Box::new(key_ty), Box::new(val_ty))
+                }
+            }
             ExprKind::Tuple(elems) => {
                 let mut tys = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -1547,6 +1619,29 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(Type::Custom(TypeId { module: ModuleId::Builtin, name: name.to_string() }))
+    }
+}
+
+fn expected_map_type(expected: Option<&Type>) -> Option<(&Type, &Type)> {
+    match expected? {
+        Type::Map(k, v) => Some((k.as_ref(), v.as_ref())),
+        Type::Optional(inner) => match inner.as_ref() {
+            Type::Map(k, v) => Some((k.as_ref(), v.as_ref())),
+            _ => None,
+        },
+        Type::Union(variants) => {
+            let mut found: Option<(&Type, &Type)> = None;
+            for v in variants {
+                if let Type::Map(k, val) = v {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((k.as_ref(), val.as_ref()));
+                }
+            }
+            found
+        }
+        _ => None,
     }
 }
 

@@ -93,6 +93,22 @@ impl Parser {
         }
     }
 
+    pub(super) fn expect_member_ident(&mut self) -> Result<(String, Span), ParserError> {
+        let tok = self.peek().clone();
+        if let TokenKind::Ident(name) = tok.kind {
+            self.bump();
+            return Ok((name, tok.span));
+        }
+        if let Some(kw) = tok.kind.keyword_str() {
+            self.bump();
+            return Ok((kw.to_string(), tok.span));
+        }
+        Err(ParserError {
+            message: format!("Expected identifier, got '{:?}'", tok.kind),
+            span: tok.span,
+        })
+    }
+
     pub fn parse_program(&mut self) -> Result<Program, ParserError> {
         let mut items = Vec::new();
         while !self.check(&TokenKind::Eof) {
@@ -771,7 +787,7 @@ impl Parser {
         let ann_span = self.tokens[self.cursor - 1].span;
         let (target_first, _) = self.expect_ident()?;
         let target = if self.match_token(&TokenKind::Dot) {
-            format!("{}.{}", target_first, self.expect_ident()?.0)
+            format!("{}.{}", target_first, self.expect_member_ident()?.0)
         } else {
             target_first
         };

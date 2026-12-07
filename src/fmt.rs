@@ -193,4 +193,13 @@ mod tests {
         let expected = "enum Role {\n    Admin,\n    User,\n}\n\nfunc f(r: Role)->Int{\n    switch r {\n        case Role.Admin:\n            return 1\n        case _:\n            return 0\n    }\n}\n";
         assert_eq!(format_source(raw), expected);
     }
+
+    #[test]
+    fn formats_ergonomics_041_syntax() {
+        let raw = "import * as log from \"cdt.log\"\n\nfunc run() -> Map<String, Int> {\nvar x = 1\nx += 2\nvar m: Map<String, Int> = [:]\nlog.error(\"bad\")\nreturn [\"a\": 1, \"b\": x]\n}\n";
+        let expected = "import * as log from \"cdt.log\"\n\nfunc run() -> Map<String, Int> {\n    var x = 1\n    x += 2\n    var m: Map<String, Int> = [:]\n    log.error(\"bad\")\n    return [\"a\": 1, \"b\": x]\n}\n";
+        let once = format_source(raw);
+        assert_eq!(once, expected);
+        assert_eq!(format_source(&once), expected);
+    }
 }

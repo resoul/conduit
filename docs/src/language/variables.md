@@ -25,13 +25,22 @@ Use the `var` keyword when a variable needs to be reassigned (with an optional t
 var count: Int = 10
 var score = 0
 score = score + 5
-score = score * 2
+score += 3
+score *= 2
 ```
+
+### Compound Assignment (`+=`, `-=`, `*=`, `/=`, `%=`)
+
+Mutable `var` bindings support compound assignment operators:
+
+* Numeric `Int` and `Float`: `+=`, `-=`, `*=`, `/=`, `%=` (`Int` and `Float` remain strictly typed—no implicit mixing).
+* `String`: `+=` appends another `String`.
+* Bindings declared with `:=`, `const`, function/closure parameters, struct fields, and index expressions cannot be mutated.
 
 ### Summary of Reassignment Rules
 
-* Bindings introduced with `:=` cannot be reassigned with `=`.
-* Bindings introduced with `var` can be reassigned with `=`.
+* Bindings introduced with `:=` cannot be reassigned with `=` or compound operators (`+=`, ...).
+* Bindings introduced with `var` can be reassigned with `=` and compound operators.
 
 ---
 
@@ -46,6 +55,7 @@ func main() -> Void {
     print(version)
     print(count)
     count = count + 5
+    count += 5
     print(count)
 }
 ```
@@ -62,7 +72,7 @@ Output:
 Conduit
 2
 10
-15
+20
 ```
 
 ---

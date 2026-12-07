@@ -1114,6 +1114,12 @@ fn collect_free_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Ha
                 collect_free_expr(e, bound, out);
             }
         }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_free_expr(k, bound, out);
+                collect_free_expr(v, bound, out);
+            }
+        }
         ExprKind::Call { callee, args, named_args, .. } => {
             collect_free_expr(callee, bound, out);
             for a in args {

@@ -7,6 +7,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
+### Added
+
+* **Contextual Keywords After `.` and `?.`**:
+  * Added `TokenKind::keyword_str` (`src/frontend/lexer.rs`) and `Parser::expect_member_ident` (`src/frontend/parser.rs`, `src/frontend/parser_expr.rs`, `src/frontend/parser_stmt.rs`) so keyword tokens (`error`, `type`, `default`, `in`, `as`, `case`, `return`, etc.) are accepted cleanly as member, method, enum-variant, annotation-subtarget, and qualified-pattern names after `.` and `?.` (enabling `log.error(...)` directly; showcased in `examples/realtime_chat/main.cdt` and verified in LSP hover/diagnostics).
+* **Compound Assignment Operators (`+=`, `-=`, `*=`, `/=`, `%=`)**:
+  * Lexed `PlusEq`, `MinusEq`, `StarEq`, `SlashEq`, `PercentEq` (`src/frontend/lexer.rs`) and desugared them in `src/frontend/parser_stmt.rs` to `target = target <op> rhs`, preserving `var` mutability enforcement, strict `Int`/`Float` typing, `String += String` concatenation, and existing in-place loop optimizations (`AddIntImm`/`SubIntImm`, `ForRangeStep`) with zero new VM opcodes.
+  * Added explicit compile-time diagnostics in `src/frontend/check.rs` for non-assignable targets (`Field assignment is not supported...`, `Invalid assignment target...`) alongside `Index assignment is not supported`, and updated `editors/textmate/conduit.tmLanguage.json` operator scopes.
+* **`Map` Literals (`["k": v]` and `[:]`)**:
+  * Added `ExprKind::MapLit` (`src/frontend/ast.rs`) and unambiguous parsing for empty `[:]` and populated `["k": v, ...]` map literals (with optional trailing comma) in `src/frontend/parser_expr.rs`, preserving `[T]()`, `[K: V]()`, `[]`, list literals, and indexing.
+  * Added bidirectional contextual type inference in `src/frontend/check.rs` (`Map<K, V>`, `Map<K, V>?`, single-`Map` error unions) and generic call argument inference in `src/frontend/monomorph.rs` / `src/frontend/monomorph_subst.rs`.
+  * Lowered directly to `Op::NewMap` + `Op::MapSetIntInt` / `EXT_MAP_SET` in `src/ir/lower_expr.rs` with zero new VM opcodes or intermediate pair lists.
+
+### Documentation
+
+* Updated `docs/src/language/variables.md`, `docs/src/language/collections.md`, `docs/src/getting-started/installation.md`, `ROADMAP.md`, and bumped crate/extension version to `0.4.1`.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added

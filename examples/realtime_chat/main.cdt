@@ -95,7 +95,7 @@ func main() -> Void {
     log.info("Starting realtime_chat server on http://127.0.0.1:8080")
     switch r.serve("127.0.0.1:8080") {
         case http.HttpError(e):
-            log.warn("Server failed: {e.message}")
+            log.error("Server failed: {e.message}")
         case _:
             log.info("Server stopped")
     }

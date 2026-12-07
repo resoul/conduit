@@ -651,3 +651,200 @@ func test_empty_and_var() -> String {
     assert!(check_source("func f() -> Void {\n for i in 3 { i = 1 }\n}").is_err());
     assert!(check_source("func f() { xs := [Void]() }").is_err());
 }
+
+#[test]
+fn contextual_keywords_after_dot_and_optional_member() {
+    let src = r#"
+import * as log from "cdt.log"
+
+func run() -> String {
+    log.error("failure logged")
+    return "ok"
+}
+"#;
+    let m = compile_source(src).expect("log.error and contextual keywords should compile");
+    let mut vm = Vm::new();
+    let res = vm
+        .call_obj(&m, m.func_id("run").unwrap(), &[], &[])
+        .unwrap();
+    match res {
+        Obj::Str(s) => assert_eq!(s.as_str(), "ok"),
+        other => panic!("expected String, got {:?}", other),
+    }
+
+    let tokens = crate::frontend::lexer::Lexer::new(
+        "func p() -> Void {\n  a.error()\n  b?.type\n  c.func\n  d.in\n  e.as\n  f.case\n  g.return\n}\n",
+    )
+    .tokenize_all()
+    .unwrap();
+    let parsed = crate::frontend::parser::Parser::new(tokens)
+        .parse_program()
+        .expect("contextual keywords after . and ?. should parse");
+    assert_eq!(parsed.items.len(), 1);
+}
+
+#[test]
+fn compound_assignments_and_strict_diagnostics() {
+    let src = r#"
+func run_ints() -> Int {
+    var total = 10
+    total += 5
+    total -= 3
+    total *= 4
+    total /= 6
+    total %= 5
+    var i = 0
+    while i < 4 {
+        total += i
+        i += 1
+    }
+    return total
+}
+
+func run_floats() -> Float {
+    var f = 2.0
+    f += 1.5
+    f -= 0.5
+    f *= 3.0
+    f /= 2.0
+    return f
+}
+
+func run_strings() -> String {
+    var s = "hello"
+    s += " "
+    s += "world"
+    return s
+}
+"#;
+    let m = compile_source(src).expect("compound assignments should compile");
+    let mut vm = Vm::new();
+
+    // (((10+5)-3)*4)/6 % 5 = 3, then + (0+1+2+3) = 9
+    let i_res = vm
+        .call_scalar(&m, m.func_id("run_ints").unwrap(), &[], &[])
+        .unwrap();
+    assert_eq!(i_res as i64, 9);
+
+    let f_bits = vm
+        .call_scalar(&m, m.func_id("run_floats").unwrap(), &[], &[])
+        .unwrap();
+    assert!((f64::from_bits(f_bits) - 4.5).abs() < 1e-12);
+
+    let s_res = vm
+        .call_obj(&m, m.func_id("run_strings").unwrap(), &[], &[])
+        .unwrap();
+    match s_res {
+        Obj::Str(s) => assert_eq!(s.as_str(), "hello world"),
+        other => panic!("expected String, got {:?}", other),
+    }
+
+    // Strict rejections
+    assert!(check_source("func f() { x := 1\n x += 1 }").is_err());
+    assert!(check_source("const C = 1\n func f() { C += 1 }").is_err());
+    assert!(check_source("func f() { var x = 1\n x += 1.5 }").is_err());
+    assert!(check_source("func f() { var s = \"a\"\n s -= \"a\" }").is_err());
+
+    let idx_err = check_source("func f() { xs := [1, 2]\n xs[0] += 1 }")
+        .expect_err("index compound assign must fail");
+    assert!(idx_err.contains("Index assignment"), "got: {idx_err}");
+
+    let fld_err = check_source("struct P { x: Int }\n func f() { p := P(1)\n p.x += 1 }")
+        .expect_err("field compound assign must fail");
+    assert!(fld_err.contains("Field assignment"), "got: {fld_err}");
+}
+
+#[test]
+fn map_literals_typing_execution_and_bundle_roundtrip() {
+    let src = r#"
+import * as log from "cdt.log"
+
+error DemoError { message: String }
+
+func accept_map(m: Map<String, Int>) -> Int {
+    return m.len()
+}
+
+func return_empty() -> Map<String, Int> {
+    return [:]
+}
+
+func return_union(flag: Bool) -> Map<String, Int> | DemoError {
+    if !flag {
+        return DemoError("nope")
+    }
+    return [:]
+}
+
+func match_union(r: Map<String, Int> | DemoError) -> Int {
+    switch r {
+        case DemoError(_): return -1
+        case _: return 0
+    }
+    return -1
+}
+
+func put_entry<K, V>(m: Map<K, V>, k: K, v: V) -> Map<K, V> {
+    m.set(k, v)
+    return m
+}
+
+func test_map_literals() -> String {
+    scores := ["alice": 10, "bob": 20, "alice": 30,]
+    by_id := [1: "one", 2: "two"]
+    flags := [true: 11, false: 22]
+    ii := [1: 100, 2: 200]
+    var empty_typed: Map<String, Int?> = [:]
+    var with_nil: [String: Int?] = ["a": 1, "b": nil]
+    var opt_empty: Map<String, Int>? = [:]
+    arg_len := accept_map([:])
+    ret_len := return_empty().len()
+    gen := put_entry([:], "k", 99)
+
+    var total = ii.get(1) ?? 0
+    total += scores.get("alice") ?? 0
+    total += gen.get("k") ?? 0
+    has_nil := (with_nil.get("b") ?? 0)
+    log.info("checked")
+
+    keys := scores.keys().join(",")
+    by_id_len := by_id.len()
+    flags_len := flags.len()
+    empty_len := empty_typed.len()
+    opt_non_nil := opt_empty != nil
+    u_len := match_union(return_union(true))
+    return "{keys}:{total}:{by_id_len}:{flags_len}:{empty_len}:{arg_len}:{ret_len}:{has_nil}:{opt_non_nil}:{u_len}"
+}
+"#;
+    let m = compile_source(src).expect("map literals program should compile");
+    let fid = m.func_id("test_map_literals").unwrap();
+    let mut vm = Vm::new();
+    let res = vm.call_obj(&m, fid, &[], &[]).unwrap();
+    match res {
+        Obj::Str(s) => assert_eq!(s.as_str(), "alice,bob:229:2:2:0:0:0:0:true:0"),
+        other => panic!("expected String, got {:?}", other),
+    }
+
+    // Verify .cdtb bundle roundtrip
+    let bytes = crate::ir::bundle::encode_bundle(&m, fid, 0).expect("bundle encode");
+    let (loaded, loaded_fid, _) =
+        crate::ir::bundle::decode_bundle(&bytes).expect("bundle decode");
+    let mut vm2 = Vm::new();
+    let res2 = vm2.call_obj(&loaded, loaded_fid, &[], &[]).unwrap();
+    match res2 {
+        Obj::Str(s) => assert_eq!(s.as_str(), "alice,bob:229:2:2:0:0:0:0:true:0"),
+        other => panic!("expected String after bundle roundtrip, got {:?}", other),
+    }
+
+    // Reject unannotated empty map, invalid keys, and mismatched entries
+    assert!(check_source("func f() { m := [:] }").is_err());
+    assert!(check_source("func f() { m := [[1]: \"x\"] }").is_err());
+    assert!(check_source("func f() { m := [\"a\": 1, \"b\": \"two\"] }").is_err());
+    assert!(check_source("func f() { m := [\"a\": 1, 2: 3] }").is_err());
+
+    // Non-regression for lists & typed constructors
+    compile_source(
+        "func ok() -> Int { a := [Int]()\n b := [String: Int]()\n c := [1, 2,]\n return a.len() + b.len() + c.len() }",
+    )
+    .expect("typed constructors and trailing comma lists must keep working");
+}

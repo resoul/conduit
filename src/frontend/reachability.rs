@@ -334,6 +334,12 @@ fn collect_expr_refs(
                 collect_expr_refs(e, checked, struct_fields, scopes, out);
             }
         }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_refs(k, checked, struct_fields, scopes, out);
+                collect_expr_refs(v, checked, struct_fields, scopes, out);
+            }
+        }
         ExprKind::Call {
             callee,
             args,
@@ -627,6 +633,12 @@ fn expand_expr_aliases(
         ExprKind::List(es) | ExprKind::Tuple(es) => {
             for e in es {
                 expand_expr_aliases(e, aliases)?;
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                expand_expr_aliases(k, aliases)?;
+                expand_expr_aliases(v, aliases)?;
             }
         }
         ExprKind::Call {

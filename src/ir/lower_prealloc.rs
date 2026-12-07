@@ -252,6 +252,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.collect_loop_consts_expr(e);
                 }
             }
+            ExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.collect_loop_consts_expr(k);
+                    self.collect_loop_consts_expr(v);
+                }
+            }
             ExprKind::Call { callee, args, named_args, .. } => {
                 self.collect_loop_consts_expr(callee);
                 for a in args {

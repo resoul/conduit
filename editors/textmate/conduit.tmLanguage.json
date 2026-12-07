@@ -444,7 +444,7 @@
         },
         {
           "name": "keyword.operator.assignment.conduit",
-          "match": "(:=|=)"
+          "match": "(:=|\\+=|-=|\\*=|/=|%=|=)"
         },
         {
           "name": "keyword.operator.comparison.conduit",

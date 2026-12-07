@@ -58,6 +58,25 @@ impl Parser {
                 if self.match_token(&TokenKind::Assign) {
                     let value = self.parse_expr()?;
                     Ok(Stmt::new(StmtKind::Assign { target: expr, value }, span))
+                } else if let Some(op) = match self.peek().kind {
+                    TokenKind::PlusEq => Some(BinaryOp::Add),
+                    TokenKind::MinusEq => Some(BinaryOp::Sub),
+                    TokenKind::StarEq => Some(BinaryOp::Mul),
+                    TokenKind::SlashEq => Some(BinaryOp::Div),
+                    TokenKind::PercentEq => Some(BinaryOp::Mod),
+                    _ => None,
+                } {
+                    self.bump();
+                    let rhs = self.parse_expr()?;
+                    let value = Expr::new(
+                        ExprKind::Binary {
+                            op,
+                            left: Box::new(expr.clone()),
+                            right: Box::new(rhs),
+                        },
+                        span,
+                    );
+                    Ok(Stmt::new(StmtKind::Assign { target: expr, value }, span))
                 } else {
                     Ok(Stmt::new(StmtKind::Expr(expr), span))
                 }
@@ -262,7 +281,7 @@ impl Parser {
                 let mut full_name = name;
                 while self.match_token(&TokenKind::Dot) {
                     full_name.push('.');
-                    full_name.push_str(&self.expect_ident()?.0);
+                    full_name.push_str(&self.expect_member_ident()?.0);
                 }
                 if self.check(&TokenKind::Lt) {
                     let args = self.parse_type_arg_list()?;

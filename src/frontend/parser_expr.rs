@@ -291,7 +291,7 @@ impl Parser {
                 );
             } else if self.match_token(&TokenKind::Dot) {
                 let span = expr.span;
-                let (field, _) = self.expect_ident()?;
+                let (field, _) = self.expect_member_ident()?;
                 expr = Expr::new(
                     ExprKind::Member {
                         target: Box::new(expr),
@@ -301,7 +301,7 @@ impl Parser {
                 );
             } else if self.match_token(&TokenKind::QuestionDot) {
                 let span = expr.span;
-                let (field, _) = self.expect_ident()?;
+                let (field, _) = self.expect_member_ident()?;
                 expr = Expr::new(
                     ExprKind::OptionalMember {
                         target: Box::new(expr),
@@ -433,6 +433,13 @@ impl Parser {
             TokenKind::LBracket => {
                 let saved_cursor = self.cursor;
                 let span = self.bump().span;
+                if self.check(&TokenKind::Colon)
+                    && self.peek_ahead(1).kind == TokenKind::RBracket
+                {
+                    self.bump();
+                    self.bump();
+                    return Ok(Expr::new(ExprKind::MapLit(Vec::new()), span));
+                }
                 if let Ok(first_ty) = self.parse_type_expr() {
                     if self.match_token(&TokenKind::Colon)
                         && let Ok(v_ty) = self.parse_type_expr()
@@ -471,15 +478,35 @@ impl Parser {
                     }
                 }
                 self.cursor = saved_cursor + 1;
-                let mut elements = Vec::new();
-                while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
-                    elements.push(self.parse_expr()?);
-                    if !self.match_token(&TokenKind::Comma) {
-                        break;
-                    }
+                if self.match_token(&TokenKind::RBracket) {
+                    return Ok(Expr::new(ExprKind::List(Vec::new()), span));
                 }
-                self.expect(&TokenKind::RBracket)?;
-                Ok(Expr::new(ExprKind::List(elements), span))
+                let first = self.parse_expr()?;
+                if self.match_token(&TokenKind::Colon) {
+                    let first_val = self.parse_expr()?;
+                    let mut entries = vec![(first, first_val)];
+                    while self.match_token(&TokenKind::Comma) {
+                        if self.check(&TokenKind::RBracket) {
+                            break;
+                        }
+                        let key = self.parse_expr()?;
+                        self.expect(&TokenKind::Colon)?;
+                        let val = self.parse_expr()?;
+                        entries.push((key, val));
+                    }
+                    self.expect(&TokenKind::RBracket)?;
+                    Ok(Expr::new(ExprKind::MapLit(entries), span))
+                } else {
+                    let mut elements = vec![first];
+                    while self.match_token(&TokenKind::Comma) {
+                        if self.check(&TokenKind::RBracket) {
+                            break;
+                        }
+                        elements.push(self.parse_expr()?);
+                    }
+                    self.expect(&TokenKind::RBracket)?;
+                    Ok(Expr::new(ExprKind::List(elements), span))
+                }
             }
             TokenKind::LParen => {
                 if let Some(closure_expr) = self.try_parse_arrow_closure()? {

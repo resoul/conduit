@@ -70,15 +70,20 @@ A `Map<K, V>` stores key-value entries with **deterministic insertion order**. K
 
 ### Constructing Maps
 
-Create an empty map with `Map<K, V>()` or build one from `(key, value)` pairs with `Map.from`:
+Create maps using literal syntax (`[k: v, ...]` or typed empty `[:]`), `[K: V]()`, `Map<K, V>()`, or `Map.from`:
 
 ```conduit
-var scores = Map<String, Int>()
-scores.set("alice", 10)
-scores.set("bob", 20)
+scores := ["alice": 10, "bob": 20]
+by_id := [1: "one", 2: "two"]
 
-by_id := Map.from([(1, "one"), (2, "two")])
-empty := Map<String, Int>()
+// Empty map literals use contextual type hints (variable, parameter, return type):
+var cache: Map<String, Int?> = [:]
+var counts: [String: Int] = [:]
+
+// Explicit empty constructor forms:
+var dynamic = Map<String, Int>()
+empty := [String: Int]()
+from_pairs := Map.from([(1, "one"), (2, "two")])
 ```
 
 ### Indexing (`map[key]`) & `KeyError`

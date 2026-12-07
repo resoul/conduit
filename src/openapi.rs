@@ -413,6 +413,12 @@ fn visit_expr_for_responses(
                 visit_expr_for_responses(e, checked, out);
             }
         }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                visit_expr_for_responses(k, checked, out);
+                visit_expr_for_responses(v, checked, out);
+            }
+        }
         ExprKind::Closure { body, .. } => visit_block_for_responses(body, checked, out),
         ExprKind::Int(_)
         | ExprKind::Float(_)

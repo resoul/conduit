@@ -990,4 +990,24 @@ mod tests {
         assert!(text.contains(r#""id":5,"result":{"changes":{"file:///tmp/test_lsp.cdt":[{"range":"#));
         assert!(text.contains(r#""newText":"sum2""#));
     }
+
+    #[test]
+    fn lsp_log_error_contextual_keyword_hover_and_no_diagnostics() {
+        let src = "import * as log from \"cdt.log\"\nfunc main() -> Void {\n    log.error(\"boom\")\n}\n";
+        let init = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        let open = frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/test_log_err.cdt","text":"{}"}}}}}}"#,
+            escape_json(src)
+        ));
+        let hover = frame(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/test_log_err.cdt"},"position":{"line":2,"character":10}}}"#,
+        );
+        let exit = frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+        let input = format!("{}{}{}{}", init, open, hover, exit);
+        let mut out = Vec::new();
+        run_server_loop(io::Cursor::new(input.as_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(r#""diagnostics":[]"#), "unexpected diag: {text}");
+        assert!(text.contains("func log.<level>(msg: String)"), "missing hover: {text}");
+    }
 }

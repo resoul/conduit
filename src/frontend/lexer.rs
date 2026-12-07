@@ -67,6 +67,11 @@ pub enum TokenKind {
     Or,
     Not,
     Assign,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     Plus,
     Minus,
     Star,
@@ -90,6 +95,40 @@ pub enum TokenKind {
     Comma,
 
     Eof,
+}
+
+impl TokenKind {
+    pub fn keyword_str(&self) -> Option<&'static str> {
+        match self {
+            TokenKind::KwFunc => Some("func"),
+            TokenKind::KwReturn => Some("return"),
+            TokenKind::KwIf => Some("if"),
+            TokenKind::KwElse => Some("else"),
+            TokenKind::KwFor => Some("for"),
+            TokenKind::KwWhile => Some("while"),
+            TokenKind::KwIn => Some("in"),
+            TokenKind::KwVar => Some("var"),
+            TokenKind::KwConst => Some("const"),
+            TokenKind::KwEnum => Some("enum"),
+            TokenKind::KwStruct => Some("struct"),
+            TokenKind::KwType => Some("type"),
+            TokenKind::KwTrue => Some("true"),
+            TokenKind::KwFalse => Some("false"),
+            TokenKind::KwNil => Some("nil"),
+            TokenKind::KwGuard => Some("guard"),
+            TokenKind::KwBreak => Some("break"),
+            TokenKind::KwContinue => Some("continue"),
+            TokenKind::KwDefer => Some("defer"),
+            TokenKind::KwSpawn => Some("spawn"),
+            TokenKind::KwError => Some("error"),
+            TokenKind::KwSwitch => Some("switch"),
+            TokenKind::KwCase => Some("case"),
+            TokenKind::KwExport => Some("export"),
+            TokenKind::KwImport => Some("import"),
+            TokenKind::KwAs => Some("as"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,10 +436,38 @@ impl<'a> Lexer<'a> {
                     TokenKind::Question
                 }
             }
-            '+' => TokenKind::Plus,
-            '*' => TokenKind::Star,
-            '/' => TokenKind::Slash,
-            '%' => TokenKind::Percent,
+            '+' => {
+                if self.peek_char() == Some('=') {
+                    self.bump_char();
+                    TokenKind::PlusEq
+                } else {
+                    TokenKind::Plus
+                }
+            }
+            '*' => {
+                if self.peek_char() == Some('=') {
+                    self.bump_char();
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '/' => {
+                if self.peek_char() == Some('=') {
+                    self.bump_char();
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            '%' => {
+                if self.peek_char() == Some('=') {
+                    self.bump_char();
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             '.' => {
                 if self.peek_char() == Some('.') {
                     self.bump_char();
@@ -421,6 +488,9 @@ impl<'a> Lexer<'a> {
                 if self.peek_char() == Some('>') {
                     self.bump_char();
                     TokenKind::Arrow
+                } else if self.peek_char() == Some('=') {
+                    self.bump_char();
+                    TokenKind::MinusEq
                 } else {
                     TokenKind::Minus
                 }

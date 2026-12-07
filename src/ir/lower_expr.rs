@@ -5,7 +5,7 @@ use crate::frontend::types::{ModuleId, Type};
 use crate::ir::lower::FnLowerer;
 use crate::ir::lower_loops::{as_i16_lit, as_neg_i16_lit};
 use crate::ir::lower_native::elem_tag_for;
-use crate::vm::opcode::{EXT_MAP_INDEX, Op};
+use crate::vm::opcode::{EXT_MAP_INDEX, EXT_MAP_SET, Op};
 
 fn empty_is_err_for_try(ty: &Type) -> bool {
     match ty {
@@ -412,6 +412,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(dst_obj)
             }
             ExprKind::List(elems) => self.lower_list_lit(elems, &expr.ty),
+            ExprKind::MapLit(entries) => self.lower_map_lit(entries, &expr.ty),
             ExprKind::Tuple(elems) => {
                 let mut vals = Vec::with_capacity(elems.len());
                 for el in elems {
@@ -903,5 +904,49 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             Ok(dst_obj)
         }
+    }
+
+    pub(crate) fn lower_map_lit(
+        &mut self,
+        entries: &[(Expr, Expr)],
+        map_ty: &Type,
+    ) -> Result<u16, String> {
+        let (k_ty, v_ty) = match map_ty {
+            Type::Map(k, v) => (k.as_ref(), v.as_ref()),
+            _ => return Err(format!("Expected Map type for map literal, got {}", map_ty)),
+        };
+        let dst_obj = self.alloc_temp_o();
+        self.ops.push(Op::NewMap { dst_obj });
+        for (k_expr, v_expr) in entries {
+            if *k_ty == Type::Int && *v_ty == Type::Int {
+                let key_s = self.lower_scalar(k_expr)?;
+                let val_s = self.lower_scalar(v_expr)?;
+                self.ops.push(Op::MapSetIntInt {
+                    map_obj: dst_obj,
+                    key_s,
+                    val_s,
+                });
+            } else {
+                let key_reg = if k_ty.is_scalar() {
+                    self.lower_scalar(k_expr)?
+                } else {
+                    self.lower_obj(k_expr)?
+                };
+                let val_reg = if v_ty.is_scalar() {
+                    self.lower_scalar(v_expr)?
+                } else {
+                    self.lower_obj(v_expr)?
+                };
+                let aux = (elem_tag_for(k_ty) << 4) | elem_tag_for(v_ty);
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_MAP_SET,
+                    aux,
+                    a: dst_obj,
+                    b: key_reg,
+                    c: val_reg,
+                });
+            }
+        }
+        Ok(dst_obj)
     }
 }

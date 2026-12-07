@@ -400,7 +400,9 @@ pub(crate) fn check_generic_func_call(
     let mut concrete_params = Vec::with_capacity(tmpl.params.len());
     for (arg, ppat) in args.iter_mut().zip(tmpl.params.iter()) {
         let cty = substitute_type(ppat, &inferred, tc.checked)?;
-        if matches!(&arg.kind, ExprKind::List(es) if es.is_empty()) {
+        if matches!(&arg.kind, ExprKind::List(es) if es.is_empty())
+            || matches!(&arg.kind, ExprKind::MapLit(entries) if entries.is_empty())
+        {
             arg.ty = cty.clone();
         }
         if !arg.ty.is_assignable_to(&cty) {

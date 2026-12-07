@@ -818,6 +818,12 @@ fn rewrite_expr(
                 rewrite_expr(e, env, scopes)?;
             }
         }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                rewrite_expr(k, env, scopes)?;
+                rewrite_expr(v, env, scopes)?;
+            }
+        }
         ExprKind::Call {
             callee,
             type_args,
