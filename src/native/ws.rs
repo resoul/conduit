@@ -1945,7 +1945,7 @@ pub fn drive_ws_connection_blocking(
     let mut close_sent = false;
     let mut rx_buf = [0u8; 16 * 1024];
 
-    loop {
+    'outer: loop {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
@@ -1992,8 +1992,7 @@ pub fn drive_ws_connection_blocking(
                             Ok(Some(WsDecodedFrame::Ping(p))) => {
                                 let pong = encode_ws_frame(OP_PONG, &p, None);
                                 if stream.write_all(&pong).is_err() || stream.flush().is_err() {
-                                    queues.mark_closed();
-                                    return;
+                                    break 'outer;
                                 }
                             }
                             Ok(Some(WsDecodedFrame::Pong(_))) => {}
@@ -2008,8 +2007,7 @@ pub fn drive_ws_connection_blocking(
                                     let _ = stream.flush();
                                 }
                                 queues.mark_peer_closed();
-                                queues.mark_closed();
-                                return;
+                                break 'outer;
                             }
                             Ok(None) => break,
                             Err(proto) => {
@@ -2026,8 +2024,7 @@ pub fn drive_ws_connection_blocking(
                                     "protocol_error",
                                     proto.message,
                                 )));
-                                queues.mark_closed();
-                                return;
+                                break 'outer;
                             }
                         }
                     }
@@ -2043,6 +2040,7 @@ pub fn drive_ws_connection_blocking(
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     queues.mark_closed();
 }
 

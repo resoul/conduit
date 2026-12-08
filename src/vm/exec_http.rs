@@ -1,6 +1,12 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -1194,15 +1200,22 @@ fn serve_http_listener_impl(
     let header_timeout = cfg.header_timeout;
     let body_timeout = cfg.body_timeout;
     let ip_limiter = IpConnLimiter::with_config(workers, cfg.max_conns_per_ip, cfg.trusted_proxies);
-    let mut txs = Vec::with_capacity(workers);
-    let mut rxs = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let (tx, rx) = mpsc::sync_channel::<(TcpStream, IpConnPermit)>(8);
-        txs.push(tx);
-        rxs.push(rx);
+    struct SharedConnQueue {
+        buf: std::collections::VecDeque<(TcpStream, IpConnPermit)>,
+        closed: bool,
     }
+
+    let queue_cap = workers.saturating_mul(8).max(8);
+    let conn_queue = Arc::new((
+        Mutex::new(SharedConnQueue {
+            buf: std::collections::VecDeque::with_capacity(queue_cap),
+            closed: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
     std::thread::scope(|scope| {
-        for rx in rxs {
+        for _ in 0..workers {
+            let queue = Arc::clone(&conn_queue);
             let routers = routers.clone();
             let http_clients = http_clients.clone();
             let db_pools = db_pools.clone();
@@ -1225,17 +1238,33 @@ fn serve_http_listener_impl(
                 worker_vm.host.shared_module = Some(Arc::clone(&mod_worker));
                 worker_vm.host.permissions = worker_perms;
                 worker_vm.host.password_hash_gate = worker_hash_gate;
-                while let Ok((stream, permit)) = rx.recv() {
+                let (lock, cv) = &*queue;
+                loop {
+                    let item = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.buf.pop_front() {
+                                break Some(item);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some((stream, permit)) = item else {
+                        break;
+                    };
                     serve_connection_isolated(
                         &mut worker_vm,
                         &mod_worker,
                         rid,
                         stream,
+                        permit,
                         idle_timeout,
                         header_timeout,
                         body_timeout,
                     );
-                    drop(permit);
                     crate::vm::exec_map::flush_stdout();
                 }
             });
@@ -1264,7 +1293,6 @@ fn serve_http_listener_impl(
             None
         };
         let mut backoff_ms = 5u64;
-        let mut next_worker = 0usize;
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
@@ -1280,35 +1308,34 @@ fn serve_http_listener_impl(
                         send_503_nonblocking(stream);
                         continue;
                     };
-                    let mut pending = Some((stream, permit));
-                    let mut all_disconnected = true;
-                    let n = txs.len();
-                    for offset in 0..n {
-                        let idx = (next_worker + offset) % n;
-                        let cur = pending.take().unwrap();
-                        match txs[idx].try_send(cur) {
-                            Ok(()) => {
-                                next_worker = (idx + 1) % n;
-                                break;
-                            }
-                            Err(mpsc::TrySendError::Full(returned)) => {
-                                all_disconnected = false;
-                                pending = Some(returned);
-                            }
-                            Err(mpsc::TrySendError::Disconnected(returned)) => {
-                                pending = Some(returned);
-                            }
-                        }
+                    enum EnqueueStatus {
+                        Queued,
+                        Full(TcpStream),
+                        Closed,
                     }
-                    if let Some((stream, _permit)) = pending {
-                        if all_disconnected {
-                            break;
+                    let (lock, cv) = &*conn_queue;
+                    let status = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.closed {
+                            EnqueueStatus::Closed
+                        } else if q.buf.len() >= queue_cap {
+                            EnqueueStatus::Full(stream)
+                        } else {
+                            q.buf.push_back((stream, permit));
+                            cv.notify_one();
+                            EnqueueStatus::Queued
                         }
-                        if routers.get(rid).is_some_and(|r| r.metrics_path.is_some()) {
-                            crate::native::metrics::record_http_rejected("queue_full");
+                    };
+                    match status {
+                        EnqueueStatus::Queued => {}
+                        EnqueueStatus::Full(stream) => {
+                            if routers.get(rid).is_some_and(|r| r.metrics_path.is_some()) {
+                                crate::native::metrics::record_http_rejected("queue_full");
+                            }
+                            send_503_nonblocking(stream);
+                            continue;
                         }
-                        send_503_nonblocking(stream);
-                        continue;
+                        EnqueueStatus::Closed => break,
                     }
                 }
                 Err(e)
@@ -1334,7 +1361,13 @@ fn serve_http_listener_impl(
             }
         }
         server_cancel.cancel();
-        drop(txs);
+        {
+            let (lock, cv) = &*conn_queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            q.buf.clear();
+            cv.notify_all();
+        }
         if let Some(w) = watcher {
             watch_done.store(true, Ordering::Release);
             w.thread().unpark();
@@ -3845,17 +3878,29 @@ fn extract_header_pairs(obj: &Obj) -> Vec<(String, String)> {
     target_os = "ios",
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
+#[allow(clippy::too_many_arguments)]
 fn serve_connection_isolated(
     vm: &mut Vm,
     module: &Module,
     rid: usize,
     stream: TcpStream,
+    permit: IpConnPermit,
     idle_timeout: Duration,
     header_timeout: Duration,
     body_timeout: Duration,
 ) {
+    let mut permit = Some(permit);
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve_connection(vm, module, rid, stream, idle_timeout, header_timeout, body_timeout);
+        serve_connection(
+            vm,
+            module,
+            rid,
+            stream,
+            &mut permit,
+            idle_timeout,
+            header_timeout,
+            body_timeout,
+        );
     }))
     .is_err()
     {
@@ -3871,11 +3916,13 @@ fn serve_connection_isolated(
     target_os = "ios",
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
+#[allow(clippy::too_many_arguments)]
 fn serve_connection(
     vm: &mut Vm,
     module: &Module,
     rid: usize,
     stream: TcpStream,
+    permit: &mut Option<IpConnPermit>,
     idle_timeout: Duration,
     header_timeout: Duration,
     body_timeout: Duration,
@@ -3993,15 +4040,48 @@ fn serve_connection(
                             break;
                         }
                         if let Ok(ws_tcp) = writer.get_ref().try_clone() {
-                            drive_ws_connection_blocking(
-                                ws_tcp,
-                                &state,
-                                &vm.host.routers[rid].stop_flag,
-                            );
+                            struct WsDriverGuard {
+                                tracker: Arc<crate::vm::SpawnTracker>,
+                                _permit: Option<IpConnPermit>,
+                            }
+                            impl Drop for WsDriverGuard {
+                                fn drop(&mut self) {
+                                    self.tracker.on_finish();
+                                }
+                            }
+
+                            let ws_stop = Arc::clone(&vm.host.routers[rid].stop_flag);
+                            let ws_tracker = Arc::clone(&vm.host.spawn_tracker);
+                            let ws_state = Arc::clone(&state);
+                            let ws_permit = permit.take();
+                            ws_tracker.on_spawn();
+                            let spawn_res = std::thread::Builder::new()
+                                .name("conduit-ws-io".into())
+                                .spawn(move || {
+                                    let _guard = WsDriverGuard {
+                                        tracker: ws_tracker,
+                                        _permit: ws_permit,
+                                    };
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            drive_ws_connection_blocking(
+                                                ws_tcp,
+                                                &ws_state,
+                                                &ws_stop,
+                                            );
+                                        },
+                                    ));
+                                });
+                            if spawn_res.is_ok() {
+                                return;
+                            }
+                            vm.host.spawn_tracker.on_finish();
+                            state.mark_closed();
+                            break;
                         } else {
                             state.mark_closed();
+                            break;
                         }
-                        break;
                     }
                     Err(err) => {
                         let metrics_on = vm
