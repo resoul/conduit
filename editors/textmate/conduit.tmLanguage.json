@@ -452,7 +452,7 @@
         },
         {
           "name": "keyword.operator.arithmetic.conduit",
-          "match": "(\\.\\.|[+\\-*/%|])"
+          "match": "(\\.\\.=|\\.\\.|[+\\-*/%|])"
         }
       ]
     }

@@ -445,7 +445,15 @@ pub(crate) fn subst_block(block: &mut Block, subst: &HashMap<String, TypeExpr>) 
                     subst_block(eb, subst);
                 }
             }
-            StmtKind::Guard { condition, else_block } => {
+            StmtKind::IfLet { value, then_block, else_block, .. } => {
+                subst_expr(value, subst);
+                subst_block(then_block, subst);
+                if let Some(eb) = else_block {
+                    subst_block(eb, subst);
+                }
+            }
+            StmtKind::Guard { condition, else_block }
+            | StmtKind::GuardLet { value: condition, else_block, .. } => {
                 subst_expr(condition, subst);
                 subst_block(else_block, subst);
             }
@@ -535,6 +543,20 @@ fn subst_expr(expr: &mut Expr, subst: &HashMap<String, TypeExpr>) {
                 subst_type_expr(rt, subst);
             }
             subst_block(body, subst);
+        }
+        ExprKind::IfExpr { condition, then_block, else_block, .. } => {
+            subst_expr(condition, subst);
+            subst_block(then_block, subst);
+            subst_block(else_block, subst);
+        }
+        ExprKind::SwitchExpr { expr, cases } => {
+            subst_expr(expr, subst);
+            for c in cases {
+                if let PatternKind::Type { name, .. } = &mut c.pattern.kind {
+                    *name = subst_pattern_type_name(name, subst);
+                }
+                subst_block(&mut c.body, subst);
+            }
         }
         _ => {}
     }

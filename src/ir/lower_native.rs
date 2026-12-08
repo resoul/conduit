@@ -2856,8 +2856,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
                 Ok(())
             }
-            PatternKind::Type { .. } | PatternKind::EnumVariant { .. } => {
-                Err("Unexpected type pattern in value binding".to_string())
+            PatternKind::Type { .. }
+            | PatternKind::EnumVariant { .. }
+            | PatternKind::IntLit(_)
+            | PatternKind::StringLit(_)
+            | PatternKind::BoolLit(_)
+            | PatternKind::IntRange { .. }
+            | PatternKind::Or(_) => {
+                Err("Unexpected switch pattern in value binding".to_string())
             }
         }
     }

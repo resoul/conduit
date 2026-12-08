@@ -87,7 +87,7 @@ export func upload_handler(req: http.Request, _claims: Claims) -> http.Response 
                                 return http.status_json(500, ErrReply(code: e.message))
                             case Void:
                                 saved_names.append(fname)
-                                total_bytes = total_bytes + f.size
+                                total_bytes += f.size
                         }
                 }
             }

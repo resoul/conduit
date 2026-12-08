@@ -420,6 +420,22 @@ fn visit_expr_for_responses(
             }
         }
         ExprKind::Closure { body, .. } => visit_block_for_responses(body, checked, out),
+        ExprKind::IfExpr {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            visit_expr_for_responses(condition, checked, out);
+            visit_block_for_responses(then_block, checked, out);
+            visit_block_for_responses(else_block, checked, out);
+        }
+        ExprKind::SwitchExpr { expr, cases } => {
+            visit_expr_for_responses(expr, checked, out);
+            for case in cases {
+                visit_block_for_responses(&case.body, checked, out);
+            }
+        }
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::String(_)
@@ -459,9 +475,26 @@ fn visit_stmt_for_responses(
                 visit_block_for_responses(eb, checked, out);
             }
         }
+        StmtKind::IfLet {
+            value,
+            then_block,
+            else_block,
+            ..
+        } => {
+            visit_expr_for_responses(value, checked, out);
+            visit_block_for_responses(then_block, checked, out);
+            if let Some(eb) = else_block {
+                visit_block_for_responses(eb, checked, out);
+            }
+        }
         StmtKind::Guard {
             condition,
             else_block,
+        }
+        | StmtKind::GuardLet {
+            value: condition,
+            else_block,
+            ..
         } => {
             visit_expr_for_responses(condition, checked, out);
             visit_block_for_responses(else_block, checked, out);

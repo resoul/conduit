@@ -13,7 +13,7 @@ struct ChatEvent {
 }
 
 func health(_req: http.Request) -> http.Response {
-    return http.ok_json(Map.from([("status", "ok")]))
+    return http.ok_json(["status": "ok"])
 }
 
 func index_page(_req: http.Request) -> http.Response {
@@ -42,7 +42,7 @@ func ws_chat(conn: ws.WsConn, req: http.Request) -> Void {
     history := cache.open("chat_history", 256)
     switch metrics.counter("chat_ws_connections_total", "Total WebSocket chat connections") {
         case metrics.Counter(c):
-            _res := c.inc(Map.from([("room", room)]))
+            _res := c.inc(["room": room])
         case metrics.MetricsError(_e):
     }
     c_path := conn.path()

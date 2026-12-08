@@ -61,24 +61,37 @@ func create_order_handler(_req: http.Request, body: Order) -> http.Response {
 }
 
 func session_handler(req: http.Request) -> http.Response {
-    var user = ""
-    switch read_form_user(req) {
+    user := switch read_form_user(req) {
         case http.HttpError(e):
             return http.status_json(400, ErrReply(code: e.message))
         case String(v):
-            user = v
+            v
     }
     if user.trim().is_empty() {
         return http.status_json(422, ErrReply(code: "missing_user"))
     }
     c := http.cookie("uid", user).path("/").max_age(3600).http_only(true)
     resp := http.text("signed_in:{user}")
-    switch resp.set_cookie(c) {
-        case http.Response(r):
-            return r
-        case http.HttpError(e):
-            return http.status_json(500, ErrReply(code: e.message))
+    return switch resp.set_cookie(c) {
+        case http.Response(r): r
+        case http.HttpError(e): http.status_json(500, ErrReply(code: e.message))
     }
+}
+
+export func classify_status(code: Int) -> String {
+    return switch code {
+        case 200..=299: "ok"
+        case 401, 403: "unauthorized"
+        case 400..500: "client_error"
+        case _: "other"
+    }
+}
+
+export func label_opt(name: String?) -> String {
+    guard n := name else {
+        return "guest"
+    }
+    return n.trim()
 }
 
 export router OrderApi "Order service API" {
@@ -99,10 +112,7 @@ export worker DoubleWorker(n: Int, out: chan.Chan<Int>) concurrency 2 {
 export func append_step(step: String) -> Void {
     state := cache.open(TEST_CACHE)
     prev := state.get("steps") ?? ""
-    var next = step
-    if prev != "" {
-        next = "{prev},{step}"
-    }
+    next := if prev != "" { "{prev},{step}" } else { step }
     _s := state.set("steps", next)
 }
 

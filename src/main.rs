@@ -111,6 +111,7 @@ fn main() {
         Some("test") => test_runner::run_test_cmd(&args[1..]),
         Some("watch") => watch::run_watch_cmd(&args[1..]),
         Some("fmt") => run_fmt_cmd(&args[1..]),
+        Some("lint") => run_lint_cmd(&args[1..]),
         Some("db") => run_db_cmd(&args[1..]),
         Some("env") => run_env_cmd(&args[1..]),
         Some("cron") => run_cron_cmd(&args[1..]),
@@ -125,12 +126,12 @@ fn main() {
         }
         Some("--help" | "-h" | "help") => {
             println!(
-                "Conduit v{}\n\nUsage:\n  conduit bench [--filter <pat>] [--strict]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
+                "Conduit v{}\n\nUsage:\n  conduit bench [--filter <pat>] [--strict]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
                 env!("CARGO_PKG_VERSION")
             );
         }
         Some(cmd) => {
-            eprintln!("Unknown command '{}'. Usage: conduit <bench|build|check|cron|db|disasm|env|fmt|openapi|routes|run|test|watch|lsp> ...", cmd);
+            eprintln!("Unknown command '{}'. Usage: conduit <bench|build|check|cron|db|disasm|env|fmt|lint|openapi|routes|run|test|watch|lsp> ...", cmd);
             process::exit(2);
         }
     }
@@ -156,6 +157,66 @@ fn run_fmt_cmd(args: &[String]) {
         }
         Err(e) => {
             eprintln!("Format error: {}", e);
+            process::exit(1);
+        }
+    }
+}
+
+fn run_lint_cmd(args: &[String]) {
+    let mut deny_warnings = false;
+    let mut json_output = false;
+    let mut ignore_items = Vec::new();
+    let mut target: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--deny-warnings" => deny_warnings = true,
+            "--json" => json_output = true,
+            "--ignore" => {
+                i += 1;
+                if i < args.len() {
+                    ignore_items.push(args[i].clone());
+                } else {
+                    eprintln!("Missing rules after --ignore");
+                    process::exit(2);
+                }
+            }
+            _ if arg.starts_with("--ignore=") => {
+                ignore_items.push(arg.trim_start_matches("--ignore=").to_string());
+            }
+            _ if !arg.starts_with('-') && target.is_none() => {
+                target = Some(args[i].clone());
+            }
+            other => {
+                eprintln!("Unknown argument '{}' in conduit lint", other);
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let path = target.as_deref().map(Path::new).unwrap_or_else(|| Path::new("."));
+    let config = conduit::lint::LintConfig::from_ignored_csv(ignore_items);
+    match conduit::lint::lint_path(path, &config) {
+        Ok((files_checked, diags)) => {
+            if json_output {
+                println!("{}", conduit::lint::render_lint_json(&diags));
+            } else {
+                if !diags.is_empty() {
+                    let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+                    println!("{}", conduit::lint::render_lint_diagnostics(&diags, use_color));
+                    println!("\nChecked {} file(s): {} warning(s)", files_checked, diags.len());
+                } else {
+                    println!("OK: {} file(s), 0 warnings", files_checked);
+                }
+            }
+            if deny_warnings && !diags.is_empty() {
+                process::exit(1);
+            }
+        }
+        Err(e) => {
+            print_check_error(path, &e);
             process::exit(1);
         }
     }

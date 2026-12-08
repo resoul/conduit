@@ -14,6 +14,7 @@ The `conduit` CLI provides tools for checking, compiling, executing, disassembli
 | `conduit watch` | `[perm-flags...] <file.cdt> [args...]` | Watches `.cdt` files and automatically recompiles and restarts on changes. |
 | `conduit lsp` | None | Starts the stdio Language Server (diagnostics, hover, definition, symbols, rename, formatting, completion) for IDEs. |
 | `conduit fmt` | `<file_or_dir> [--check]` | Formats `.cdt` source files (or checks formatting with `--check`). |
+| `conduit lint` | `[file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]` | Runs static & typed lint rules on `.cdt` files. |
 | `conduit routes` | `<file.cdt> [--router <name>]` | Prints the declarative HTTP router route table (`METHOD`, `PATH`, `HANDLER`, `BODY`, middleware). |
 | `conduit openapi` | `<file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]` | Generates an OpenAPI 3.0.3 JSON specification from declarative `router` and `@validation.*` schemas. |
 | `conduit env example` | `<file.cdt> [-o <file>]` | Generates a `.env.example` template from `config` and `@env` fields. |
@@ -136,3 +137,14 @@ conduit openapi main.cdt --title "My Service" --server http://127.0.0.1:8080 -o 
 ```
 
 Inspects declarative `router` schemas, group/route middleware, CORS/static directives, typed JSON request contracts (`@validation.*`), and inferred handler JSON/text responses to display a formatted route table or emit an OpenAPI 3.0.3 specification.
+
+### Linting Code (`conduit lint`)
+
+```bash
+conduit lint
+conduit lint main.cdt --deny-warnings
+conduit lint src/ --ignore prefer-compound-assign,empty-block
+conduit lint main.cdt --json
+```
+
+Runs static and type-aware lint checks (`discarded-error`, `unreachable-code`, `self-comparison`, `sql-interpolation`, `unused-var`, `unused-param`, `unnecessary-mut`, `unused-import`, `redundant-bool`, `prefer-compound-assign`, `prefer-map-literal`, `empty-block`). Individual rules can be suppressed inline with `// lint-ignore: <rule>` (same line or preceding line) or via `--ignore`. Passing `--deny-warnings` exits with code `1` when any lint finding is reported.

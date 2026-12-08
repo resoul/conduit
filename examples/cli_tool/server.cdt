@@ -1,6 +1,5 @@
 import * as cache from "cdt.cache"
 import * as http from "cdt.http"
-import { EncodeError } from "cdt.json"
 import * as validation from "cdt.validation"
 
 @http.status(404)
@@ -144,7 +143,7 @@ export func run_self_test() -> Void {
         method: "GET",
         path: "/admin/stats",
         body: "",
-        headers: Map.from([("Authorization", "Bearer secret")]),
+        headers: ["Authorization": "Bearer secret"],
         query: empty,
         params: empty,
     ))

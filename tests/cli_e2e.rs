@@ -914,3 +914,58 @@ func main() -> Void {{
     );
     let _ = fs::remove_dir_all(&dir_path);
 }
+
+#[test]
+fn cli_lint_reports_warnings_json_ignore_and_deny_warnings() {
+    let exe = env!("CARGO_BIN_EXE_conduit");
+    let dir_path = std::env::temp_dir().join(format!("cdt_cli_lint_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir_path);
+    fs::create_dir_all(&dir_path).unwrap();
+    let sample = dir_path.join("sample.cdt");
+    fs::write(
+        &sample,
+        "func demo(a: Int) -> Int {\n    dead := 10\n    return a\n}\n",
+    )
+    .unwrap();
+
+    // Default run exits 0 and prints warning + summary
+    let out_ok = Command::new(exe)
+        .args(["lint", sample.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_ok.status.success());
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(stdout_ok.contains("warning[unused-var]"), "stdout: {stdout_ok}");
+    assert!(stdout_ok.contains("1 warning(s)"), "stdout: {stdout_ok}");
+
+    // --deny-warnings exits 1
+    let out_deny = Command::new(exe)
+        .args(["lint", sample.to_str().unwrap(), "--deny-warnings"])
+        .output()
+        .unwrap();
+    assert!(!out_deny.status.success());
+
+    // --ignore unused-var --deny-warnings exits 0
+    let out_ign = Command::new(exe)
+        .args([
+            "lint",
+            sample.to_str().unwrap(),
+            "--ignore",
+            "unused-var",
+            "--deny-warnings",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_ign.status.success());
+
+    // --json outputs structured array
+    let out_json = Command::new(exe)
+        .args(["lint", sample.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out_json.status.success());
+    let stdout_json = String::from_utf8_lossy(&out_json.stdout);
+    assert!(stdout_json.contains(r#""code":"unused-var""#), "json: {stdout_json}");
+
+    let _ = fs::remove_dir_all(&dir_path);
+}

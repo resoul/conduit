@@ -73,6 +73,25 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.collect_loop_consts_expr(condition);
                 self.prealloc_block(else_block);
             }
+            StmtKind::GuardLet { value, else_block, .. } => {
+                self.collect_loop_consts_expr(value);
+                let inner_ty =
+                    crate::frontend::check::unwrap_optional_inner(&value.ty).unwrap_or(Type::Any);
+                let slot = self.prealloc_slot_for_ty(&inner_ty);
+                self.stmt_slots.insert(key, slot);
+                self.prealloc_block(else_block);
+            }
+            StmtKind::IfLet { value, then_block, else_block, .. } => {
+                self.collect_loop_consts_expr(value);
+                let inner_ty =
+                    crate::frontend::check::unwrap_optional_inner(&value.ty).unwrap_or(Type::Any);
+                let slot = self.prealloc_slot_for_ty(&inner_ty);
+                self.stmt_slots.insert(key, slot);
+                self.prealloc_block(then_block);
+                if let Some(eb) = else_block {
+                    self.prealloc_block(eb);
+                }
+            }
             StmtKind::ForIn { pattern, iterable, body } => {
                 self.collect_loop_consts_expr(iterable);
                 let elem_ty = match &iterable.ty {
@@ -118,7 +137,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             StmtKind::Defer(block) => {
                 self.has_defer = true;
-                self.prealloc_block(block);
+                let owned = std::sync::Arc::new(block.clone());
+                self.prealloc_block(&owned);
+                self.defer_blocks.insert(key, owned);
             }
             StmtKind::Spawn(_) => {}
         }
@@ -191,16 +212,26 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     }
                 }
             }
+            (PatternKind::Or(pats), _) => {
+                for p in pats {
+                    self.prealloc_pattern(p, ty);
+                }
+            }
+            (
+                PatternKind::IntLit(_)
+                | PatternKind::StringLit(_)
+                | PatternKind::BoolLit(_)
+                | PatternKind::IntRange { .. },
+                _,
+            ) => {}
         }
     }
 
     fn collect_loop_consts_expr(&mut self, expr: &Expr) {
-        if self.loop_depth == 0 {
-            return;
-        }
+        let ekey = expr as *const Expr as usize;
         match &expr.kind {
             ExprKind::Int(n) => {
-                if i16::try_from(*n).is_err() && !self.hoisted_ints.contains_key(n) {
+                if self.loop_depth > 0 && i16::try_from(*n).is_err() && !self.hoisted_ints.contains_key(n) {
                     let reg = self.alloc_local_s();
                     self.hoisted_ints.insert(*n, reg);
                     self.pending_hoist_ints.push(*n);
@@ -208,7 +239,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             ExprKind::Float(v) => {
                 let bits = v.to_bits();
-                if !self.hoisted_floats.contains_key(&bits) {
+                if self.loop_depth > 0 && !self.hoisted_floats.contains_key(&bits) {
                     let reg = self.alloc_local_s();
                     self.hoisted_floats.insert(bits, reg);
                     self.pending_hoist_floats.push(bits);
@@ -217,14 +248,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
                 if let ExprKind::Int(n) = inner.kind {
                     let neg = n.wrapping_neg();
-                    if i16::try_from(neg).is_err() && !self.hoisted_ints.contains_key(&neg) {
+                    if self.loop_depth > 0 && i16::try_from(neg).is_err() && !self.hoisted_ints.contains_key(&neg) {
                         let reg = self.alloc_local_s();
                         self.hoisted_ints.insert(neg, reg);
                         self.pending_hoist_ints.push(neg);
                     }
                 } else if let ExprKind::Float(v) = inner.kind {
                     let bits = (-v).to_bits();
-                    if !self.hoisted_floats.contains_key(&bits) {
+                    if self.loop_depth > 0 && !self.hoisted_floats.contains_key(&bits) {
                         let reg = self.alloc_local_s();
                         self.hoisted_floats.insert(bits, reg);
                         self.pending_hoist_floats.push(bits);
@@ -234,7 +265,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
             }
             ExprKind::String(s) => {
-                if !self.hoisted_strs.contains_key(s) {
+                if self.loop_depth > 0 && !self.hoisted_strs.contains_key(s) {
                     let reg = self.alloc_local_o();
                     self.hoisted_strs.insert(s.clone(), reg);
                     self.pending_hoist_strs.push(s.clone());
@@ -273,6 +304,24 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ExprKind::Index { target, index } => {
                 self.collect_loop_consts_expr(target);
                 self.collect_loop_consts_expr(index);
+            }
+            ExprKind::IfExpr { binding, condition, then_block, else_block } => {
+                self.collect_loop_consts_expr(condition);
+                if binding.is_some() {
+                    let inner_ty = crate::frontend::check::unwrap_optional_inner(&condition.ty)
+                        .unwrap_or(Type::Any);
+                    let slot = self.prealloc_slot_for_ty(&inner_ty);
+                    self.expr_slots.insert(ekey, slot);
+                }
+                self.prealloc_block(then_block);
+                self.prealloc_block(else_block);
+            }
+            ExprKind::SwitchExpr { expr: scr, cases } => {
+                self.collect_loop_consts_expr(scr);
+                for case in cases {
+                    self.prealloc_pattern(&case.pattern, &scr.ty);
+                    self.prealloc_block(&case.body);
+                }
             }
             ExprKind::Bool(_) | ExprKind::Nil | ExprKind::Ident(_) | ExprKind::Closure { .. } => {}
         }

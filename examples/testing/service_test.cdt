@@ -14,9 +14,11 @@ import {
     TEST_CACHE,
     apply_discount,
     build_order_router,
+    classify_status,
     cleanup_hook,
     flush_hook,
     init_hook,
+    label_opt,
     mask_token,
     ready_hook,
 } from "./service"
@@ -45,12 +47,9 @@ test "validation attributes and error-union inspection" {
     ))?
     assert_eq(valid.code, "OR-1024")
 
-    var issues = 0
-    switch validation.check(Order(code: "bad", customer_email: "not-email", amount_cents: 0)) {
-        case validation.ValidationError(err):
-            issues = err.issues.len()
-        case Order(_):
-            issues = 0
+    issues := switch validation.check(Order(code: "bad", customer_email: "not-email", amount_cents: 0)) {
+        case validation.ValidationError(err): err.issues.len()
+        case Order(_): 0
     }
     assert_eq(issues, 3)
 }
@@ -92,14 +91,14 @@ test "http router dispatch, validation 422, forms, and cookies" {
     assert_eq(rejected.status, 422)
 
     // 3. URL-encoded form submission + HttpOnly cookie assertion
-    form_hdrs := Map.from([("Content-Type", "application/x-www-form-urlencoded")])
+    form_hdrs := ["Content-Type": "application/x-www-form-urlencoded"]
     signed := r.dispatch(http.Request(
         method: "POST",
         path: "/session",
         body: "user=ada",
         headers: form_hdrs,
-        query: empty,
-        params: empty,
+        query: [:],
+        params: [:],
     ))
     assert_eq(signed.status, 200)
     assert_eq(signed.body, "signed_in:ada")
@@ -155,7 +154,7 @@ test "channels, worker pools, and headless app LIFO lifecycle" {
 
     var sum = 0
     for v in out_ch {
-        sum = sum + v
+        sum += v
     }
     assert_eq(sum, 20)
 
@@ -169,4 +168,14 @@ test "channels, worker pools, and headless app LIFO lifecycle" {
 
     steps := cache.open(TEST_CACHE).get("steps") ?? ""
     assert_eq(steps, "init,ready,cleanup,flush")
+}
+
+test "control flow: guard binding, expressions, and switch ranges" {
+    assert_eq(classify_status(204), "ok")
+    assert_eq(classify_status(401), "unauthorized")
+    assert_eq(classify_status(404), "client_error")
+    assert_eq(classify_status(503), "other")
+
+    assert_eq(label_opt(nil), "guest")
+    assert_eq(label_opt("  ada  "), "ada")
 }

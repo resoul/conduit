@@ -508,6 +508,8 @@ impl Parser {
                     Ok(Expr::new(ExprKind::List(elements), span))
                 }
             }
+            TokenKind::KwIf => self.parse_if_expr(),
+            TokenKind::KwSwitch => self.parse_switch_expr(),
             TokenKind::LParen => {
                 if let Some(closure_expr) = self.try_parse_arrow_closure()? {
                     return Ok(closure_expr);

@@ -8,12 +8,13 @@ Conduit is designed with explicit control flow, strict types, and composable sta
 
 - **Zero External Dependencies**: Implemented purely using the Rust standard library (`std`) with no external crates.
 - **Register Bytecode VM**: Compiles `.cdt` programs to compact register bytecode (`Op`) with split scalar/object registers, copy-on-write (`Arc`) collections, and fused `|>` pipelines.
-- **Static Type System & Tagged Unions**: Catches type mismatches, unhandled error unions, and non-exhaustive `switch` cases at compile time with multi-error source-snippet diagnostics, scalar and payload `enum`s (tagged unions with named fields and default values), and distinct module-scoped type identities across imports.
-- **Generics, Collections, Closures, `spawn`, `worker` & `defer`**: Supports user-defined generic structs and functions (`struct Box<T>`, `func find<T>`), safe indexing on `[T]` (`IndexError`), insertion-ordered `Map<K, V>` (`KeyError`), string interpolation (`"hello {x}"`), anonymous lexical closures, `|>` pipelines, concurrent `spawn` background tasks, declarative `worker` channel pools, and LIFO `defer` cleanup on function exit or `?` error propagation.
+- **Static Type System & Tagged Unions**: Catches type mismatches, unhandled error unions, and non-exhaustive `switch` cases at compile time with multi-error source-snippet diagnostics, scalar and payload `enum`s (tagged unions with named fields and default values), expression-oriented `if`/`switch`, `guard x := opt else` and `if x := opt` optional bindings, literal/range (`..`, `..=`) and multi-case `switch` arms, and distinct module-scoped type identities across imports.
+- **Generics, Collections, Closures, `spawn`, `worker` & `defer`**: Supports user-defined generic structs and functions (`struct Box<T>`, `func find<T>`), safe indexing on `[T]` (`IndexError`), insertion-ordered `Map<K, V>` (`KeyError`) with map literals (`{ "k": v }`), compound assignments (`+=`, `-=`, `*=`, `/=`), string interpolation (`"hello {x}"`), anonymous lexical closures, `|>` pipelines, concurrent `spawn` background tasks, declarative `worker` channel pools, and LIFO `defer` cleanup on function exit or `?` error propagation.
 - **TS-Style Modules & Tree-Shaking**: Supports `import { a, b } from "./mod"` and `import * as ns from "./mod"` with explicit `export` privacy and dead-code elimination of unreachable functions.
 - **Errors as Values**: Functions return explicit union types (`T | Error`), inspected via exhaustive `switch` or propagated via `?`—zero exceptions.
 - **Strict Numbers (`Int` & `Float`)**: 64-bit integers (`Int`) and IEEE 754 floats (`Float`) never mix implicitly; conversions (`.to_float()`, `.floor()`, `.ceil()`, `.round()`, `.to_string()`) are always explicit.
 - **Explicit Schema Validation**: Mark validators with `[#validator]`, attach `@rule` / `@module.rule(...)` annotations to fields, and execute recursive checks explicitly via `validation.check()`.
+- **Built-in Tooling (`fmt`, `lint`, `test`, `lsp`)**: Ships with an opinionated formatter (`conduit fmt`), a 12-rule static linter (`conduit lint` with `--deny-warnings`, `--json`, `--ignore`, and inline `// lint-ignore:` suppressions), a declarative `test` runner (`conduit test`), and a Language Server (`conduit lsp`) that publishes live type errors and lint warnings.
 - **Standard Library (`cdt.*`)**: Built-in host-native modules for unified app lifecycle (`cdt.app`), HTTP & SSE/streaming (`cdt.http`), RFC 6455 WebSockets (`cdt.ws`), SQL databases (`cdt.db`), Redis (`cdt.redis`), Prometheus metrics (`cdt.metrics`), JWT (`cdt.jwt`), channels (`cdt.chan`), in-memory/WAL cache (`cdt.cache`), mutex/RW/file locks (`cdt.lock`), cron scheduling (`cdt.cron`), Thompson NFA regex (`cdt.regex`), JSON (`cdt.json`), schema validation (`cdt.validation`), time (`cdt.time`), environment config (`cdt.env`), CLI parsing & dispatch (`cdt.cli`), filesystem (`cdt.fs`), paths (`cdt.path`), processes (`cdt.process`), crypto (`cdt.crypto`), URLs (`cdt.url`), CSV (`cdt.csv`), math (`cdt.math`), and logging (`cdt.log`).
 
 ## Standard Library
@@ -33,6 +34,8 @@ Conduit is designed with explicit control flow, strict types, and composable sta
 | `cdt.csv` | RFC 4180 CSV parser and serializer (`parse`, `parse_records`, `stringify`) | [cdt.csv](docs/src/library/csv.md) |
 | `cdt.math` | Floating-point math functions (`sqrt`, `pow`, `sin`, `cos`, `ln`, `floor`, `ceil`, `round`, `hypot`) and constants | [cdt.math](docs/src/library/math.md) |
 | `cdt.log` | Leveled `stderr` logger with optional structured JSON lines | [cdt.log](docs/src/library/log.md) |
+| `cdt.metrics` | Prometheus text-exposition metrics registry (counters, gauges, labeled series, histograms) | [cdt.metrics](docs/src/library/metrics.md) |
+| `cdt.regex` | Linear-time Thompson NFA / PikeVM regular expression matching and replacement | [cdt.regex](docs/src/library/regex.md) |
 | `cdt.http` | HTTP/1.1 client with built-in TLS and a reusable `http.Client` connection pool, declarative routing, typed JSON validation, SSE/chunked streaming (`http.sse`, `http.stream`), `on start`/`on stop` lifecycle hooks, and `SIGINT`/`SIGTERM` graceful shutdown | [cdt.http](docs/src/library/http.md) |
 | `cdt.ws` | Zero-dependency RFC 6455 WebSockets (`ws "/path" => handler` server upgrades on the HTTP reactor + `ws://`/`wss://` `ws.connect` client) | [cdt.ws](docs/src/library/ws.md) |
 | `cdt.db` | Zero-dependency PostgreSQL and MySQL wire-protocol drivers (`connect`, `exec`, `query<T>`, `query_one<T>`, `@db.*` models with `find_by`/`update`/`count`, transactions) and declarative `migration`s | [cdt.db](docs/src/library/db.md) |
@@ -63,6 +66,13 @@ irm https://raw.githubusercontent.com/resoul/conduit/main/install.ps1 | iex
 ```bash
 # Type-check a Conduit file
 conduit check main.cdt
+
+# Run the built-in linter (add --deny-warnings for CI)
+conduit lint
+conduit lint --deny-warnings
+
+# Format Conduit source files
+conduit fmt main.cdt
 
 # Run a Conduit program
 conduit run main.cdt
@@ -117,10 +127,12 @@ For syntax guides, language rules, and standard library references, see the docu
 - **Online Documentation:** [https://resoul.github.io/conduit/](https://resoul.github.io/conduit/)
 - **Documentation Sources:** [docs/src/introduction.md](docs/src/introduction.md)
   - [Types & Records (`Float`, Generics, Optionals)](docs/src/language/types.md)
+  - [Control Flow (`guard`, `if`/`switch` Expressions, Ranges)](docs/src/language/control-flow.md)
   - [Functions, Closures & Generics](docs/src/language/functions.md)
   - [Collections (`[T]` & `Map<K, V>`)](docs/src/language/collections.md)
   - [Errors & Unions](docs/src/language/errors.md)
   - [Modules & Privacy](docs/src/language/modules.md)
+  - [CLI Reference (`check`, `lint`, `fmt`, `test`, `build`)](docs/src/getting-started/cli.md)
 
 ### Run the Documentation Locally
 

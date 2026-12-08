@@ -1,5 +1,5 @@
 use crate::frontend::ast::*;
-use crate::frontend::lexer::TokenKind;
+use crate::frontend::lexer::{ESCAPED_CLOSE_BRACE, ESCAPED_OPEN_BRACE, TokenKind};
 use crate::frontend::parser::{Parser, ParserError};
 
 impl Parser {
@@ -128,6 +128,38 @@ impl Parser {
 
     fn parse_if_stmt(&mut self) -> Result<Stmt, ParserError> {
         let span = self.expect(&TokenKind::KwIf)?.span;
+        if let TokenKind::Ident(ref name) = self.peek().kind
+            && self.peek_ahead(1).kind == TokenKind::ColonAssign
+        {
+            let name = name.clone();
+            self.bump();
+            self.bump();
+            let value = self.parse_expr()?;
+            let then_block = self.parse_block()?;
+            let else_block = if self.match_token(&TokenKind::KwElse) {
+                if self.check(&TokenKind::KwIf) {
+                    let nested_if = self.parse_if_stmt()?;
+                    let nested_span = nested_if.span;
+                    Some(Block {
+                        stmts: vec![nested_if],
+                        span: nested_span,
+                    })
+                } else {
+                    Some(self.parse_block()?)
+                }
+            } else {
+                None
+            };
+            return Ok(Stmt::new(
+                StmtKind::IfLet {
+                    name,
+                    value,
+                    then_block,
+                    else_block,
+                },
+                span,
+            ));
+        }
         let condition = self.parse_expr()?;
         let then_block = self.parse_block()?;
         let else_block = if self.match_token(&TokenKind::KwElse) {
@@ -156,12 +188,72 @@ impl Parser {
 
     fn parse_guard_stmt(&mut self) -> Result<Stmt, ParserError> {
         let span = self.expect(&TokenKind::KwGuard)?.span;
+        if let TokenKind::Ident(ref name) = self.peek().kind
+            && self.peek_ahead(1).kind == TokenKind::ColonAssign
+        {
+            let name = name.clone();
+            self.bump();
+            self.bump();
+            let value = self.parse_expr()?;
+            self.expect(&TokenKind::KwElse)?;
+            let else_block = self.parse_block()?;
+            return Ok(Stmt::new(
+                StmtKind::GuardLet {
+                    name,
+                    value,
+                    else_block,
+                },
+                span,
+            ));
+        }
         let condition = self.parse_expr()?;
         self.expect(&TokenKind::KwElse)?;
         let else_block = self.parse_block()?;
         Ok(Stmt::new(
             StmtKind::Guard {
                 condition,
+                else_block,
+            },
+            span,
+        ))
+    }
+
+    pub(super) fn parse_if_expr(&mut self) -> Result<Expr, ParserError> {
+        let span = self.expect(&TokenKind::KwIf)?.span;
+        let binding = if let TokenKind::Ident(ref name) = self.peek().kind
+            && self.peek_ahead(1).kind == TokenKind::ColonAssign
+        {
+            let name = name.clone();
+            self.bump();
+            self.bump();
+            Some(name)
+        } else {
+            None
+        };
+        let condition = self.parse_expr()?;
+        let then_block = self.parse_block()?;
+        if !self.match_token(&TokenKind::KwElse) {
+            let err_span = self.peek().span;
+            return Err(ParserError {
+                message: "Expected 'else' branch in 'if' expression".to_string(),
+                span: err_span,
+            });
+        }
+        let else_block = if self.check(&TokenKind::KwIf) {
+            let nested = self.parse_if_expr()?;
+            let nested_span = nested.span;
+            Block {
+                stmts: vec![Stmt::new(StmtKind::Expr(nested), nested_span)],
+                span: nested_span,
+            }
+        } else {
+            self.parse_block()?
+        };
+        Ok(Expr::new(
+            ExprKind::IfExpr {
+                binding,
+                condition: Box::new(condition),
+                then_block,
                 else_block,
             },
             span,
@@ -224,14 +316,21 @@ impl Parser {
         Ok(Stmt::new(StmtKind::While { condition, body }, span))
     }
 
-    fn parse_switch_stmt(&mut self) -> Result<Stmt, ParserError> {
-        let span = self.expect(&TokenKind::KwSwitch)?.span;
-        let expr = self.parse_expr()?;
+    fn parse_switch_cases(&mut self) -> Result<Vec<SwitchCase>, ParserError> {
         self.expect(&TokenKind::LBrace)?;
         let mut cases = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let case_span = self.expect(&TokenKind::KwCase)?.span;
-            let pattern = self.parse_pattern()?;
+            let first = self.parse_pattern()?;
+            let pattern = if self.check(&TokenKind::Comma) {
+                let mut alts = vec![first];
+                while self.match_token(&TokenKind::Comma) {
+                    alts.push(self.parse_pattern()?);
+                }
+                Pattern::new(PatternKind::Or(alts), case_span)
+            } else {
+                first
+            };
             self.expect(&TokenKind::Colon)?;
             let mut stmts = Vec::new();
             while !self.check(&TokenKind::KwCase)
@@ -250,7 +349,59 @@ impl Parser {
             });
         }
         self.expect(&TokenKind::RBrace)?;
+        Ok(cases)
+    }
+
+    fn parse_switch_stmt(&mut self) -> Result<Stmt, ParserError> {
+        let span = self.expect(&TokenKind::KwSwitch)?.span;
+        let expr = self.parse_expr()?;
+        let cases = self.parse_switch_cases()?;
         Ok(Stmt::new(StmtKind::Switch { expr, cases }, span))
+    }
+
+    pub(super) fn parse_switch_expr(&mut self) -> Result<Expr, ParserError> {
+        let span = self.expect(&TokenKind::KwSwitch)?.span;
+        let expr = self.parse_expr()?;
+        let cases = self.parse_switch_cases()?;
+        Ok(Expr::new(
+            ExprKind::SwitchExpr {
+                expr: Box::new(expr),
+                cases,
+            },
+            span,
+        ))
+    }
+
+    fn parse_pattern_int(&mut self) -> Result<i64, ParserError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Int(n) => {
+                self.bump();
+                Ok(n)
+            }
+            TokenKind::Minus => {
+                self.bump();
+                let next = self.peek().clone();
+                match next.kind {
+                    TokenKind::Int(n) => {
+                        self.bump();
+                        Ok(-n)
+                    }
+                    TokenKind::IntMinMagnitude => {
+                        self.bump();
+                        Ok(i64::MIN)
+                    }
+                    _ => Err(ParserError {
+                        message: "Expected integer literal after '-' in pattern".to_string(),
+                        span: next.span,
+                    }),
+                }
+            }
+            _ => Err(ParserError {
+                message: format!("Expected integer literal in pattern, got '{:?}'", tok.kind),
+                span: tok.span,
+            }),
+        }
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ParserError> {
@@ -263,6 +414,47 @@ impl Parser {
             TokenKind::Underscore => {
                 self.bump();
                 Ok(Pattern::new(PatternKind::Wildcard, tok.span))
+            }
+            TokenKind::KwTrue => {
+                self.bump();
+                Ok(Pattern::new(PatternKind::BoolLit(true), tok.span))
+            }
+            TokenKind::KwFalse => {
+                self.bump();
+                Ok(Pattern::new(PatternKind::BoolLit(false), tok.span))
+            }
+            TokenKind::String(s) => {
+                self.bump();
+                let unescaped = s
+                    .replace(ESCAPED_OPEN_BRACE, "{")
+                    .replace(ESCAPED_CLOSE_BRACE, "}");
+                Ok(Pattern::new(PatternKind::StringLit(unescaped), tok.span))
+            }
+            TokenKind::Int(_) | TokenKind::Minus => {
+                let start = self.parse_pattern_int()?;
+                if self.match_token(&TokenKind::DotDotEq) {
+                    let end = self.parse_pattern_int()?;
+                    Ok(Pattern::new(
+                        PatternKind::IntRange {
+                            start,
+                            end,
+                            inclusive: true,
+                        },
+                        tok.span,
+                    ))
+                } else if self.match_token(&TokenKind::DotDot) {
+                    let end = self.parse_pattern_int()?;
+                    Ok(Pattern::new(
+                        PatternKind::IntRange {
+                            start,
+                            end,
+                            inclusive: false,
+                        },
+                        tok.span,
+                    ))
+                } else {
+                    Ok(Pattern::new(PatternKind::IntLit(start), tok.span))
+                }
             }
             TokenKind::LParen => {
                 self.bump();

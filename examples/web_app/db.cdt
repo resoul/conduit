@@ -50,29 +50,26 @@ export func run_db_demo(dsn: String) -> Void | db.DbError | crypto.CryptoError |
     conn.insert<User>(alice)?
 
     matches := conn.find_by<User>("email", "alice@example.com")?
-    switch matches.first() {
-        case User(found):
-            _updated := conn.update<User>(User(
-                id: found.id,
-                email: found.email,
-                handle: found.handle,
-                pw_hash: found.pw_hash,
-                active: found.active,
-                bio: "Updated via conn.update<User>",
-            ))?
-        case Nil:
+    if found := matches.first() {
+        _updated := conn.update<User>(User(
+            id: found.id,
+            email: found.email,
+            handle: found.handle,
+            pw_hash: found.pw_hash,
+            active: found.active,
+            bio: "Updated via conn.update<User>",
+        ))?
     }
 
     one := conn.query_one<User>(
         "SELECT id, email, handle, pw_hash, active, bio FROM users WHERE email = ?",
         [text("alice@example.com")],
     )?
-    switch one {
-        case User(u):
-            ubio := u.bio ?? ""
-            print("query_one<User>: email={u.email} handle={u.handle} bio={ubio}")
-        case Nil:
-            print("query_one<User>: not found")
+    if u := one {
+        ubio := u.bio ?? ""
+        print("query_one<User>: email={u.email} handle={u.handle} bio={ubio}")
+    } else {
+        print("query_one<User>: not found")
     }
 
     conn.begin()?
@@ -83,11 +80,12 @@ export func run_db_demo(dsn: String) -> Void | db.DbError | crypto.CryptoError |
     print("Total users in table: {total}")
 
     active_users := FindActiveUsers(conn)?
+    active_count := active_users.len()
     fluent_count := conn.from<User>()
         .where_eq("active", true)
         .where_not_null("bio")
         .count()?
-    print("Active users: {active_users.len()}, with bio: {fluent_count}")
+    print("Active users: {active_count}, with bio: {fluent_count}")
 
     users := conn.all<User>()?
     for u in users {

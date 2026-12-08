@@ -14,9 +14,18 @@ if score >= 100 {
 } else {
     print("Normal tier")
 }
+
+// Optional binding: unwrap `T?` into `then` branch without leaking outside
+if user := find_user(id) {
+    print(user.name)
+}
+
+// `if` as an expression (must include an `else` branch unless returning/diverging)
+tier := if score >= 100 { "gold" } else { "standard" }
+badge := if user := find_user(id) { user.role } else { "guest" }
 ```
 
-The condition must evaluate strictly to `Bool`. Conduit does not perform implicit truthy/falsy conversions on integers or strings.
+The condition of an ordinary `if` must evaluate strictly to `Bool`. Conduit does not perform implicit truthy/falsy conversions on integers or strings. When `if` is used as an expression, every non-diverging branch must have a compatible type (diverging branches such as `return`, `break`, `continue`, or `fail` do not constrain the result type).
 
 ---
 
@@ -83,10 +92,42 @@ func check_positive(n: Int) -> Int {
     }
     return n
 }
+
+func greet_optional(opt_name: String?) -> String {
+    guard name := opt_name else {
+        return "Hello, stranger"
+    }
+    // `name` has type String for the rest of this scope
+    return "Hello, " + name
+}
 ```
 
 > [!IMPORTANT]
-> The `else` block of a `guard` statement **must** exit the current function or control flow (e.g., via `return`, `break`, or `continue`). Falling through an `else` block without exiting is diagnosed as a compile-time error.
+> The `else` block of a `guard` or `guard name := opt` statement **must** exit the current scope or control flow (e.g., via `return`, `break`, `continue`, or `fail`). Falling through an `else` block without exiting is diagnosed as a compile-time error.
+
+---
+
+## Pattern Matching & `switch` Expressions
+
+`switch` works both as a statement and as a value-producing expression, supporting types, enums, literals (`Int`, `String`, `Bool`), inclusive (`..=`) and half-open (`..`) `Int` ranges, and comma-separated multi-case arms:
+
+```conduit
+func classify_status(code: Int) -> String {
+    return switch code {
+        case 200..=299: "ok"
+        case 401, 403: "unauthorized"
+        case 300..400: "redirect"
+        case _: "other"
+    }
+}
+
+func is_write_method(method: String) -> Bool {
+    return switch method {
+        case "POST", "PUT", "PATCH": true
+        case _: false
+    }
+}
+```
 
 ---
 

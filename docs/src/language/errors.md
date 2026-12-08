@@ -92,9 +92,11 @@ switch res {
 ```
 
 ### Compiler Guarantees for `switch`:
-1. **Exhaustiveness**: Every possible variant of the union must be handled. Leaving out a variant causes a compile-time error.
-2. **No Redundant Cases**: Specifying multiple cases for the same variant is diagnosed as an error.
-3. **Payload Binding**: Payload variables (like `e` in `case NotFound(e):`) are bound with their exact concrete type within the case block.
+1. **Exhaustiveness**: Every possible variant of the union must be handled (`Bool` requires `true` and `false` or `_`, open domains `Int` / `String` require `case _:`). Leaving out a variant causes a compile-time error.
+2. **Payload Binding**: Payload variables (like `e` in `case NotFound(e):`) are bound with their exact concrete type within the case block.
+3. **Expressions & Multi-Case Arms**: `switch` can be used directly as an expression (`msg := switch res { ... }`), and non-binding patterns (such as error types without payload bindings, literals, ranges, and enums) can share a single body via comma separation (`case NotFound(_), PermissionDenied(_):`).
+
+For pure optionals (`T?`), you can unwrap cleanly with `guard x := opt else { return ... }`, `if x := opt { ... }`, or `??`.
 
 ---
 

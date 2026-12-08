@@ -7,6 +7,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-08
+
+### Added
+
+* **Optional Binding (`guard x := opt else { ... }` & `if x := opt { ... }`)**:
+  * Added `StmtKind::GuardLet`, `StmtKind::IfLet`, and optional binding support inside `if` expressions (`ExprKind::IfExpr`) across `src/frontend/ast.rs`, `src/frontend/parser_stmt.rs`, `src/frontend/check.rs`, and `src/ir/`.
+  * Strictly requires `T?` optional values, enforces that `guard` `else` blocks diverge (`return`, `break`, `continue`, `fail`), keeps unwrapped `x: T` scoped strictly to the post-`guard` block or `if` `then` branch (never leaking into `else`), and lowers cleanly without new VM opcodes.
+* **`if` and `switch` Expressions**:
+  * Allowed `if ... { ... } else { ... }` (including `else if` chains and `if x := opt`) and `switch ... { ... }` directly in value-producing positions (`:=`, `return`, function calls, struct fields) with branch-type unification, diverging branch handling, nested `temp_floor` register preservation, and tail-branch promotion.
+* **Switch Literals, Integer Ranges & Multi-Case Arms**:
+  * Added `TokenKind::DotDotEq` (`..=`) in `src/frontend/lexer.rs` and `PatternKind::{IntLit, StringLit, BoolLit, IntRange, Or}` in `src/frontend/ast.rs`, `src/frontend/parser_stmt.rs`, `src/frontend/check.rs`, and `src/ir/lower_loops.rs`.
+  * Enforces exhaustiveness across `Bool` (`true` + `false`), `Enum`/`DataEnum`, open domains (`Int`, `String`), and switch expressions, while lowering dense integer literal/range switches through `Op::SwitchIntImm` jump tables.
+* **Built-In Linter (`conduit lint` & LSP Warnings)**:
+  * Added `src/lint.rs` with 12 static/typed rules (`discarded-error`, `unreachable-code`, `self-comparison`, `sql-interpolation`, `unused-var`, `unused-param`, `unnecessary-mut`, `unused-import`, `redundant-bool`, `prefer-compound-assign`, `prefer-map-literal`, `empty-block`), inline `// lint-ignore: ...` suppression, `--deny-warnings`, `--ignore`, `--json`, and LSP `severity: 2` (`conduit-lint`) diagnostics in `src/lsp.rs`.
+
+### Documentation & Tooling
+
+* Updated `src/fmt.rs` (switch expression formatting), `editors/textmate/conduit.tmLanguage.json` (`..=`), `docs/src/language/{control-flow,errors}.md`, `docs/src/getting-started/{installation,cli,editors}.md`, `examples/` (modernized to `0.4.1`–`0.4.2` syntax and `conduit lint --deny-warnings` clean), `ROADMAP.md`, and bumped crate/extension version to `0.4.2`.
+
 ## [0.4.1] - 2026-12-08
 
 ### Added

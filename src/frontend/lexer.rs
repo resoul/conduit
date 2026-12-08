@@ -80,6 +80,7 @@ pub enum TokenKind {
     QuestionQuestion,
     QuestionDot,
     Question,
+    DotDotEq,
     DotDot,
     Dot,
     Hash,
@@ -471,7 +472,12 @@ impl<'a> Lexer<'a> {
             '.' => {
                 if self.peek_char() == Some('.') {
                     self.bump_char();
-                    TokenKind::DotDot
+                    if self.peek_char() == Some('=') {
+                        self.bump_char();
+                        TokenKind::DotDotEq
+                    } else {
+                        TokenKind::DotDot
+                    }
                 } else {
                     TokenKind::Dot
                 }

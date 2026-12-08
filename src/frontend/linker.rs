@@ -607,13 +607,92 @@ pub(crate) fn bind_pat_names(pat: &Pattern, scope: &mut HashSet<String>) {
                 }
             }
         }
-        PatternKind::Tuple(ps) => {
+        PatternKind::Tuple(ps) | PatternKind::Or(ps) => {
             for p in ps {
                 bind_pat_names(p, scope);
             }
         }
-        PatternKind::Nil | PatternKind::Wildcard => {}
+        PatternKind::Nil
+        | PatternKind::Wildcard
+        | PatternKind::IntLit(_)
+        | PatternKind::StringLit(_)
+        | PatternKind::BoolLit(_)
+        | PatternKind::IntRange { .. } => {}
     }
+}
+
+fn rewrite_case_pattern(pat: &mut Pattern, env: &RewriteEnv) -> Result<(), String> {
+    match &mut pat.kind {
+        PatternKind::Or(pats) => {
+            for p in pats {
+                rewrite_case_pattern(p, env)?;
+            }
+        }
+        PatternKind::Ident(name) => {
+            if let Some(dot) = name.find('.') {
+                let first = &name[..dot];
+                let rest = &name[dot + 1..];
+                if let Some(exports) = env.ns_map.get(first)
+                    && let Some(dot2) = rest.find('.')
+                {
+                    let (ename, vname) = (&rest[..dot2], &rest[dot2 + 1..]);
+                    if let Some(resolved) = exports.get(ename) {
+                        *name = format!("{}.{}", resolved, vname);
+                    }
+                } else if let Some(resolved) = env.sym_map.get(first) {
+                    *name = format!("{}.{}", resolved, rest);
+                }
+            }
+        }
+        PatternKind::Type { name, .. } => {
+            if let Some(dot) = name.find('.') {
+                let (ns, member) = (&name[..dot], &name[dot + 1..]);
+                if let Some(exports) = env.ns_map.get(ns) {
+                    if let Some((ename, vname)) = member.split_once('.') {
+                        if let Some(resolved) = exports.get(ename) {
+                            *name = format!("{}.{}", resolved, vname);
+                        } else {
+                            return Err(format!(
+                                "Module alias '{}' has no exported enum '{}'",
+                                ns, ename
+                            ));
+                        }
+                    } else if let Some(resolved) = exports.get(member) {
+                        *name = resolved.clone();
+                    } else {
+                        return Err(format!(
+                            "Module alias '{}' has no exported type '{}'",
+                            ns, member
+                        ));
+                    }
+                } else if let Some(scoped) = env.nat_ns_rename.get(ns) {
+                    *name = format!("{}.{}", scoped, member);
+                } else if let Some(mapped) = env.sym_map.get(ns) {
+                    *name = format!("{}.{}", mapped, member);
+                }
+            } else if let Some(mapped) = env.sym_map.get(name) {
+                *name = mapped.clone();
+            }
+        }
+        PatternKind::EnumVariant { enum_name, .. } => {
+            if let Some((ns, ename)) = enum_name.split_once('.') {
+                if let Some(exports) = env.ns_map.get(ns) {
+                    if let Some(resolved) = exports.get(ename) {
+                        *enum_name = resolved.clone();
+                    } else {
+                        return Err(format!(
+                            "Module alias '{}' has no exported enum '{}'",
+                            ns, ename
+                        ));
+                    }
+                }
+            } else if let Some(mapped) = env.sym_map.get(enum_name) {
+                *enum_name = mapped.clone();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn rewrite_block_stmts(
@@ -666,12 +745,39 @@ fn rewrite_block_stmts(
                     rewrite_block_stmts(eb, env, scopes)?;
                 }
             }
+            StmtKind::IfLet {
+                name,
+                value,
+                then_block,
+                else_block,
+            } => {
+                rewrite_expr(value, env, scopes)?;
+                let mut then_scope = HashSet::new();
+                then_scope.insert(name.clone());
+                scopes.push(then_scope);
+                rewrite_block_stmts(then_block, env, scopes)?;
+                scopes.pop();
+                if let Some(eb) = else_block {
+                    rewrite_block_stmts(eb, env, scopes)?;
+                }
+            }
             StmtKind::Guard {
                 condition,
                 else_block,
             } => {
                 rewrite_expr(condition, env, scopes)?;
                 rewrite_block_stmts(else_block, env, scopes)?;
+            }
+            StmtKind::GuardLet {
+                name,
+                value,
+                else_block,
+            } => {
+                rewrite_expr(value, env, scopes)?;
+                rewrite_block_stmts(else_block, env, scopes)?;
+                if let Some(top) = scopes.last_mut() {
+                    top.insert(name.clone());
+                }
             }
             StmtKind::ForIn {
                 pattern,
@@ -695,68 +801,7 @@ fn rewrite_block_stmts(
             StmtKind::Switch { expr, cases } => {
                 rewrite_expr(expr, env, scopes)?;
                 for case in cases {
-                    if let PatternKind::Ident(name) = &mut case.pattern.kind
-                        && let Some(dot) = name.find('.')
-                    {
-                        let first = &name[..dot];
-                        let rest = &name[dot + 1..];
-                        if let Some(exports) = env.ns_map.get(first)
-                            && let Some(dot2) = rest.find('.')
-                        {
-                            let (ename, vname) = (&rest[..dot2], &rest[dot2 + 1..]);
-                            if let Some(resolved) = exports.get(ename) {
-                                *name = format!("{}.{}", resolved, vname);
-                            }
-                        } else if let Some(resolved) = env.sym_map.get(first) {
-                            *name = format!("{}.{}", resolved, rest);
-                        }
-                    }
-                    if let PatternKind::Type { name, .. } = &mut case.pattern.kind {
-                        if let Some(dot) = name.find('.') {
-                            let (ns, member) = (&name[..dot], &name[dot + 1..]);
-                            if let Some(exports) = env.ns_map.get(ns) {
-                                if let Some((ename, vname)) = member.split_once('.') {
-                                    if let Some(resolved) = exports.get(ename) {
-                                        *name = format!("{}.{}", resolved, vname);
-                                    } else {
-                                        return Err(format!(
-                                            "Module alias '{}' has no exported enum '{}'",
-                                            ns, ename
-                                        ));
-                                    }
-                                } else if let Some(resolved) = exports.get(member) {
-                                    *name = resolved.clone();
-                                } else {
-                                    return Err(format!(
-                                        "Module alias '{}' has no exported type '{}'",
-                                        ns, member
-                                    ));
-                                }
-                            } else if let Some(scoped) = env.nat_ns_rename.get(ns) {
-                                *name = format!("{}.{}", scoped, member);
-                            } else if let Some(mapped) = env.sym_map.get(ns) {
-                                *name = format!("{}.{}", mapped, member);
-                            }
-                        } else if let Some(mapped) = env.sym_map.get(name) {
-                            *name = mapped.clone();
-                        }
-                    }
-                    if let PatternKind::EnumVariant { enum_name, .. } = &mut case.pattern.kind {
-                        if let Some((ns, ename)) = enum_name.split_once('.') {
-                            if let Some(exports) = env.ns_map.get(ns) {
-                                if let Some(resolved) = exports.get(ename) {
-                                    *enum_name = resolved.clone();
-                                } else {
-                                    return Err(format!(
-                                        "Module alias '{}' has no exported enum '{}'",
-                                        ns, ename
-                                    ));
-                                }
-                            }
-                        } else if let Some(mapped) = env.sym_map.get(enum_name) {
-                            *enum_name = mapped.clone();
-                        }
-                    }
+                    rewrite_case_pattern(&mut case.pattern, env)?;
                     let mut case_scope = HashSet::new();
                     bind_pat_names(&case.pattern, &mut case_scope);
                     scopes.push(case_scope);
@@ -859,6 +904,35 @@ fn rewrite_expr(
             scopes.push(params.iter().map(|p| p.name.clone()).collect());
             rewrite_block_stmts(body, env, scopes)?;
             scopes.pop();
+        }
+        ExprKind::IfExpr {
+            binding,
+            condition,
+            then_block,
+            else_block,
+        } => {
+            rewrite_expr(condition, env, scopes)?;
+            if let Some(b) = binding {
+                let mut ts = HashSet::new();
+                ts.insert(b.clone());
+                scopes.push(ts);
+                rewrite_block_stmts(then_block, env, scopes)?;
+                scopes.pop();
+            } else {
+                rewrite_block_stmts(then_block, env, scopes)?;
+            }
+            rewrite_block_stmts(else_block, env, scopes)?;
+        }
+        ExprKind::SwitchExpr { expr, cases } => {
+            rewrite_expr(expr, env, scopes)?;
+            for case in cases {
+                rewrite_case_pattern(&mut case.pattern, env)?;
+                let mut case_scope = HashSet::new();
+                bind_pat_names(&case.pattern, &mut case_scope);
+                scopes.push(case_scope);
+                rewrite_block_stmts(&mut case.body, env, scopes)?;
+                scopes.pop();
+            }
         }
         ExprKind::String(s) => {
             if s.contains('{') {

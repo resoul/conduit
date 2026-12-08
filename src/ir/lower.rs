@@ -726,12 +726,15 @@ pub(crate) struct FnLowerer<'a, 'b> {
     next_local_o: u16,
     pub(crate) local_s_end: u16,
     local_o_end: u16,
+    pub(crate) temp_floor_s: u16,
+    pub(crate) temp_floor_o: u16,
     pub temp_s: u16,
     pub temp_o: u16,
     pub max_s: u16,
     pub max_o: u16,
     pub compact_enums: HashMap<u16, CompactEnum>,
     pub stmt_slots: HashMap<usize, VarSlot>,
+    pub expr_slots: HashMap<usize, VarSlot>,
     pub pat_slots: HashMap<(usize, String), VarSlot>,
     pub loop_slots: HashMap<usize, LoopPrealloc>,
     pub(crate) hoisted_ints: HashMap<i64, u16>,
@@ -750,10 +753,11 @@ pub(crate) struct FnLowerer<'a, 'b> {
     pub(crate) defer_idx_s: u16,
     pub(crate) defer_id_s: u16,
     pub(crate) defer_epilogue_jumps: Vec<usize>,
+    pub(crate) defer_blocks: HashMap<usize, std::sync::Arc<Block>>,
     pub(crate) defer_sites: Vec<DeferSite>,
 }
 
-pub(crate) type DeferSite = (Block, Vec<HashMap<String, (VarSlot, Type)>>);
+pub(crate) type DeferSite = (std::sync::Arc<Block>, Vec<HashMap<String, (VarSlot, Type)>>);
 
 impl<'a, 'b> FnLowerer<'a, 'b> {
     fn new(
@@ -805,12 +809,15 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             next_local_o: o_idx,
             local_s_end: s_idx,
             local_o_end: o_idx,
+            temp_floor_s: s_idx,
+            temp_floor_o: o_idx,
             temp_s: s_idx,
             temp_o: o_idx,
             max_s: s_idx,
             max_o: o_idx,
             compact_enums: HashMap::new(),
             stmt_slots: HashMap::new(),
+            expr_slots: HashMap::new(),
             pat_slots: HashMap::new(),
             loop_slots: HashMap::new(),
             hoisted_ints: HashMap::new(),
@@ -829,6 +836,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             defer_idx_s: 0,
             defer_id_s: 0,
             defer_epilogue_jumps: Vec::new(),
+            defer_blocks: HashMap::new(),
             defer_sites: Vec::new(),
         }
     }
@@ -871,6 +879,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         self.local_s_end = self.next_local_s;
         self.local_o_end = self.next_local_o;
+        self.temp_floor_s = self.local_s_end;
+        self.temp_floor_o = self.local_o_end;
         self.temp_s = self.local_s_end;
         self.temp_o = self.local_o_end;
         self.max_s = self.local_s_end;
@@ -1007,8 +1017,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     }
 
     pub(crate) fn reset_temps(&mut self) {
-        self.temp_s = self.local_s_end;
-        self.temp_o = self.local_o_end;
+        self.temp_s = self.temp_floor_s;
+        self.temp_o = self.temp_floor_o;
     }
 
     pub(crate) fn alloc_temp_s(&mut self) -> u16 {
@@ -1254,6 +1264,60 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.lower_block_stmts(&else_block.stmts)?;
                 self.patch_here(jt_pc);
             }
+            StmtKind::GuardLet { name, value, else_block } => {
+                let slot = self.stmt_slots[&skey];
+                let opt_obj = self.lower_obj(value)?;
+                let emp = self.alloc_temp_o();
+                let emp_idx = self.mc.intern_empty()?;
+                self.ops.push(Op::LoadConstObj { dst_obj: emp, idx: emp_idx });
+                let is_nil = self.alloc_temp_s();
+                self.ops.push(Op::EqObj { dst_s: is_nil, a_obj: opt_obj, b_obj: emp });
+                let jf_some = self.ops.len();
+                self.ops.push(Op::JumpIfFalse { cond: is_nil, target: 0 });
+                self.lower_block_stmts(&else_block.stmts)?;
+                self.patch_here(jf_some);
+                let inner_ty = crate::frontend::check::unwrap_optional_inner(&value.ty)
+                    .ok_or_else(|| "guard := requires Optional".to_string())?;
+                if slot.is_scalar {
+                    self.ops.push(Op::UnboxScalar { dst_s: slot.reg, src_obj: opt_obj });
+                } else {
+                    self.ops.push(Op::MoveObj { dst_obj: slot.reg, src: opt_obj });
+                }
+                self.bind_var(name.clone(), slot, inner_ty);
+            }
+            StmtKind::IfLet { name, value, then_block, else_block } => {
+                let slot = self.stmt_slots[&skey];
+                let opt_obj = self.lower_obj(value)?;
+                let emp = self.alloc_temp_o();
+                let emp_idx = self.mc.intern_empty()?;
+                self.ops.push(Op::LoadConstObj { dst_obj: emp, idx: emp_idx });
+                let is_nil = self.alloc_temp_s();
+                self.ops.push(Op::EqObj { dst_s: is_nil, a_obj: opt_obj, b_obj: emp });
+                let jt_nil = self.ops.len();
+                self.ops.push(Op::JumpIfTrue { cond: is_nil, target: 0 });
+                let inner_ty = crate::frontend::check::unwrap_optional_inner(&value.ty)
+                    .ok_or_else(|| "if := requires Optional".to_string())?;
+                if slot.is_scalar {
+                    self.ops.push(Op::UnboxScalar { dst_s: slot.reg, src_obj: opt_obj });
+                } else {
+                    self.ops.push(Op::MoveObj { dst_obj: slot.reg, src: opt_obj });
+                }
+                self.scopes.push(HashMap::new());
+                self.bind_var(name.clone(), slot, inner_ty);
+                for s in &then_block.stmts {
+                    self.lower_stmt(s)?;
+                }
+                self.scopes.pop();
+                if let Some(eb) = else_block {
+                    let j_end = self.ops.len();
+                    self.ops.push(Op::Jump { target: 0 });
+                    self.patch_here(jt_nil);
+                    self.lower_block_stmts(&eb.stmts)?;
+                    self.patch_here(j_end);
+                } else {
+                    self.patch_here(jt_nil);
+                }
+            }
             StmtKind::ForIn { pattern, iterable, body } => {
                 self.flush_hoisted_constants_if_outer()?;
                 self.lower_for_in(skey, pattern, iterable, body)?;
@@ -1267,7 +1331,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             StmtKind::Switch { expr, cases } => self.lower_switch(expr, cases)?,
             StmtKind::Defer(block) => {
                 let site_id = self.defer_sites.len();
-                self.defer_sites.push((block.clone(), self.scopes.clone()));
+                let owned = self
+                    .defer_blocks
+                    .get(&skey)
+                    .cloned()
+                    .unwrap_or_else(|| std::sync::Arc::new(block.clone()));
+                self.defer_sites.push((owned, self.scopes.clone()));
                 let id_s = self.alloc_temp_s();
                 self.ops.push(Op::LoadImmInt {
                     dst: id_s,

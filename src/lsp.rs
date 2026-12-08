@@ -148,10 +148,40 @@ fn validate_and_cache(
     let overrides = build_overrides(documents);
     match check_file_with_overrides(&path, &overrides) {
         Ok((prog, checked)) => {
+            let doc_text = documents.get(uri).map(|s| s.as_str()).unwrap_or("");
+            let warnings = crate::lint::lint_checked(
+                &prog,
+                &checked,
+                doc_text,
+                Some(&path),
+                &crate::lint::LintConfig::default(),
+            );
+            let entries: Vec<String> = warnings
+                .iter()
+                .map(|w| {
+                    let l = w.line.saturating_sub(1);
+                    let c = w.col.saturating_sub(1);
+                    let msg = if let Some(ref help) = w.help {
+                        format!("{} ({})", w.message, help)
+                    } else {
+                        w.message.clone()
+                    };
+                    format!(
+                        r#"{{"range":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}},"severity":2,"source":"conduit-lint","code":"{}","message":"{}"}}"#,
+                        l,
+                        c,
+                        l,
+                        c + 1,
+                        w.code,
+                        escape_json(&msg)
+                    )
+                })
+                .collect();
             cache.insert(uri.to_string(), (prog, checked));
             format!(
-                r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{}","diagnostics":[]}}}}"#,
-                escape_json(uri)
+                r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{}","diagnostics":[{}]}}}}"#,
+                escape_json(uri),
+                entries.join(",")
             )
         }
         Err(err) => format_diagnostics(uri, &path, &err),
@@ -1009,5 +1039,24 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(r#""diagnostics":[]"#), "unexpected diag: {text}");
         assert!(text.contains("func log.<level>(msg: String)"), "missing hover: {text}");
+    }
+
+    #[test]
+    fn lsp_publishes_lint_warnings_with_severity_2() {
+        let src = "func demo(a: Int) -> Int {\n    unused_x := 1\n    var keep = 2\n    return a + keep\n}\n";
+        let init = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        let open = frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/test_lint.cdt","text":"{}"}}}}}}"#,
+            escape_json(src)
+        ));
+        let exit = frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+        let input = format!("{}{}{}", init, open, exit);
+        let mut out = Vec::new();
+        run_server_loop(io::Cursor::new(input.as_bytes()), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(r#""severity":2"#), "expected warning severity: {text}");
+        assert!(text.contains(r#""source":"conduit-lint""#), "missing lint source: {text}");
+        assert!(text.contains(r#""code":"unused-var""#), "missing unused-var: {text}");
+        assert!(text.contains(r#""code":"unnecessary-mut""#), "missing unnecessary-mut: {text}");
     }
 }

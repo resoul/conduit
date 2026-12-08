@@ -141,7 +141,10 @@ fn scan_line_braces(line: &str, in_block_comment: &mut bool) -> (usize, usize, u
         i += 1;
     }
 
-    let is_switch = line.starts_with("switch ") && line.ends_with('{');
+    let is_switch = line.ends_with('{')
+        && (line.starts_with("switch ")
+            || line.contains(" switch ")
+            || line.contains("(switch "));
     (leading_closes, opens, closes, is_switch)
 }
 
@@ -198,6 +201,15 @@ mod tests {
     fn formats_ergonomics_041_syntax() {
         let raw = "import * as log from \"cdt.log\"\n\nfunc run() -> Map<String, Int> {\nvar x = 1\nx += 2\nvar m: Map<String, Int> = [:]\nlog.error(\"bad\")\nreturn [\"a\": 1, \"b\": x]\n}\n";
         let expected = "import * as log from \"cdt.log\"\n\nfunc run() -> Map<String, Int> {\n    var x = 1\n    x += 2\n    var m: Map<String, Int> = [:]\n    log.error(\"bad\")\n    return [\"a\": 1, \"b\": x]\n}\n";
+        let once = format_source(raw);
+        assert_eq!(once, expected);
+        assert_eq!(format_source(&once), expected);
+    }
+
+    #[test]
+    fn formats_control_flow_042_syntax() {
+        let raw = "func f(opt: Int?, code: Int) -> String {\nguard n := opt else {\nreturn \"none\"\n}\nif x := opt {\nprint(x)\n}\nlabel := switch code {\ncase 200..=299:\n\"ok\"\ncase 401, 403:\n\"auth\"\ncase _:\n\"other\"\n}\ntag := if n > 0 {\n\"pos\"\n} else {\n\"nonpos\"\n}\nreturn label + tag\n}\n";
+        let expected = "func f(opt: Int?, code: Int) -> String {\n    guard n := opt else {\n        return \"none\"\n    }\n    if x := opt {\n        print(x)\n    }\n    label := switch code {\n        case 200..=299:\n            \"ok\"\n        case 401, 403:\n            \"auth\"\n        case _:\n            \"other\"\n    }\n    tag := if n > 0 {\n        \"pos\"\n    } else {\n        \"nonpos\"\n    }\n    return label + tag\n}\n";
         let once = format_source(raw);
         assert_eq!(once, expected);
         assert_eq!(format_source(&once), expected);

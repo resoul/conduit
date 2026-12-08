@@ -848,3 +848,313 @@ func test_map_literals() -> String {
     )
     .expect("typed constructors and trailing comma lists must keep working");
 }
+
+#[test]
+fn optional_binding_guard_and_if_let_semantics() {
+    let src = r#"
+import * as cache from "cdt.cache"
+
+struct Boxed {
+    label: String
+}
+
+func use_guard(a: Int?, b: String?, c: Boxed?) -> String {
+    guard x := a else {
+        return "no_a"
+    }
+    guard s := b else {
+        return "no_b:{x}"
+    }
+    guard bx := c else {
+        return "no_c"
+    }
+    return "{x}:{s}:{bx.label}"
+}
+
+func use_if_let(opt: Int?, other: Int?) -> Int {
+    var acc = 0
+    if x := opt {
+        acc += x
+    } else if y := other {
+        acc += y * 10
+    } else {
+        acc -= 1
+    }
+    return acc
+}
+
+func helper_guard_defer(opt: Int?, xs: [Int?]) -> Int {
+    defer {
+        _ok := cache.open("042_guard_defer").set("ran", "yes")
+    }
+    guard base := opt else {
+        return -100
+    }
+    var sum = base
+    for item in xs {
+        guard v := item else {
+            continue
+        }
+        if v < 0 {
+            break
+        }
+        sum += v
+    }
+    return sum
+}
+
+func loop_guard_and_defer(items: [Int?], guard_opt: Int?) -> String {
+    c := cache.open("042_guard_defer")
+    _d := c.set("ran", "no")
+    r := helper_guard_defer(guard_opt, items)
+    ran := c.get("ran") ?? "no"
+    return "{r}:{ran}"
+}
+
+func run_loop_guard() -> String {
+    var xs: [Int?] = [2, nil, 5, -1, 100]
+    r1 := loop_guard_and_defer(xs, 10)
+    r2 := loop_guard_and_defer(xs, nil)
+    return "{r1}|{r2}"
+}
+"#;
+    let m = compile_source(src).expect("optional binding program should compile");
+    let mut vm = Vm::new();
+
+    // guard none paths and all-some path
+    let empty_obj = vm.call_obj(&m, m.func_id("use_guard").unwrap(), &[], &[Obj::Empty, Obj::str("hi"), Obj::Empty]).unwrap();
+    assert_eq!(empty_obj, Obj::str("no_a"));
+
+    let mid_obj = vm.call_obj(&m, m.func_id("use_guard").unwrap(), &[], &[Obj::boxed_int(7), Obj::Empty, Obj::Empty]).unwrap();
+    assert_eq!(mid_obj, Obj::str("no_b:7"));
+
+    // if := then / else-if / else
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("use_if_let").unwrap(), &[], &[Obj::boxed_int(5), Obj::boxed_int(2)]).unwrap() as i64,
+        5
+    );
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("use_if_let").unwrap(), &[], &[Obj::Empty, Obj::boxed_int(3)]).unwrap() as i64,
+        30
+    );
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("use_if_let").unwrap(), &[], &[Obj::Empty, Obj::Empty]).unwrap() as i64,
+        -1
+    );
+
+    assert_eq!(
+        vm.call_obj(&m, m.func_id("run_loop_guard").unwrap(), &[], &[]).unwrap(),
+        Obj::str("17:yes|-100:yes")
+    );
+
+    // Negative compile checks
+    let non_opt_g = check_source("func f() -> Int {\n guard x := 42 else { return 0 }\n return x\n}").expect_err("guard on non-optional must fail");
+    assert!(non_opt_g.contains("optional"), "got: {non_opt_g}");
+
+    assert!(check_source("func f() { if x := \"hi\" { print(x) } }").is_err());
+
+    let non_div_g = check_source("func f(opt: Int?) -> Int {\n guard x := opt else { print(\"oops\") }\n return x\n}").expect_err("non-diverging guard else must fail");
+    assert!(non_div_g.contains("exit"), "got: {non_div_g}");
+
+    let non_div_bool_g = check_source("func f(b: Bool) -> Int {\n guard b else { print(\"oops\") }\n return 1\n}").expect_err("non-diverging bool guard else must fail");
+    assert!(non_div_bool_g.contains("exit"), "got: {non_div_bool_g}");
+
+    // Bound variable must not be visible in else block or outside `if x := opt`
+    assert!(check_source("func f(opt: Int?) -> Int {\n guard x := opt else { return x }\n return 0\n}").is_err());
+    assert!(check_source("func f(opt: Int?) -> Int {\n if x := opt { return 1 } else { return x }\n return 0\n}").is_err());
+    assert!(check_source("func f(opt: Int?) -> Int {\n if x := opt { print(x) }\n return x\n}").is_err());
+}
+
+#[test]
+fn if_and_switch_expressions_divergence_and_temp_isolation() {
+    let src = r#"
+struct Pair {
+    tag: String
+    score: Int
+}
+
+func make_score(flag: Bool, opt: Int?, base: Int) -> Int {
+    // Nested expression inside arithmetic tests temp_floor preservation
+    extra := base + (if opt_v := opt {
+        tmp := opt_v * 2
+        tmp + 1
+    } else if flag {
+        return -99
+    } else {
+        10
+    })
+    return extra
+}
+
+func nested_and_map(flag: Bool, code: Int) -> String {
+    var m: Map<String, Int> = if flag { [:] } else { ["k": 5] }
+    p := Pair(
+        tag: switch code {
+            case 200..=299:
+                prefix := "ok"
+                if code == 201 { "{prefix}-created" } else { prefix }
+            case 401, 403: "auth"
+            case _: "other"
+        },
+        score: if flag { 1 } else { 2 },
+    )
+    mlen := m.len()
+    return "{p.tag}:{p.score}:{mlen}"
+}
+
+func opt_nil_branch(flag: Bool) -> Int? {
+    return if flag { 42 } else { nil }
+}
+
+func take_int(n: Int) -> Int {
+    return n + 1
+}
+
+func both_diverge(flag: Bool) -> Int {
+    (if flag { return 100 } else { return 200 })
+    return take_int(if flag { return 1 } else { return 2 })
+}
+"#;
+    let m = compile_source(src).expect("if/switch expression program should compile");
+    let mut vm = Vm::new();
+
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("make_score").unwrap(), &[0, 5], &[Obj::boxed_int(3)]).unwrap() as i64,
+        12
+    );
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("make_score").unwrap(), &[1, 5], &[Obj::Empty]).unwrap() as i64,
+        -99
+    );
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("make_score").unwrap(), &[0, 5], &[Obj::Empty]).unwrap() as i64,
+        15
+    );
+
+    assert_eq!(
+        vm.call_obj(&m, m.func_id("nested_and_map").unwrap(), &[1, 201], &[]).unwrap(),
+        Obj::str("ok-created:1:0")
+    );
+    assert_eq!(
+        vm.call_obj(&m, m.func_id("nested_and_map").unwrap(), &[0, 403], &[]).unwrap(),
+        Obj::str("auth:2:1")
+    );
+
+    assert_eq!(
+        vm.call_obj(&m, m.func_id("opt_nil_branch").unwrap(), &[1], &[]).unwrap(),
+        Obj::boxed_int(42)
+    );
+    assert_eq!(
+        vm.call_obj(&m, m.func_id("opt_nil_branch").unwrap(), &[0], &[]).unwrap(),
+        Obj::Empty
+    );
+    assert_eq!(
+        vm.call_scalar(&m, m.func_id("both_diverge").unwrap(), &[1], &[]).unwrap() as i64,
+        100
+    );
+
+    // Negative checks
+    assert!(check_source("func f(c: Bool) -> Int { return if c { 1 } }").is_err());
+    assert!(check_source("func f(c: Bool) -> Int { x := if c { 1 } else { \"bad\" }\n return 0 }").is_err());
+    assert!(check_source("func f(c: Bool) -> Int { return if c { x := 1 } else { 2 } }").is_err());
+    assert!(check_source("func f(x: Int?) -> Int { return switch x { case nil: 0 } }").is_err());
+}
+
+#[test]
+fn switch_literals_ranges_multi_cases_exhaustiveness_and_bundle() {
+    let src = r#"
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+enum Shape {
+    Point,
+    Circle(r: Int),
+}
+
+func dense_code(n: Int) -> String {
+    return switch n {
+        case -1: "neg"
+        case 0..=2: "low"
+        case 3..5: "mid"
+        case 6, 7: "high"
+        case _: "other"
+    }
+}
+
+func classify_method(m: String) -> String {
+    return switch m {
+        case "GET": "read"
+        case "POST", "PUT", "PATCH": "write"
+        case _: "other"
+    }
+}
+
+func flip_bool(b: Bool) -> Int {
+    return switch b {
+        case true: 1
+        case false: 0
+    }
+}
+
+func classify_enums(c: Color, s: Shape) -> String {
+    cname := switch c {
+        case Color.Red, Color.Blue: "rb"
+        case Color.Green: "g"
+    }
+    sname := switch s {
+        case Shape.Point, Shape.Circle(_): "shape"
+    }
+    return "{cname}:{sname}"
+}
+
+func run_bundle(n: Int, c: Color) -> String {
+    guard v := if n > 0 { n * 10 } else { nil } else {
+        dc_neg := dense_code(n)
+        return "neg:{dc_neg}"
+    }
+    dc := dense_code(n)
+    mc := classify_method("PUT")
+    fb := flip_bool(true)
+    ec := classify_enums(c, Shape.Point)
+    return "{v}:{dc}:{mc}:{fb}:{ec}"
+}
+"#;
+    let m = compile_source(src).expect("switch patterns program should compile");
+    let dense_fid = m.func_id("dense_code").unwrap();
+    assert!(
+        m.functions[dense_fid as usize]
+            .ops
+            .iter()
+            .any(|op| matches!(op, crate::vm::opcode::Op::SwitchIntImm { .. })),
+        "dense integer literal/range switch should emit SwitchIntImm"
+    );
+
+    let fid = m.func_id("run_bundle").unwrap();
+    let mut vm = Vm::new();
+    let r1 = vm.call_obj(&m, fid, &[4, 0], &[]).unwrap();
+    assert_eq!(r1, Obj::str("40:mid:write:1:rb:shape"));
+    let r2 = vm.call_obj(&m, fid, &[(-1i64) as u64, 1], &[]).unwrap();
+    assert_eq!(r2, Obj::str("neg:neg"));
+
+    // .cdtb bundle roundtrip
+    let bytes = crate::ir::bundle::encode_bundle(&m, fid, 0).expect("bundle encode");
+    let (loaded, loaded_fid, _) =
+        crate::ir::bundle::decode_bundle(&bytes).expect("bundle decode");
+    let mut vm2 = Vm::new();
+    assert_eq!(
+        vm2.call_obj(&loaded, loaded_fid, &[7, 2], &[]).unwrap(),
+        Obj::str("70:high:write:1:rb:shape")
+    );
+
+    // Exhaustiveness & pattern validation failures
+    assert!(check_source("func f(n: Int) -> Int { switch n { case 1: return 1 }\n return 0 }").is_err());
+    assert!(check_source("func f(s: String) -> Int { switch s { case \"a\": return 1 }\n return 0 }").is_err());
+    assert!(check_source("func f(b: Bool) -> Int { switch b { case true: return 1 }\n return 0 }").is_err());
+    assert!(check_source("func f(n: Int) -> Int { switch n { case 5..=3: return 1\n case _: return 0 } }").is_err());
+    assert!(check_source("func f(n: Int) -> Int { switch n { case 5..5: return 1\n case _: return 0 } }").is_err());
+    assert!(check_source("func f(n: Int) -> Int { switch n { case \"x\": return 1\n case _: return 0 } }").is_err());
+    assert!(check_source("func f(x: Int | String) -> Int { return switch x { case Int(a), String(b): 1 } }").is_err());
+}

@@ -268,12 +268,39 @@ fn collect_block_refs(
                     collect_block_refs(eb, checked, struct_fields, scopes, out);
                 }
             }
+            StmtKind::IfLet {
+                name,
+                value,
+                then_block,
+                else_block,
+            } => {
+                collect_expr_refs(value, checked, struct_fields, scopes, out);
+                let mut ts = HashSet::new();
+                ts.insert(name.clone());
+                scopes.push(ts);
+                collect_block_refs(then_block, checked, struct_fields, scopes, out);
+                scopes.pop();
+                if let Some(eb) = else_block {
+                    collect_block_refs(eb, checked, struct_fields, scopes, out);
+                }
+            }
             StmtKind::Guard {
                 condition,
                 else_block,
             } => {
                 collect_expr_refs(condition, checked, struct_fields, scopes, out);
                 collect_block_refs(else_block, checked, struct_fields, scopes, out);
+            }
+            StmtKind::GuardLet {
+                name,
+                value,
+                else_block,
+            } => {
+                collect_expr_refs(value, checked, struct_fields, scopes, out);
+                collect_block_refs(else_block, checked, struct_fields, scopes, out);
+                if let Some(top) = scopes.last_mut() {
+                    top.insert(name.clone());
+                }
             }
             StmtKind::ForIn {
                 pattern,
@@ -369,6 +396,34 @@ fn collect_expr_refs(
         ExprKind::Index { target, index } => {
             collect_expr_refs(target, checked, struct_fields, scopes, out);
             collect_expr_refs(index, checked, struct_fields, scopes, out);
+        }
+        ExprKind::IfExpr {
+            binding,
+            condition,
+            then_block,
+            else_block,
+        } => {
+            collect_expr_refs(condition, checked, struct_fields, scopes, out);
+            if let Some(b) = binding {
+                let mut ts = HashSet::new();
+                ts.insert(b.clone());
+                scopes.push(ts);
+                collect_block_refs(then_block, checked, struct_fields, scopes, out);
+                scopes.pop();
+            } else {
+                collect_block_refs(then_block, checked, struct_fields, scopes, out);
+            }
+            collect_block_refs(else_block, checked, struct_fields, scopes, out);
+        }
+        ExprKind::SwitchExpr { expr, cases } => {
+            collect_expr_refs(expr, checked, struct_fields, scopes, out);
+            for c in cases {
+                let mut cs = HashSet::new();
+                bind_pat_names(&c.pattern, &mut cs);
+                scopes.push(cs);
+                collect_block_refs(&c.body, checked, struct_fields, scopes, out);
+                scopes.pop();
+            }
         }
         ExprKind::Closure { params, body, .. } => {
             scopes.push(params.iter().map(|p| p.name.clone()).collect());
@@ -592,9 +647,26 @@ fn expand_block_aliases(
                     expand_block_aliases(eb, aliases)?;
                 }
             }
+            StmtKind::IfLet {
+                value,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expand_expr_aliases(value, aliases)?;
+                expand_block_aliases(then_block, aliases)?;
+                if let Some(eb) = else_block {
+                    expand_block_aliases(eb, aliases)?;
+                }
+            }
             StmtKind::Guard {
                 condition,
                 else_block,
+            }
+            | StmtKind::GuardLet {
+                value: condition,
+                else_block,
+                ..
             } => {
                 expand_expr_aliases(condition, aliases)?;
                 expand_block_aliases(else_block, aliases)?;
@@ -677,6 +749,22 @@ fn expand_expr_aliases(
                 expand_type_expr(rt, aliases, 0)?;
             }
             expand_block_aliases(body, aliases)?;
+        }
+        ExprKind::IfExpr {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expand_expr_aliases(condition, aliases)?;
+            expand_block_aliases(then_block, aliases)?;
+            expand_block_aliases(else_block, aliases)?;
+        }
+        ExprKind::SwitchExpr { expr, cases } => {
+            expand_expr_aliases(expr, aliases)?;
+            for c in cases {
+                expand_block_aliases(&mut c.body, aliases)?;
+            }
         }
         _ => {}
     }

@@ -97,6 +97,37 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     }
 
     pub(crate) fn lower_expr_discard(&mut self, expr: &Expr) -> Result<(), String> {
+        if matches!(&expr.kind, ExprKind::IfExpr { .. } | ExprKind::SwitchExpr { .. })
+            && expr.ty == Type::Void
+        {
+            match &expr.kind {
+                ExprKind::IfExpr {
+                    binding,
+                    condition,
+                    then_block,
+                    else_block,
+                } => {
+                    self.lower_if_expr_with_out(
+                        expr,
+                        binding,
+                        condition,
+                        then_block,
+                        else_block,
+                        None,
+                    )?;
+                }
+                ExprKind::SwitchExpr { expr: scr, cases } => {
+                    let prev_fs = self.temp_floor_s;
+                    let prev_fo = self.temp_floor_o;
+                    let res = self.lower_switch_with_out(scr, cases, None);
+                    self.temp_floor_s = prev_fs;
+                    self.temp_floor_o = prev_fo;
+                    res?;
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
         if expr.ty.is_scalar() {
             let _ = self.lower_scalar(expr)?;
         } else if expr.ty.is_obj() || matches!(expr.kind, ExprKind::Try(_)) {
@@ -322,6 +353,15 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(dst_s)
             }
             ExprKind::Call { .. } => self.lower_call_scalar(expr),
+            ExprKind::IfExpr {
+                binding,
+                condition,
+                then_block,
+                else_block,
+            } => self.lower_if_expr(expr, binding, condition, then_block, else_block),
+            ExprKind::SwitchExpr { expr: scr, cases } => {
+                self.lower_switch_expr(expr, scr, cases)
+            }
             _ => Err(format!("Unsupported scalar expression {:?}", expr.kind)),
         }
     }
@@ -547,8 +587,194 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.lower_closure(params, return_type, body, &expr.ty)
             }
             ExprKind::Call { .. } => self.lower_call_obj(expr, dest),
+            ExprKind::IfExpr {
+                binding,
+                condition,
+                then_block,
+                else_block,
+            } => self.lower_if_expr(expr, binding, condition, then_block, else_block),
+            ExprKind::SwitchExpr { expr: scr, cases } => {
+                self.lower_switch_expr(expr, scr, cases)
+            }
             _ => Err(format!("Unsupported object expression {:?}", expr.kind)),
         }
+    }
+
+    pub(crate) fn lower_value_block_into(
+        &mut self,
+        block: &Block,
+        dst: u16,
+        result_ty: &Type,
+        push_scope: bool,
+    ) -> Result<(), String> {
+        if push_scope {
+            self.scopes.push(std::collections::HashMap::new());
+        }
+        let res = self.lower_value_block_inner(block, dst, result_ty);
+        if push_scope {
+            self.scopes.pop();
+        }
+        res
+    }
+
+    fn lower_value_block_inner(
+        &mut self,
+        block: &Block,
+        dst: u16,
+        result_ty: &Type,
+    ) -> Result<(), String> {
+        if crate::frontend::check::block_diverges(block) || block.stmts.is_empty() {
+            for s in &block.stmts {
+                self.lower_stmt(s)?;
+            }
+            return Ok(());
+        }
+        let last_idx = block.stmts.len() - 1;
+        for s in &block.stmts[..last_idx] {
+            self.lower_stmt(s)?;
+        }
+        self.reset_temps();
+        let StmtKind::Expr(tail_expr) = &block.stmts[last_idx].kind else {
+            self.lower_stmt(&block.stmts[last_idx])?;
+            return Ok(());
+        };
+        if result_ty.is_scalar() {
+            let r = self.lower_scalar(tail_expr)?;
+            if r != dst {
+                self.ops.push(Op::MoveScalar { dst, src: r });
+            }
+        } else if *result_ty == Type::Void {
+            self.lower_expr_discard(tail_expr)?;
+        } else {
+            let r = self.lower_obj(tail_expr)?;
+            if r != dst {
+                self.ops.push(Op::MoveObj { dst_obj: dst, src: r });
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_if_expr_with_out(
+        &mut self,
+        expr: &Expr,
+        binding: &Option<String>,
+        condition: &Expr,
+        then_block: &Block,
+        else_block: &Block,
+        out: Option<(u16, &Type)>,
+    ) -> Result<(), String> {
+        let prev_fs = self.temp_floor_s;
+        let prev_fo = self.temp_floor_o;
+        self.temp_floor_s = self.temp_s;
+        self.temp_floor_o = self.temp_o;
+
+        let res = (|| -> Result<(), String> {
+            if let Some(name) = binding {
+                let ekey = expr as *const Expr as usize;
+                let slot = self.expr_slots[&ekey];
+                let opt_obj = self.lower_obj(condition)?;
+                let emp = self.alloc_temp_o();
+                let emp_idx = self.mc.intern_empty()?;
+                self.ops.push(Op::LoadConstObj { dst_obj: emp, idx: emp_idx });
+                let is_nil = self.alloc_temp_s();
+                self.ops.push(Op::EqObj { dst_s: is_nil, a_obj: opt_obj, b_obj: emp });
+                let jt_nil = self.ops.len();
+                self.ops.push(Op::JumpIfTrue { cond: is_nil, target: 0 });
+                let inner_ty = crate::frontend::check::unwrap_optional_inner(&condition.ty)
+                    .ok_or_else(|| "if := expression requires Optional".to_string())?;
+                if slot.is_scalar {
+                    self.ops.push(Op::UnboxScalar { dst_s: slot.reg, src_obj: opt_obj });
+                } else {
+                    self.ops.push(Op::MoveObj { dst_obj: slot.reg, src: opt_obj });
+                }
+                self.scopes.push(std::collections::HashMap::new());
+                self.bind_var(name.clone(), slot, inner_ty);
+                let then_res = match out {
+                    Some((dst, rty)) => self.lower_value_block_inner(then_block, dst, rty),
+                    None => {
+                        for s in &then_block.stmts {
+                            self.lower_stmt(s)?;
+                        }
+                        Ok(())
+                    }
+                };
+                self.scopes.pop();
+                then_res?;
+                let j_end = self.ops.len();
+                self.ops.push(Op::Jump { target: 0 });
+                self.patch_here(jt_nil);
+                match out {
+                    Some((dst, rty)) => self.lower_value_block_into(else_block, dst, rty, true)?,
+                    None => self.lower_block_stmts(&else_block.stmts)?,
+                }
+                self.patch_here(j_end);
+            } else {
+                let jf = self.lower_conditional_jump(condition, false)?;
+                match out {
+                    Some((dst, rty)) => self.lower_value_block_into(then_block, dst, rty, true)?,
+                    None => self.lower_block_stmts(&then_block.stmts)?,
+                }
+                let j_end = self.ops.len();
+                self.ops.push(Op::Jump { target: 0 });
+                self.patch_here(jf);
+                match out {
+                    Some((dst, rty)) => self.lower_value_block_into(else_block, dst, rty, true)?,
+                    None => self.lower_block_stmts(&else_block.stmts)?,
+                }
+                self.patch_here(j_end);
+            }
+            Ok(())
+        })();
+
+        self.temp_floor_s = prev_fs;
+        self.temp_floor_o = prev_fo;
+        res
+    }
+
+    fn lower_if_expr(
+        &mut self,
+        expr: &Expr,
+        binding: &Option<String>,
+        condition: &Expr,
+        then_block: &Block,
+        else_block: &Block,
+    ) -> Result<u16, String> {
+        let dst = if expr.ty.is_scalar() {
+            self.alloc_temp_s()
+        } else {
+            self.alloc_temp_o()
+        };
+        self.lower_if_expr_with_out(
+            expr,
+            binding,
+            condition,
+            then_block,
+            else_block,
+            Some((dst, &expr.ty)),
+        )?;
+        Ok(dst)
+    }
+
+    fn lower_switch_expr(
+        &mut self,
+        expr: &Expr,
+        scr: &Expr,
+        cases: &[SwitchCase],
+    ) -> Result<u16, String> {
+        let dst = if expr.ty.is_scalar() {
+            self.alloc_temp_s()
+        } else {
+            self.alloc_temp_o()
+        };
+        let prev_fs = self.temp_floor_s;
+        let prev_fo = self.temp_floor_o;
+        self.temp_floor_s = self.temp_s;
+        self.temp_floor_o = self.temp_o;
+        let res = self.lower_switch_with_out(scr, cases, Some((dst, &expr.ty)));
+        self.temp_floor_s = prev_fs;
+        self.temp_floor_o = prev_fo;
+        res?;
+        Ok(dst)
     }
 
     fn lower_add_int_imm(

@@ -13,7 +13,7 @@ conduit lsp
 ```
 
 Supported capabilities:
-- **Real-time diagnostics**: Type-checks open and unsaved `.cdt` buffers (including multi-file relative imports) on open/change.
+- **Real-time diagnostics**: Type-checks open and unsaved `.cdt` buffers (including multi-file relative imports) on open/change and publishes non-fatal `conduit-lint` warning diagnostics (`severity: 2`).
 - **Hover**: Shows signatures, parameter names/types, return unions, and leading `//` comments for user-defined `func`, `struct`, `const`, and `enum` declarations, all `cdt.*` modules (`cli`, `env`, `fs`, `path`, `process`, `crypto`, `url`, `csv`, `math`, `log`, `json`, `time`, `validation`, `http`, `db`, `cron`), and built-in methods/keywords.
 - **Go to Definition (`textDocument/definition`)**: Jump (`Cmd+Click` / `F12`) to `func`, `struct`, `type`, `const`, and `enum` declarations in the current file, imported symbols, and relative `import "./..."` file paths.
 - **Document Symbols (`textDocument/documentSymbol`)**: Populates the editor Outline with `func`, `struct`, `type`, `const`, and `enum` declarations.

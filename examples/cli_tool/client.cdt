@@ -23,7 +23,7 @@ export struct RequestSummary {
 }
 
 func build_headers(header_raw: String) -> Map<String, String> {
-    hdrs := Map.from([("User-Agent", "cdt-curl/0.1")])
+    hdrs := ["User-Agent": "cdt-curl/0.1"]
     if header_raw.trim() == "" {
         return hdrs
     }

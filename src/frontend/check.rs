@@ -805,7 +805,7 @@ impl<'a> Checker<'a> {
                     self.bind(name.clone(), Type::Any);
                 }
             }
-            PatternKind::Tuple(pats) => {
+            PatternKind::Tuple(pats) | PatternKind::Or(pats) => {
                 for p in pats {
                     self.bind_pattern_any(p);
                 }
@@ -817,7 +817,13 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            PatternKind::Wildcard | PatternKind::Nil | PatternKind::Type { .. } => {}
+            PatternKind::Wildcard
+            | PatternKind::Nil
+            | PatternKind::Type { .. }
+            | PatternKind::IntLit(_)
+            | PatternKind::StringLit(_)
+            | PatternKind::BoolLit(_)
+            | PatternKind::IntRange { .. } => {}
         }
     }
 
@@ -828,7 +834,9 @@ impl<'a> Checker<'a> {
             err,
         ));
         match &stmt.kind {
-            StmtKind::Define { name, .. } if self.lookup(name).is_none() => {
+            StmtKind::Define { name, .. } | StmtKind::GuardLet { name, .. }
+                if self.lookup(name).is_none() =>
+            {
                 self.bind(name.clone(), Type::Any);
             }
             StmtKind::DestructureDefine { pattern, .. } => {
@@ -975,6 +983,31 @@ impl<'a> Checker<'a> {
                     self.check_block(eb)?;
                 }
             }
+            StmtKind::IfLet {
+                name,
+                value,
+                then_block,
+                else_block,
+            } => {
+                self.check_expr(value, None)?;
+                let Some(inner) = self.check_optional_binding_inner(&value.ty) else {
+                    return Err(format!(
+                        "'if {} := ...' requires an optional type (T?), got {}",
+                        name, value.ty
+                    ));
+                };
+                self.push_scope();
+                self.bind(name.clone(), inner);
+                for s in &mut then_block.stmts {
+                    if let Err(e) = self.check_stmt(s) {
+                        self.record_stmt_error(s, e);
+                    }
+                }
+                self.pop_scope();
+                if let Some(eb) = else_block {
+                    self.check_block(eb)?;
+                }
+            }
             StmtKind::Guard {
                 condition,
                 else_block,
@@ -987,6 +1020,33 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 self.check_block(else_block)?;
+                if !block_diverges(else_block) {
+                    return Err(
+                        "guard 'else' block must exit the current scope (via 'return', 'break', 'continue', or 'fail')"
+                            .to_string(),
+                    );
+                }
+            }
+            StmtKind::GuardLet {
+                name,
+                value,
+                else_block,
+            } => {
+                self.check_expr(value, None)?;
+                let Some(inner) = self.check_optional_binding_inner(&value.ty) else {
+                    return Err(format!(
+                        "'guard {} := ...' requires an optional type (T?), got {}",
+                        name, value.ty
+                    ));
+                };
+                self.check_block(else_block)?;
+                if !block_diverges(else_block) {
+                    return Err(
+                        "guard 'else' block must exit the current scope (via 'return', 'break', 'continue', or 'fail')"
+                            .to_string(),
+                    );
+                }
+                self.bind(name.clone(), inner);
             }
             StmtKind::ForIn {
                 pattern,
@@ -1030,58 +1090,7 @@ impl<'a> Checker<'a> {
                 self.loop_depth -= 1;
             }
             StmtKind::Switch { expr, cases } => {
-                self.check_expr(expr, None)?;
-                let mut has_catch_all = false;
-                let mut covered_variants = HashSet::new();
-                for case in cases {
-                    match &case.pattern.kind {
-                        PatternKind::Wildcard => has_catch_all = true,
-                        PatternKind::Ident(n) if !n.contains('.') => has_catch_all = true,
-                        PatternKind::Ident(n) => {
-                            if let Some((_, rhs)) = n.split_once('.') {
-                                covered_variants.insert(rhs.to_string());
-                            }
-                        }
-                        PatternKind::Type { name, .. } => {
-                            if let Some((_, rhs)) = name.rsplit_once('.') {
-                                covered_variants.insert(rhs.to_string());
-                            } else if let Type::DataEnum(ename) = &expr.ty
-                                && name == ename
-                            {
-                                has_catch_all = true;
-                            }
-                        }
-                        PatternKind::EnumVariant { variant_name, .. } => {
-                            covered_variants.insert(variant_name.clone());
-                        }
-                        _ => {}
-                    }
-                    self.push_scope();
-                    self.bind_switch_pattern(&case.pattern, &expr.ty)?;
-                    for s in &mut case.body.stmts {
-                        if let Err(e) = self.check_stmt(s) {
-                            self.record_stmt_error(s, e);
-                        }
-                    }
-                    self.pop_scope();
-                }
-                if let Type::DataEnum(ename) = &expr.ty
-                    && !has_catch_all
-                    && let Some(dvars) = self.checked.data_enums.get(ename)
-                {
-                    let missing: Vec<&str> = dvars
-                        .iter()
-                        .filter(|v| !covered_variants.contains(&v.name))
-                        .map(|v| v.name.as_str())
-                        .collect();
-                    if !missing.is_empty() {
-                        return Err(format!(
-                            "Non-exhaustive switch on enum '{}': missing variant(s) {}",
-                            ename,
-                            missing.join(", ")
-                        ));
-                    }
-                }
+                self.check_switch_common(expr, cases, None, false)?;
             }
             StmtKind::Defer(block) => {
                 if self.in_defer {
@@ -1133,6 +1142,69 @@ impl<'a> Checker<'a> {
     }
 
     fn bind_switch_pattern(&mut self, pat: &Pattern, scrutinee_ty: &Type) -> Result<(), String> {
+        match &pat.kind {
+            PatternKind::IntLit(_) => {
+                if *scrutinee_ty != Type::Int {
+                    return Err(format!(
+                        "Integer literal pattern requires Int, got {}",
+                        scrutinee_ty
+                    ));
+                }
+                return Ok(());
+            }
+            PatternKind::IntRange {
+                start,
+                end,
+                inclusive,
+            } => {
+                if *scrutinee_ty != Type::Int {
+                    return Err(format!(
+                        "Integer range pattern requires Int, got {}",
+                        scrutinee_ty
+                    ));
+                }
+                let empty = if *inclusive { start > end } else { start >= end };
+                if empty {
+                    let op = if *inclusive { "..=" } else { ".." };
+                    return Err(format!(
+                        "Empty or reversed integer range '{}{}{}' in switch pattern",
+                        start, op, end
+                    ));
+                }
+                return Ok(());
+            }
+            PatternKind::StringLit(_) => {
+                if *scrutinee_ty != Type::String {
+                    return Err(format!(
+                        "String literal pattern requires String, got {}",
+                        scrutinee_ty
+                    ));
+                }
+                return Ok(());
+            }
+            PatternKind::BoolLit(_) => {
+                if *scrutinee_ty != Type::Bool {
+                    return Err(format!(
+                        "Boolean literal pattern requires Bool, got {}",
+                        scrutinee_ty
+                    ));
+                }
+                return Ok(());
+            }
+            PatternKind::Or(pats) => {
+                for p in pats {
+                    if pattern_has_bindings(p) {
+                        return Err(
+                            "Multi-case patterns separated by ',' cannot bind variables"
+                                .to_string(),
+                        );
+                    }
+                    self.bind_switch_pattern(p, scrutinee_ty)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         if let PatternKind::Ident(pat_name) = &pat.kind
             && let Some((lhs, rhs)) = pat_name.split_once('.')
         {
@@ -1543,12 +1615,318 @@ impl<'a> Checker<'a> {
                 args,
                 named_args,
             } => self.check_call(callee, type_args, args, named_args)?,
+            ExprKind::IfExpr {
+                binding,
+                condition,
+                then_block,
+                else_block,
+            } => {
+                let extra = if let Some(name) = binding {
+                    self.check_expr(condition, None)?;
+                    let Some(inner) = self.check_optional_binding_inner(&condition.ty) else {
+                        return Err(format!(
+                            "'if {} := ...' requires an optional type (T?), got {}",
+                            name, condition.ty
+                        ));
+                    };
+                    Some((name.as_str(), inner))
+                } else {
+                    self.check_expr(condition, Some(&Type::Bool))?;
+                    if condition.ty != Type::Bool {
+                        return Err(format!(
+                            "If condition must be Bool, got {}",
+                            condition.ty
+                        ));
+                    }
+                    None
+                };
+                let then_out = self.check_value_block(then_block, expected, extra)?;
+                let else_hint_storage: Option<Type> = expected.cloned().or_else(|| {
+                    if let BranchOutcome::Value(ref t) = then_out
+                        && *t != Type::Nil
+                        && *t != Type::Any
+                    {
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                });
+                let else_out =
+                    self.check_value_block(else_block, else_hint_storage.as_ref(), None)?;
+                unify_branch_types(&[then_out, else_out], expected)?
+            }
+            ExprKind::SwitchExpr { expr: scr, cases } => {
+                self.check_switch_common(scr, cases, expected, true)?
+            }
         };
         if let Some(kind) = const_inline {
             expr.kind = kind;
         }
         expr.ty = ty;
         Ok(())
+    }
+
+    fn check_value_block(
+        &mut self,
+        block: &mut Block,
+        expected: Option<&Type>,
+        extra_binding: Option<(&str, Type)>,
+    ) -> Result<BranchOutcome, String> {
+        self.push_scope();
+        let res = self.check_value_block_inner(block, expected, extra_binding);
+        self.pop_scope();
+        res
+    }
+
+    fn check_value_block_inner(
+        &mut self,
+        block: &mut Block,
+        expected: Option<&Type>,
+        extra_binding: Option<(&str, Type)>,
+    ) -> Result<BranchOutcome, String> {
+        if let Some((name, ty)) = extra_binding {
+            self.bind(name.to_string(), ty);
+        }
+        if block.stmts.is_empty() {
+            return Err(
+                "Empty branch in expression; must evaluate to a value or diverge".to_string(),
+            );
+        }
+        let last_idx = block.stmts.len() - 1;
+        let mut prior_diverged = false;
+        for s in &mut block.stmts[..last_idx] {
+            if let Err(e) = self.check_stmt(s) {
+                self.record_stmt_error(s, e);
+            }
+            if stmt_diverges(s) {
+                prior_diverged = true;
+            }
+        }
+        if prior_diverged {
+            let s = &mut block.stmts[last_idx];
+            if let Err(e) = self.check_stmt(s) {
+                self.record_stmt_error(s, e);
+            }
+            return Ok(BranchOutcome::Diverges);
+        }
+
+        let tail = &mut block.stmts[last_idx];
+        match &mut tail.kind {
+            StmtKind::If {
+                else_block: Some(_),
+                ..
+            }
+            | StmtKind::IfLet {
+                else_block: Some(_),
+                ..
+            }
+            | StmtKind::Switch { .. } => {
+                let placeholder = StmtKind::Expr(Expr::new(ExprKind::Nil, tail.span));
+                let owned = std::mem::replace(&mut tail.kind, placeholder);
+                let expr_kind = match owned {
+                    StmtKind::If {
+                        condition,
+                        then_block,
+                        else_block: Some(eb),
+                    } => ExprKind::IfExpr {
+                        binding: None,
+                        condition: Box::new(condition),
+                        then_block,
+                        else_block: eb,
+                    },
+                    StmtKind::IfLet {
+                        name,
+                        value,
+                        then_block,
+                        else_block: Some(eb),
+                    } => ExprKind::IfExpr {
+                        binding: Some(name),
+                        condition: Box::new(value),
+                        then_block,
+                        else_block: eb,
+                    },
+                    StmtKind::Switch { expr, cases } => ExprKind::SwitchExpr {
+                        expr: Box::new(expr),
+                        cases,
+                    },
+                    _ => unreachable!(),
+                };
+                tail.kind = StmtKind::Expr(Expr::new(expr_kind, tail.span));
+            }
+            _ => {}
+        }
+
+        if let StmtKind::Expr(e) = &mut tail.kind {
+            self.check_expr(e, expected)?;
+            if expr_diverges(e) {
+                return Ok(BranchOutcome::Diverges);
+            }
+            return Ok(BranchOutcome::Value(e.ty.clone()));
+        }
+        if stmt_diverges(tail) {
+            self.check_stmt(tail)?;
+            return Ok(BranchOutcome::Diverges);
+        }
+        Err(
+            "Branch in expression must end with a value or diverging statement ('return', 'break', 'continue', 'fail')"
+                .to_string(),
+        )
+    }
+
+    fn check_switch_common(
+        &mut self,
+        expr: &mut Expr,
+        cases: &mut [SwitchCase],
+        expected: Option<&Type>,
+        is_expr: bool,
+    ) -> Result<Type, String> {
+        self.check_expr(expr, None)?;
+        let mut cov = SwitchCoverage::default();
+        let mut outcomes = Vec::with_capacity(cases.len());
+        let mut inferred_hint: Option<Type> = expected.cloned();
+
+        for case in cases.iter_mut() {
+            record_switch_coverage(&case.pattern, &expr.ty, self.checked, &mut cov);
+            self.push_scope();
+            let bind_res = self.bind_switch_pattern(&case.pattern, &expr.ty);
+            if let Err(e) = bind_res {
+                self.pop_scope();
+                return Err(e);
+            }
+            if is_expr {
+                let res = self.check_value_block_inner(&mut case.body, inferred_hint.as_ref(), None);
+                self.pop_scope();
+                let outcome = res?;
+                if expected.is_none()
+                    && inferred_hint.is_none()
+                    && let BranchOutcome::Value(ref t) = outcome
+                    && *t != Type::Nil
+                    && *t != Type::Any
+                {
+                    inferred_hint = Some(t.clone());
+                }
+                outcomes.push(outcome);
+            } else {
+                for s in &mut case.body.stmts {
+                    if let Err(e) = self.check_stmt(s) {
+                        self.record_stmt_error(s, e);
+                    }
+                }
+                self.pop_scope();
+            }
+        }
+
+        if !cov.has_catch_all {
+            match &expr.ty {
+                Type::DataEnum(ename) => {
+                    if let Some(dvars) = self.checked.data_enums.get(ename) {
+                        let missing: Vec<&str> = dvars
+                            .iter()
+                            .filter(|v| !cov.covered_variants.contains(&v.name))
+                            .map(|v| v.name.as_str())
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(format!(
+                                "Non-exhaustive switch on enum '{}': missing variant(s) {}",
+                                ename,
+                                missing.join(", ")
+                            ));
+                        }
+                    }
+                }
+                Type::Enum(ename) => {
+                    if let Some(vars) = self.checked.enums.get(ename) {
+                        let missing: Vec<&str> = vars
+                            .iter()
+                            .filter(|v| !cov.covered_variants.contains(*v))
+                            .map(|v| v.as_str())
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(format!(
+                                "Non-exhaustive switch on enum '{}': missing variant(s) {}",
+                                ename,
+                                missing.join(", ")
+                            ));
+                        }
+                    }
+                }
+                Type::Bool => {
+                    if !(cov.covered_true && cov.covered_false) {
+                        return Err(
+                            "Non-exhaustive switch on Bool: cover both 'true' and 'false' or add 'case _:'"
+                                .to_string(),
+                        );
+                    }
+                }
+                Type::Int | Type::String => {
+                    return Err(format!(
+                        "Non-exhaustive switch on {}: open domain requires 'case _:'",
+                        expr.ty
+                    ));
+                }
+                Type::Optional(inner) if is_expr => {
+                    let inner_covered = cov.covered_types.iter().any(|t| t == inner.as_ref())
+                        || matches!(inner.as_ref(), Type::Bool if cov.covered_true && cov.covered_false);
+                    if !(cov.covered_nil && inner_covered) {
+                        return Err(format!(
+                            "Non-exhaustive switch expression on {}: cover 'nil' and '{}' or add 'case _:'",
+                            expr.ty, inner
+                        ));
+                    }
+                }
+                Type::Union(variants) if is_expr => {
+                    let all_covered = variants.iter().all(|v| match v {
+                        Type::Nil => cov.covered_nil,
+                        Type::DataEnum(ename) => {
+                            cov.covered_types.iter().any(|t| t == v)
+                                || self.checked.data_enums.get(ename).is_some_and(|dvars| {
+                                    dvars.iter().all(|dv| cov.covered_variants.contains(&dv.name))
+                                })
+                        }
+                        Type::Enum(ename) => {
+                            cov.covered_types.iter().any(|t| t == v)
+                                || self.checked.enums.get(ename).is_some_and(|vars| {
+                                    vars.iter().all(|vn| cov.covered_variants.contains(vn))
+                                })
+                        }
+                        Type::Bool => {
+                            (cov.covered_true && cov.covered_false)
+                                || cov.covered_types.iter().any(|t| t == v)
+                        }
+                        other => cov.covered_types.iter().any(|t| t == other),
+                    });
+                    if !all_covered {
+                        return Err(format!(
+                            "Non-exhaustive switch expression on {}: cover all variants or add 'case _:'",
+                            expr.ty
+                        ));
+                    }
+                }
+                other if is_expr => {
+                    return Err(format!(
+                        "Non-exhaustive switch expression on {}: add 'case _:'",
+                        other
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if is_expr {
+            unify_branch_types(&outcomes, expected)
+        } else {
+            Ok(Type::Void)
+        }
+    }
+
+    fn check_optional_binding_inner(&self, ty: &Type) -> Option<Type> {
+        let inner = unwrap_optional_inner(ty)?;
+        if let Type::Union(vars) = ty
+            && vars.iter().any(|v| is_error_type(v, self.checked))
+        {
+            return None;
+        }
+        Some(inner)
     }
 
     pub(crate) fn check_map_from(
@@ -1619,6 +1997,218 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(Type::Custom(TypeId { module: ModuleId::Builtin, name: name.to_string() }))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BranchOutcome {
+    Diverges,
+    Value(Type),
+}
+
+#[derive(Default)]
+struct SwitchCoverage {
+    has_catch_all: bool,
+    covered_variants: HashSet<String>,
+    covered_true: bool,
+    covered_false: bool,
+    covered_nil: bool,
+    covered_types: Vec<Type>,
+}
+
+fn unify_branch_types(
+    outcomes: &[BranchOutcome],
+    expected: Option<&Type>,
+) -> Result<Type, String> {
+    let val_tys: Vec<&Type> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            BranchOutcome::Value(t) => Some(t),
+            BranchOutcome::Diverges => None,
+        })
+        .collect();
+    if val_tys.is_empty() {
+        return Ok(expected
+            .filter(|t| **t != Type::Any)
+            .cloned()
+            .unwrap_or(Type::Void));
+    }
+    if let Some(exp) = expected
+        && *exp != Type::Any
+        && val_tys.iter().all(|t| t.is_assignable_to(exp))
+    {
+        return Ok(exp.clone());
+    }
+    let mut acc = val_tys[0].clone();
+    for t in &val_tys[1..] {
+        if t.is_assignable_to(&acc) {
+            continue;
+        }
+        if acc.is_assignable_to(t) {
+            acc = (*t).clone();
+        } else if acc == Type::Nil && !matches!(t, Type::Optional(_) | Type::Void) {
+            acc = Type::Optional(Box::new((*t).clone()));
+        } else if **t == Type::Nil && !matches!(acc, Type::Optional(_) | Type::Void) {
+            acc = Type::Optional(Box::new(acc));
+        } else {
+            return Err(format!(
+                "Incompatible branch types in expression: {} vs {}",
+                acc, t
+            ));
+        }
+    }
+    Ok(acc)
+}
+
+fn pattern_has_bindings(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Ident(n) => !n.contains('.'),
+        PatternKind::Type { binding, .. } => binding != "_",
+        PatternKind::EnumVariant { bindings, .. } => {
+            bindings.iter().any(|(_, var)| var != "_")
+        }
+        PatternKind::Tuple(ps) | PatternKind::Or(ps) => ps.iter().any(pattern_has_bindings),
+        PatternKind::Wildcard
+        | PatternKind::Nil
+        | PatternKind::IntLit(_)
+        | PatternKind::StringLit(_)
+        | PatternKind::BoolLit(_)
+        | PatternKind::IntRange { .. } => false,
+    }
+}
+
+fn record_switch_coverage(
+    pat: &Pattern,
+    scrutinee_ty: &Type,
+    checked: &CheckedProgram,
+    cov: &mut SwitchCoverage,
+) {
+    match &pat.kind {
+        PatternKind::Wildcard => cov.has_catch_all = true,
+        PatternKind::Ident(n) if !n.contains('.') => cov.has_catch_all = true,
+        PatternKind::Ident(n) => {
+            if let Some((_, rhs)) = n.split_once('.') {
+                cov.covered_variants.insert(rhs.to_string());
+            }
+        }
+        PatternKind::Nil => {
+            cov.covered_nil = true;
+        }
+        PatternKind::BoolLit(b) => {
+            if *b {
+                cov.covered_true = true;
+            } else {
+                cov.covered_false = true;
+            }
+        }
+        PatternKind::Type { name, .. } => {
+            if matches!(scrutinee_ty, Type::DataEnum(_))
+                && let Some((_, rhs)) = name.rsplit_once('.')
+            {
+                cov.covered_variants.insert(rhs.to_string());
+            } else {
+                if let Type::DataEnum(ename) = scrutinee_ty
+                    && name == ename
+                {
+                    cov.has_catch_all = true;
+                }
+                if let Ok(resolved) =
+                    resolve_switch_pattern_type(name, scrutinee_ty, checked)
+                    && !cov.covered_types.contains(&resolved)
+                {
+                    cov.covered_types.push(resolved);
+                }
+            }
+        }
+        PatternKind::EnumVariant { variant_name, .. } => {
+            cov.covered_variants.insert(variant_name.clone());
+        }
+        PatternKind::Or(pats) => {
+            for p in pats {
+                record_switch_coverage(p, scrutinee_ty, checked, cov);
+            }
+        }
+        PatternKind::IntLit(_)
+        | PatternKind::StringLit(_)
+        | PatternKind::IntRange { .. }
+        | PatternKind::Tuple(_) => {}
+    }
+}
+
+pub(crate) fn unwrap_optional_inner(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Optional(inner) => Some((**inner).clone()),
+        Type::Union(vars) if vars.contains(&Type::Nil) => {
+            let non_nil: Vec<Type> = vars.iter().filter(|v| **v != Type::Nil).cloned().collect();
+            if non_nil.is_empty() {
+                None
+            } else if non_nil.len() == 1 {
+                Some(non_nil.into_iter().next().unwrap())
+            } else {
+                Some(Type::union(non_nil))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn block_diverges(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_diverges)
+}
+
+fn pattern_is_catch_all_for_diverge(pat: &Pattern) -> bool {
+    match &pat.kind {
+        PatternKind::Wildcard => true,
+        PatternKind::Ident(n) => !n.contains('.'),
+        PatternKind::Or(ps) => ps.iter().any(pattern_is_catch_all_for_diverge),
+        _ => false,
+    }
+}
+
+pub(crate) fn stmt_diverges(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::Expr(e) => expr_diverges(e),
+        StmtKind::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        }
+        | StmtKind::IfLet {
+            then_block,
+            else_block: Some(eb),
+            ..
+        } => block_diverges(then_block) && block_diverges(eb),
+        StmtKind::Switch { expr, cases } => {
+            if cases.is_empty() || !cases.iter().all(|c| block_diverges(&c.body)) {
+                return false;
+            }
+            cases
+                .iter()
+                .any(|c| pattern_is_catch_all_for_diverge(&c.pattern))
+                || matches!(
+                    expr.ty,
+                    Type::DataEnum(_) | Type::Enum(_) | Type::Bool
+                )
+        }
+        _ => false,
+    }
+}
+
+fn expr_diverges(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Ident(name) if name == "fail")
+        }
+        ExprKind::IfExpr {
+            then_block,
+            else_block,
+            ..
+        } => block_diverges(then_block) && block_diverges(else_block),
+        ExprKind::SwitchExpr { cases, .. } => {
+            !cases.is_empty() && cases.iter().all(|c| block_diverges(&c.body))
+        }
+        _ => false,
     }
 }
 

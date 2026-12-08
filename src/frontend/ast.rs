@@ -98,6 +98,16 @@ pub enum ExprKind {
         return_type: Option<TypeExpr>,
         body: Block,
     },
+    IfExpr {
+        binding: Option<String>,
+        condition: Box<Expr>,
+        then_block: Block,
+        else_block: Block,
+    },
+    SwitchExpr {
+        expr: Box<Expr>,
+        cases: Vec<SwitchCase>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +135,15 @@ pub enum PatternKind {
         variant_name: String,
         bindings: Vec<(Option<String>, String)>,
     },
+    IntLit(i64),
+    StringLit(String),
+    BoolLit(bool),
+    IntRange {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    Or(Vec<Pattern>),
     Tuple(Vec<Pattern>),
     Nil,
     Wildcard,
@@ -175,8 +194,19 @@ pub enum StmtKind {
         then_block: Block,
         else_block: Option<Block>,
     },
+    IfLet {
+        name: String,
+        value: Expr,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
     Guard {
         condition: Expr,
+        else_block: Block,
+    },
+    GuardLet {
+        name: String,
+        value: Expr,
         else_block: Block,
     },
     ForIn {

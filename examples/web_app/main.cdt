@@ -138,7 +138,7 @@ func login_handler(_req: http.Request, body: LoginRequest) -> http.Response {
             password_ok = ok
         case crypto.CryptoError(e):
             if e.kind == "overloaded" {
-                hdrs := Map.from([("retry-after", "1")])
+                hdrs := ["retry-after": "1"]
                 return http.response_with(503, e.message, hdrs)
             }
             return http.status_json(500, ErrReply(code: e.message))
@@ -363,22 +363,22 @@ func run_self_test() -> Void | fs.FsError | cache.CacheError | crypto.CryptoErro
     print("POST /auth/login (valid): status={r_login.status}")
 
     reply := json.decode<TokenReply>(r_login.body)?
-    auth_h := Map.from([("Authorization", "Bearer {reply.token}")])
+    auth_h := ["Authorization": "Bearer {reply.token}"]
 
     r_me := r.dispatch(http.Request(method: "GET", path: "/api/me", body: "", headers: auth_h, query: empty, params: empty))
     print("GET /api/me (authed): status={r_me.status} body={r_me.body}")
 
     // 3. Form login + cookie roundtrip
-    form_h := Map.from([("Content-Type", "application/x-www-form-urlencoded")])
+    form_h := ["Content-Type": "application/x-www-form-urlencoded"]
     r_form := r.dispatch(http.Request(method: "POST", path: "/auth/form-login", body: "email=ada%40conduit.dev", headers: form_h, query: empty, params: empty))
     form_sid := r_form.cookie("sid") ?? "none"
     print("POST /auth/form-login: status={r_form.status} cookie={form_sid}")
 
     // 4. Multipart file upload saved inside temp workspace
-    mp_h := Map.from([
-        ("Authorization", "Bearer {reply.token}"),
-        ("Content-Type", "multipart/form-data; boundary=BOUND"),
-    ])
+    mp_h := [
+        "Authorization": "Bearer {reply.token}",
+        "Content-Type": "multipart/form-data; boundary=BOUND",
+    ]
     mp_body := "--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nAvatar\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hello.txt\"\r\nContent-Type: text/plain\r\n\r\nhello conduit\r\n--BOUND--\r\n"
     r_up := r.dispatch(http.Request(method: "POST", path: "/api/uploads", body: mp_body, headers: mp_h, query: empty, params: empty))
     print("POST /api/uploads: status={r_up.status} body={r_up.body}")
@@ -403,36 +403,34 @@ func main() -> Void | fs.FsError | cache.CacheError | crypto.CryptoError | json.
     args := env.args()
     var i = 0
     while i < args.len() {
-        switch args.get(i) {
-            case String(arg):
-                if arg == "serve" {
-                    addr := env.get("BIND_ADDR") ?? "127.0.0.1:8080"
-                    switch load_live_auth() {
-                        case WebConfig(auth):
-                            setup_state("/tmp/conduit_web_app_live", 100, auth)?
-                        case env.EnvError(e):
-                            log.warn("Missing or invalid environment variable: {e.name}")
-                            process.exit(1)
-                            return
-                        case validation.ValidationError(e):
-                            for issue in e.issues {
-                                log.warn("Invalid auth configuration: {issue.path} {issue.message}")
-                            }
-                            process.exit(1)
-                            return
-                    }
-                    print("AuthApi listening on http://{addr}")
-                    http.serve<AuthApi>(addr)?
-                    return
+        if arg := args.get(i) {
+            if arg == "serve" {
+                addr := env.get("BIND_ADDR") ?? "127.0.0.1:8080"
+                switch load_live_auth() {
+                    case WebConfig(auth):
+                        setup_state("/tmp/conduit_web_app_live", 100, auth)?
+                    case env.EnvError(e):
+                        log.warn("Missing or invalid environment variable: {e.name}")
+                        process.exit(1)
+                        return
+                    case validation.ValidationError(e):
+                        for issue in e.issues {
+                            log.warn("Invalid auth configuration: {issue.path} {issue.message}")
+                        }
+                        process.exit(1)
+                        return
                 }
-                if arg == "db" {
-                    dsn := env.require("DATABASE_URL")?
-                    run_db_demo(dsn)?
-                    return
-                }
-            case _:
+                print("AuthApi listening on http://{addr}")
+                http.serve<AuthApi>(addr)?
+                return
+            }
+            if arg == "db" {
+                dsn := env.require("DATABASE_URL")?
+                run_db_demo(dsn)?
+                return
+            }
         }
-        i = i + 1
+        i += 1
     }
     run_self_test()?
     return
