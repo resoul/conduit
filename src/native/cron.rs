@@ -170,6 +170,7 @@ impl CronExpr {
 pub struct CronSchedulerState {
     pub stop: Arc<AtomicBool>,
     pub running: Arc<AtomicBool>,
+    pub(crate) cancel_token: crate::vm::CancelToken,
     pub handle: Option<JoinHandle<()>>,
 }
 

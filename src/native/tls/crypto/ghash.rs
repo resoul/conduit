@@ -120,6 +120,7 @@ fn gf128_mul_ct(x: u128, y: u128) -> u128 {
 #[target_feature(enable = "pclmulqdq,sse2")]
 unsafe fn gf128_mul_pclmul(x: u128, y: u128) -> u128 {
     use std::arch::x86_64::*;
+    // SAFETY: Caller verified `pclmulqdq` + `sse2` CPU features and passes plain `u128` register values.
     unsafe {
         let a = _mm_set_epi64x((x >> 64) as i64, x as i64);
         let b = _mm_set_epi64x((y >> 64) as i64, y as i64);

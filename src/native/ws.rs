@@ -726,13 +726,18 @@ pub struct ServerWsQueues {
     inbound: Mutex<WsInboundInner>,
     inbound_cv: Condvar,
     outbound: Mutex<WsOutboundInner>,
+    cancel_token: crate::vm::CancelToken,
     max_frame_bytes: AtomicUsize,
     max_message_bytes: AtomicUsize,
     limits_gen: AtomicU64,
 }
 
 impl ServerWsQueues {
-    fn new(max_frame_bytes: usize, max_message_bytes: usize) -> Self {
+    fn new(
+        max_frame_bytes: usize,
+        max_message_bytes: usize,
+        cancel_token: crate::vm::CancelToken,
+    ) -> Self {
         Self {
             inbound: Mutex::new(WsInboundInner {
                 queue: VecDeque::new(),
@@ -746,6 +751,7 @@ impl ServerWsQueues {
                 close_requested: false,
                 waker: None,
             }),
+            cancel_token,
             max_frame_bytes: AtomicUsize::new(clamp_ws_limit(
                 max_frame_bytes,
                 DEFAULT_MAX_FRAME_BYTES,
@@ -782,21 +788,30 @@ impl ServerWsQueues {
     }
 
     pub fn push_inbound_item(&self, item: Result<Obj, WsErr>) {
-        let mut guard = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return;
+        let is_err = item.is_err();
+        {
+            let mut guard = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return;
+            }
+            if is_err {
+                guard.closed = true;
+            }
+            guard.queue.push_back(item);
+            self.inbound_cv.notify_all();
         }
-        if item.is_err() {
-            guard.closed = true;
+        if is_err {
+            self.cancel_token.cancel();
         }
-        guard.queue.push_back(item);
-        self.inbound_cv.notify_all();
     }
 
     pub fn mark_peer_closed(&self) {
-        let mut guard = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-        self.inbound_cv.notify_all();
+        {
+            let mut guard = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            self.inbound_cv.notify_all();
+        }
+        self.cancel_token.cancel();
     }
 
     pub fn mark_closed(&self) {
@@ -805,11 +820,14 @@ impl ServerWsQueues {
             guard.closed = true;
             self.inbound_cv.notify_all();
         }
-        let mut out = self.outbound.lock().unwrap_or_else(|e| e.into_inner());
-        out.closed = true;
-        out.queue.clear();
-        out.queued_bytes = 0;
-        out.waker = None;
+        {
+            let mut out = self.outbound.lock().unwrap_or_else(|e| e.into_inner());
+            out.closed = true;
+            out.queue.clear();
+            out.queued_bytes = 0;
+            out.waker = None;
+        }
+        self.cancel_token.cancel();
     }
 
     fn wake_reactor(&self) {
@@ -900,6 +918,9 @@ impl ServerWsQueues {
         };
         if let Some(w) = waker {
             w();
+        }
+        if initiates_close {
+            self.cancel_token.cancel();
         }
         Ok(())
     }
@@ -1332,13 +1353,18 @@ pub struct WsConnState {
 }
 
 impl WsConnState {
-    pub fn open_server(
+    pub(crate) fn open_server(
         path: String,
         protocol: Option<String>,
         max_frame_bytes: usize,
         max_message_bytes: usize,
+        cancel_token: crate::vm::CancelToken,
     ) -> (u64, Arc<Self>) {
-        let queues = Arc::new(ServerWsQueues::new(max_frame_bytes, max_message_bytes));
+        let queues = Arc::new(ServerWsQueues::new(
+            max_frame_bytes,
+            max_message_bytes,
+            cancel_token,
+        ));
         let state = Arc::new(Self {
             path: path.into_boxed_str(),
             protocol: protocol.map(String::into_boxed_str),

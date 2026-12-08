@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::native::crypto::{constant_time_eq, decode_base64_bytes, sha256_bytes};
 use crate::native::tls::crypto::p256::ecdsa_p256_verify_der;
 use crate::native::tls::crypto::p384::ecdsa_p384_verify_der;
 use crate::native::tls::crypto::rsa::{RsaHashAlg, RsaPublicKey};
@@ -33,6 +34,98 @@ pub fn verify_server_cert(
     now: i64,
 ) -> Result<(), TlsError> {
     verify_server_cert_validity(cert_chain_der, roots, server_name, check_hostname, now).map(|_| ())
+}
+
+/// Parses a SHA-256 certificate/SPKI pin encoded as 64 hex chars (optional `sha256:` prefix / `:` separators)
+/// or Base64 (`sha256//<base64>`).
+pub fn parse_sha256_pin(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TLS pin cannot be empty".to_string());
+    }
+    let lower_head: String = trimmed.chars().take(9).collect::<String>().to_ascii_lowercase();
+    if lower_head.starts_with("sha256//") {
+        let b64_raw = trimmed[8..].trim();
+        let padded = if b64_raw.len() == 43 && !b64_raw.ends_with('=') {
+            format!("{b64_raw}=")
+        } else {
+            b64_raw.to_string()
+        };
+        let bytes = decode_base64_bytes(&padded)
+            .map_err(|(_, msg)| format!("invalid SHA-256 base64 pin: {msg}"))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+            format!(
+                "invalid SHA-256 pin length: expected 32 bytes, got {}",
+                v.len()
+            )
+        })?;
+        return Ok(arr);
+    }
+
+    let hex_body = if lower_head.starts_with("sha256:") || lower_head.starts_with("sha256/") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
+    let clean_hex: String = hex_body.chars().filter(|&c| c != ':').collect();
+    if clean_hex.len() == 64 && clean_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        let b = clean_hex.as_bytes();
+        for i in 0..32 {
+            let hi = (b[i * 2] as char).to_digit(16).unwrap() as u8;
+            let lo = (b[i * 2 + 1] as char).to_digit(16).unwrap() as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        return Ok(out);
+    }
+
+    // Also allow bare 43/44-char base64 SHA-256 digest when not valid 64-char hex
+    let padded = if trimmed.len() == 43 && !trimmed.ends_with('=') {
+        format!("{trimmed}=")
+    } else {
+        trimmed.to_string()
+    };
+    if padded.len() == 44
+        && let Ok(bytes) = decode_base64_bytes(&padded)
+        && bytes.len() == 32
+    {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        return Ok(out);
+    }
+
+    Err(format!(
+        "invalid SHA-256 TLS pin '{}': expected 64 hex chars (optional 'sha256:' or ':') or 'sha256//<base64>'",
+        trimmed
+    ))
+}
+
+/// Verifies that at least one certificate in `cert_chain_der` (its full DER encoding or SubjectPublicKeyInfo)
+/// matches at least one configured SHA-256 pin.
+pub fn verify_cert_pins(cert_chain_der: &[Vec<u8>], pins: &[[u8; 32]]) -> Result<(), TlsError> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    if cert_chain_der.is_empty() {
+        return Err(TlsError::CertificateError(
+            "server sent empty certificate chain".to_string(),
+        ));
+    }
+    for der in cert_chain_der {
+        let cert_hash = sha256_bytes(der);
+        if pins.iter().any(|pin| constant_time_eq(&cert_hash, pin)) {
+            return Ok(());
+        }
+        if let Ok(parsed) = parse_x509(der) {
+            let spki_hash = sha256_bytes(parsed.spki_raw);
+            if pins.iter().any(|pin| constant_time_eq(&spki_hash, pin)) {
+                return Ok(());
+            }
+        }
+    }
+    Err(TlsError::CertificateError(
+        "certificate chain does not match any configured SHA-256 pin".to_string(),
+    ))
 }
 
 pub(super) fn verify_server_cert_validity(
@@ -529,5 +622,57 @@ WXzLvyx+jgyLFnWKSF7Qj3o=
         assert!(verify_hostname(&leaf, "127.0.0.2").is_err());
         assert!(verify_hostname(&leaf, "::1").is_err());
         assert!(verify_hostname(&leaf, "").is_err());
+    }
+
+    #[test]
+    fn sha256_pin_parsing_and_spki_cert_verification() {
+        use crate::native::crypto::{encode_base64, encode_hex};
+
+        let inter_der = decode_pem_certificates(TEST_INTER_PEM).unwrap().pop().unwrap();
+        let leaf_der = decode_pem_certificates(TEST_LEAF_PEM).unwrap().pop().unwrap();
+        let chain = vec![leaf_der.clone(), inter_der.clone()];
+
+        let leaf_cert_digest = sha256_bytes(&leaf_der);
+        let leaf_parsed = parse_x509(&leaf_der).unwrap();
+        let leaf_spki_digest = sha256_bytes(leaf_parsed.spki_raw);
+        let inter_spki_digest = sha256_bytes(parse_x509(&inter_der).unwrap().spki_raw);
+
+        let hex_raw = encode_hex(&leaf_spki_digest);
+        assert_eq!(parse_sha256_pin(&hex_raw).unwrap(), leaf_spki_digest);
+        assert_eq!(
+            parse_sha256_pin(&format!("sha256:{hex_raw}")).unwrap(),
+            leaf_spki_digest
+        );
+        let colonized: String = hex_raw
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap().to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(
+            parse_sha256_pin(&format!("SHA256:{colonized}")).unwrap(),
+            leaf_spki_digest
+        );
+        let b64 = encode_base64(&leaf_spki_digest);
+        assert_eq!(
+            parse_sha256_pin(&format!("sha256//{b64}")).unwrap(),
+            leaf_spki_digest
+        );
+        assert_eq!(
+            parse_sha256_pin(b64.trim_end_matches('=')).unwrap(),
+            leaf_spki_digest
+        );
+        assert!(parse_sha256_pin("").is_err());
+        assert!(parse_sha256_pin("abcd").is_err());
+        assert!(parse_sha256_pin("sha256//AAAA").is_err());
+
+        // Matches SPKI, full cert DER, or intermediate SPKI, and rejects mismatches.
+        assert!(verify_cert_pins(&chain, &[]).is_ok());
+        assert!(verify_cert_pins(&chain, &[leaf_spki_digest]).is_ok());
+        assert!(verify_cert_pins(&chain, &[leaf_cert_digest]).is_ok());
+        assert!(verify_cert_pins(&chain, &[inter_spki_digest]).is_ok());
+        assert!(verify_cert_pins(&chain, &[[0x11; 32], leaf_spki_digest]).is_ok());
+        assert!(verify_cert_pins(&chain, &[[0xFF; 32]]).is_err());
+        assert!(verify_cert_pins(&[], &[leaf_spki_digest]).is_err());
     }
 }

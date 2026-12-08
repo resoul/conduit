@@ -99,6 +99,7 @@ pub(crate) fn sum_int_map_range(
 
 #[inline(always)]
 unsafe fn take_or_clone_obj(o_ptr: *mut Obj, reg: u16, move_objs: bool) -> Obj {
+    // SAFETY: Caller guarantees `o_ptr` covers `reg` within the live object register window.
     let slot = unsafe { &mut *o_ptr.add(reg as usize) };
     if move_objs {
         std::mem::take(slot)
@@ -121,9 +122,11 @@ unsafe fn build_record_overflow(
         desc.obj_regs.len() as u16,
     );
     for (i, &r) in desc.scalar_regs.iter().enumerate() {
+        // SAFETY: `Module::validate` ensures all `desc.scalar_regs` stay within the caller's live scalar frame.
         rec.set_scalar(i, unsafe { *s_ptr.add(r as usize) });
     }
     for (i, &r) in desc.obj_regs.iter().enumerate() {
+        // SAFETY: `Module::validate` ensures all `desc.obj_regs` stay within the caller's live object frame.
         rec.set_obj(i, unsafe { take_or_clone_obj(o_ptr, r, move_objs) });
     }
     Obj::Record(Arc::new(rec))
@@ -142,22 +145,28 @@ pub(crate) unsafe fn build_record_from_regs(
         let inline_scalars = match s_len {
             0 => [0, 0],
             1 => [
+                // SAFETY: `s_len == 1` validates index `0`, and `s_ptr` covers `desc.scalar_regs[0]`.
                 unsafe { *s_ptr.add(*desc.scalar_regs.get_unchecked(0) as usize) },
                 0,
             ],
             _ => [
+                // SAFETY: `s_len >= 2` validates indices `0` and `1`, and `s_ptr` covers both registers.
                 unsafe { *s_ptr.add(*desc.scalar_regs.get_unchecked(0) as usize) },
+                // SAFETY: `s_len >= 2` validates index `1` and `s_ptr` covers `desc.scalar_regs[1]`.
                 unsafe { *s_ptr.add(*desc.scalar_regs.get_unchecked(1) as usize) },
             ],
         };
         let inline_objs = match o_len {
             0 => [Obj::Empty, Obj::Empty],
             1 => [
+                // SAFETY: `o_len == 1` validates index `0`, and `o_ptr` covers `desc.obj_regs[0]`.
                 unsafe { take_or_clone_obj(o_ptr, *desc.obj_regs.get_unchecked(0), move_objs) },
                 Obj::Empty,
             ],
             _ => [
+                // SAFETY: `o_len >= 2` validates indices `0` and `1`, and `o_ptr` covers `desc.obj_regs[0]`.
                 unsafe { take_or_clone_obj(o_ptr, *desc.obj_regs.get_unchecked(0), move_objs) },
+                // SAFETY: `o_len >= 2` validates index `1`, and `o_ptr` covers `desc.obj_regs[1]`.
                 unsafe { take_or_clone_obj(o_ptr, *desc.obj_regs.get_unchecked(1), move_objs) },
             ],
         };
@@ -170,6 +179,7 @@ pub(crate) unsafe fn build_record_from_regs(
             inline_objs,
         }));
     }
+    // SAFETY: Caller guarantees `s_ptr` and `o_ptr` cover the full current frame.
     unsafe { build_record_overflow(desc, s_ptr, o_ptr, move_objs) }
 }
 
@@ -181,7 +191,9 @@ pub(crate) unsafe fn build_record_into_reg(
     dst_obj: u16,
     move_objs: bool,
 ) {
+    // SAFETY: Caller guarantees `s_ptr` and `o_ptr` cover `desc` registers and `dst_obj`.
     let rec = unsafe { build_record_from_regs(desc, s_ptr, o_ptr, move_objs) };
+    // SAFETY: `dst_obj` is validated to lie within the live `o_ptr` object window.
     unsafe { *o_ptr.add(dst_obj as usize) = rec };
 }
 

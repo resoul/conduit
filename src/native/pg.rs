@@ -45,6 +45,7 @@ pub struct PgConfig {
     pub prepare: bool,
     pub ssl_mode: PgSslMode,
     pub ssl_root_cert: Option<String>,
+    pub ssl_pins: Vec<[u8; 32]>,
 }
 
 fn decode_url_part(text: &str) -> Result<String, String> {
@@ -123,6 +124,7 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
         PgSslMode::VerifyFull
     };
     let mut ssl_root_cert = None;
+    let mut ssl_pins = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = decode_url_part(value)?;
@@ -147,6 +149,11 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
                     return Err("sslrootcert cannot be empty".to_string());
                 }
                 ssl_root_cert = Some(value);
+            }
+            "sslpin" => {
+                let pin = crate::native::tls::verify::parse_sha256_pin(&value)
+                    .map_err(|e| format!("sslpin: {e}"))?;
+                ssl_pins.push(pin);
             }
             "application_name" => application_name = value,
             "search_path" => {
@@ -179,7 +186,7 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
             },
             other => {
                 return Err(format!(
-                    "Unknown PostgreSQL URL parameter '{}'; supported: sslmode, sslrootcert, application_name, connect_timeout, search_path, prepare",
+                    "Unknown PostgreSQL URL parameter '{}'; supported: sslmode, sslrootcert, sslpin, application_name, connect_timeout, search_path, prepare",
                     other
                 ));
             }
@@ -198,6 +205,7 @@ pub fn parse_pg_url(url: &str) -> Result<PgConfig, String> {
         prepare,
         ssl_mode,
         ssl_root_cert,
+        ssl_pins,
     })
 }
 
@@ -1276,6 +1284,7 @@ fn open_connection(config: &PgConfig) -> Result<Conn, String> {
                 tls_cfg.verify = verify;
                 tls_cfg.min_version = TlsVersion::Tls12;
                 tls_cfg.handshake_timeout = config.connect_timeout;
+                tls_cfg.pin_sha256 = config.ssl_pins.clone();
                 if let Some(ca_path) = &config.ssl_root_cert {
                     tls_cfg.roots = RootSource::File(PathBuf::from(ca_path));
                 }
@@ -1496,6 +1505,14 @@ mod tests {
         assert_eq!(cfg3.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
 
         assert!(parse_pg_url("postgres://ann@localhost/app?sslmode=bogus").is_err());
+
+        let pin_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cfg_pin = parse_pg_url(&format!(
+            "postgres://ann@db.internal/app?sslpin=sha256:{pin_hex}"
+        ))
+        .unwrap();
+        assert_eq!(cfg_pin.ssl_pins.len(), 1);
+        assert!(parse_pg_url("postgres://ann@db.internal/app?sslpin=bad").is_err());
     }
 
     #[test]

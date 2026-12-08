@@ -31,6 +31,12 @@ Conduit maintains a strict distinction between wall-clock system time and monoto
    - Created automatically when calculating `time.elapsed(instant)`.
    - Cannot represent negative spans. Attempting to construct a negative duration returns a `time.TimeError`.
 
+### Interruptible Sleep & Structured Cancellation
+
+`time.sleep(ms)` uses an interruptible `CancelToken` wait rather than an uninterruptible thread sleep:
+- Inside HTTP handlers, `cdt.ws` WebSocket handlers, `cdt.cron` jobs, `cdt.app` services, and any child `spawn` blocks they create, closing a WebSocket connection (`conn.close()`, peer disconnect) or stopping the server/app (`r.stop()`, `app.stop()`, `SIGINT`/`SIGTERM`) cancels the corresponding `CancelToken` subtree immediately.
+- Active `time.sleep(ms)` calls in that subtree wake up immediately (instead of blocking until the full timeout) and return `time.TimeError`.
+
 ---
 
 ## Runnable Example
@@ -106,7 +112,7 @@ conduit run time_demo.cdt
 | `now` | `now() -> time.TimeError \| time.Timestamp` | Reads the current system clock time |
 | `parse_iso` | `parse_iso(s: String) -> time.Timestamp \| time.TimeError` | Parses `YYYY-MM-DD` or RFC 3339 / ISO 8601 timestamps (`Z` or `+/-HH:MM`) |
 | `seconds` | `seconds(value: Int) -> time.Duration \| time.TimeError` | Creates a duration from the given number of seconds |
-| `sleep` | `sleep(ms: Int) -> Void \| time.TimeError` | Sleeps the current thread for `ms` milliseconds |
+| `sleep` | `sleep(ms: Int) -> Void \| time.TimeError` | Interruptibly sleeps the current thread for `ms` milliseconds (`TimeError` on negative duration or `CancelToken` cancellation) |
 
 ---
 

@@ -1801,6 +1801,18 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(dst_o)
             }
+            ("Client", "pin_sha256") => {
+                let pin_o = self.lower_obj(&args[0])?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_CLIENT_PIN_SHA256,
+                    a: dst_o,
+                    b: router_o,
+                    c: pin_o,
+                });
+                Ok(dst_o)
+            }
             ("Client", "get" | "delete" | "post" | "put" | "patch" | "request") => {
                 let (method_o, path_o, body_o, hdrs_o) = if method == "request" {
                     let m_o = self.lower_obj(&args[0])?;

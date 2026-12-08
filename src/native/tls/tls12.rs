@@ -24,7 +24,7 @@ use crate::native::tls::record::{
 };
 use crate::native::tls::roots::RootStore;
 use crate::native::tls::tls13::{EphemeralKey, HandshakeOutcome, read_next_handshake};
-use crate::native::tls::verify::{unix_now, verify_server_cert};
+use crate::native::tls::verify::{unix_now, verify_cert_pins, verify_server_cert};
 use crate::native::tls::x509::{SubjectPublicKey, parse_x509};
 use crate::native::tls::{TlsConfig, VerifyMode};
 
@@ -97,6 +97,9 @@ pub fn finish_tls12_handshake<S: Read + Write>(
         let roots = RootStore::load(&cfg.roots)?;
         let check_host = cfg.verify == VerifyMode::VerifyFull;
         verify_server_cert(&cert_chain, &roots, &cfg.server_name, check_host, unix_now())?;
+    }
+    if !cfg.pin_sha256.is_empty() {
+        verify_cert_pins(&cert_chain, &cfg.pin_sha256)?;
     }
 
     // 2. ServerKeyExchange (ECDHE)

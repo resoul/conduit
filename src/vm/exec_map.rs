@@ -423,6 +423,7 @@ impl Vm {
                     .get_or_insert_with(|| Arc::new(module.clone()))
                     .clone();
                 let tracker = Arc::clone(&self.host.spawn_tracker);
+                let cancel_token = self.host.cancel_token.child();
                 let script_args = self.script_args.clone();
                 let routers = self.host.routers.clone();
                 let http_clients = self.host.http_clients.clone();
@@ -442,6 +443,7 @@ impl Vm {
                         child_vm.host.db_pools = db_pools;
                         child_vm.host.db_pool_free = db_pool_free;
                         child_vm.host.spawn_tracker = tracker;
+                        child_vm.host.cancel_token = cancel_token;
                         child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                         child_vm.host.permissions = permissions;
                         child_vm.host.password_hash_gate = password_hash_gate;

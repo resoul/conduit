@@ -319,6 +319,7 @@ impl AesKey {
     #[target_feature(enable = "aes,sse2")]
     unsafe fn encrypt_block_aesni(&self, block: &mut [u8; 16]) {
         use std::arch::x86_64::*;
+        // SAFETY: Caller verified `aes` + `sse2`; `block` and `round_keys[..=rounds]` are 16-byte arrays.
         unsafe {
             let mut m = _mm_loadu_si128(block.as_ptr() as *const __m128i);
             let k0 = _mm_loadu_si128(self.round_keys[0].as_ptr() as *const __m128i);
@@ -337,6 +338,7 @@ impl AesKey {
     #[target_feature(enable = "aes")]
     unsafe fn encrypt_block_armv8(&self, block: &mut [u8; 16]) {
         use std::arch::aarch64::*;
+        // SAFETY: Caller verified ARMv8 `aes`; `block` and `round_keys[..=rounds]` are 16-byte arrays.
         unsafe {
             let mut m = vld1q_u8(block.as_ptr());
             for rk_bytes in &self.round_keys[..self.rounds - 1] {

@@ -39,8 +39,8 @@ use crate::native::http::{
     RateLimitRule, RouteEntry, RouterServerOptions, RouterState, StaticFileBody, StaticFileMeta,
     StaticFileOutcome, extract_raw_header_str, extract_response_stream_spec,
     format_503_response_bytes, format_stream_item_payload, header_key,
-    http_client_bytes_request_checked, http_client_pooled_request_with_options_checked,
-    http_client_request_checked, http_client_request_with_timeout_checked, lookup_raw_query_param,
+    http_client_bytes_request_checked, http_client_request_checked,
+    http_client_request_with_timeout_checked, lookup_raw_query_param,
     make_http_client_obj, make_http_error, make_response_obj, make_response_with_body_obj,
     make_router_obj, make_stream_response_obj, resolve_client_ip, resolve_client_url,
     resolve_static_file_with_headers, route_prefix_matches, sanitize_request_id,
@@ -603,6 +603,7 @@ pub const HTTP_STREAM: u8 = 80;
 pub const HTTP_ROUTE_WS: u8 = 81;
 pub const HTTP_ROUTER_WS_LIMITS: u8 = 82;
 pub const HTTP_ROUTER_WS_PROTOCOLS: u8 = 83;
+pub const HTTP_CLIENT_PIN_SHA256: u8 = 84;
 
 struct HttpInFlightGuard(bool);
 
@@ -689,6 +690,7 @@ pub fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
     }
+    // SAFETY: `on_os_signal` is an async-signal-safe `extern "C"` function that only performs an atomic store.
     unsafe {
         signal(2, on_os_signal);
         signal(15, on_os_signal);
@@ -711,6 +713,7 @@ pub fn install_signal_handlers() {
             _ => 0,
         }
     }
+    // SAFETY: `on_ctrl` has the Windows `HandlerRoutine` ABI and only sets an atomic flag.
     unsafe {
         SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }
@@ -758,6 +761,7 @@ pub(crate) fn serve_http_listener(
         install_signal_handlers();
     }
     let cfg = HttpServerConfig::resolve_for(&routers[rid].server_opts, &permissions);
+    let server_cancel = routers[rid].ensure_active_cancel_token(&stop_flag);
     serve_http_listener_impl(
         module,
         routers.clone(),
@@ -765,6 +769,7 @@ pub(crate) fn serve_http_listener(
         db_pools,
         db_pool_free,
         spawn_tracker,
+        server_cancel.clone(),
         script_args,
         permissions,
         password_hash_gate,
@@ -775,6 +780,7 @@ pub(crate) fn serve_http_listener(
         watch_signals,
         cfg,
     );
+    server_cancel.cancel();
     if let Ok(mut guard) = routers[rid].listen_addr.lock() {
         *guard = None;
     }
@@ -984,6 +990,7 @@ fn serve_http_listener_impl(
     db_pools: Vec<crate::vm::DbPoolSlot>,
     db_pool_free: Vec<usize>,
     spawn_tracker: Arc<crate::vm::SpawnTracker>,
+    server_cancel: crate::vm::CancelToken,
     script_args: Option<Vec<String>>,
     permissions: Arc<Permissions>,
     password_hash_gate: Option<Arc<PasswordHashGate>>,
@@ -1036,6 +1043,7 @@ fn serve_http_listener_impl(
             let db_pools = db_pools.clone();
             let db_pool_free = db_pool_free.clone();
             let spawn_tracker = Arc::clone(&spawn_tracker);
+            let worker_cancel = server_cancel.clone();
             let mod_worker = Arc::clone(&module);
             let script_args = script_args.clone();
             let worker_perms = Arc::clone(&permissions);
@@ -1048,6 +1056,7 @@ fn serve_http_listener_impl(
                 worker_vm.host.db_pools = db_pools;
                 worker_vm.host.db_pool_free = db_pool_free;
                 worker_vm.host.spawn_tracker = spawn_tracker;
+                worker_vm.host.cancel_token = worker_cancel;
                 worker_vm.host.shared_module = Some(Arc::clone(&mod_worker));
                 worker_vm.host.permissions = worker_perms;
                 worker_vm.host.password_hash_gate = worker_hash_gate;
@@ -1104,11 +1113,13 @@ fn serve_http_listener_impl(
             let watch_stop = Arc::clone(&stop_flag);
             let watch_done_flag = Arc::clone(&watch_done);
             let watch_waker = wake_pair.waker();
+            let watch_cancel = server_cancel.clone();
             Some(scope.spawn(move || {
                 while !watch_done_flag.load(Ordering::Acquire)
                     && !watch_stop.load(Ordering::Acquire)
                 {
                     if SIGNAL_STOP.load(Ordering::Acquire) {
+                        watch_cancel.cancel();
                         watch_stop.store(true, Ordering::Release);
                         watch_waker.wake();
                         if let Some(wake_addr) = bound_addr {
@@ -1126,6 +1137,7 @@ fn serve_http_listener_impl(
         run_http_reactor(
             listener,
             Arc::clone(&stop_flag),
+            server_cancel.clone(),
             reactor_cfg,
             |ip| {
                 let permit = ip_limiter.try_acquire(ip);
@@ -1140,6 +1152,7 @@ fn serve_http_listener_impl(
             res_rx,
             wake_pair,
         );
+        server_cancel.cancel();
 
         if let Some(w) = watcher {
             watch_done.store(true, Ordering::Release);
@@ -1161,6 +1174,7 @@ fn serve_http_listener_impl(
     db_pools: Vec<crate::vm::DbPoolSlot>,
     db_pool_free: Vec<usize>,
     spawn_tracker: Arc<crate::vm::SpawnTracker>,
+    server_cancel: crate::vm::CancelToken,
     script_args: Option<Vec<String>>,
     permissions: Arc<Permissions>,
     password_hash_gate: Option<Arc<PasswordHashGate>>,
@@ -1194,6 +1208,7 @@ fn serve_http_listener_impl(
             let db_pools = db_pools.clone();
             let db_pool_free = db_pool_free.clone();
             let spawn_tracker = Arc::clone(&spawn_tracker);
+            let worker_cancel = server_cancel.clone();
             let mod_worker = Arc::clone(&module);
             let script_args = script_args.clone();
             let worker_perms = Arc::clone(&permissions);
@@ -1206,6 +1221,7 @@ fn serve_http_listener_impl(
                 worker_vm.host.db_pools = db_pools;
                 worker_vm.host.db_pool_free = db_pool_free;
                 worker_vm.host.spawn_tracker = spawn_tracker;
+                worker_vm.host.cancel_token = worker_cancel;
                 worker_vm.host.shared_module = Some(Arc::clone(&mod_worker));
                 worker_vm.host.permissions = worker_perms;
                 worker_vm.host.password_hash_gate = worker_hash_gate;
@@ -1228,11 +1244,13 @@ fn serve_http_listener_impl(
         let watcher = if watch_signals {
             let watch_stop = Arc::clone(&stop_flag);
             let watch_done_flag = Arc::clone(&watch_done);
+            let watch_cancel = server_cancel.clone();
             Some(scope.spawn(move || {
                 while !watch_done_flag.load(Ordering::Acquire)
                     && !watch_stop.load(Ordering::Acquire)
                 {
                     if SIGNAL_STOP.load(Ordering::Acquire) {
+                        watch_cancel.cancel();
                         watch_stop.store(true, Ordering::Release);
                         if let Some(wake_addr) = bound_addr {
                             wake_socket_addr(wake_addr);
@@ -1315,6 +1333,7 @@ fn serve_http_listener_impl(
                 }
             }
         }
+        server_cancel.cancel();
         drop(txs);
         if let Some(w) = watcher {
             watch_done.store(true, Ordering::Release);
@@ -1372,6 +1391,7 @@ impl Vm {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_ws_handler(
         &mut self,
         module: &Module,
@@ -1380,14 +1400,17 @@ impl Vm {
         req_obj: Obj,
         guard_ctx: Option<Obj>,
         ws_state: Arc<WsConnState>,
+        ws_cancel: crate::vm::CancelToken,
     ) -> Result<(), RuntimeError> {
         struct WsSpawnGuard {
             tracker: Arc<crate::vm::SpawnTracker>,
             state: Arc<WsConnState>,
+            cancel_token: crate::vm::CancelToken,
         }
         impl Drop for WsSpawnGuard {
             fn drop(&mut self) {
                 let _ = self.state.close(Some(1000), "");
+                self.cancel_token.cancel();
                 self.tracker.on_finish();
             }
         }
@@ -1427,10 +1450,12 @@ impl Vm {
         let handler_clone = handler.clone();
 
         tracker.on_spawn();
+        let guard_cancel = ws_cancel.clone();
         std::thread::spawn(move || {
             let _guard = WsSpawnGuard {
                 tracker: Arc::clone(&tracker),
                 state: ws_state,
+                cancel_token: guard_cancel,
             };
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut child_vm = Vm::new();
@@ -1440,6 +1465,7 @@ impl Vm {
                 child_vm.host.db_pools = db_pools;
                 child_vm.host.db_pool_free = db_pool_free;
                 child_vm.host.spawn_tracker = tracker;
+                child_vm.host.cancel_token = ws_cancel;
                 child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                 child_vm.host.permissions = permissions;
                 child_vm.host.password_hash_gate = password_hash_gate;
@@ -1965,11 +1991,13 @@ impl Vm {
                                             Some(&extra_hdrs),
                                             &[],
                                         );
+                                        let ws_cancel = self.host.cancel_token.child();
                                         let (ws_id, ws_state) = WsConnState::open_server(
                                             req_path.to_string(),
                                             accepted.protocol,
                                             ws_mf,
                                             ws_mm,
+                                            ws_cancel.clone(),
                                         );
                                         let ws_obj = make_ws_conn_obj(ws_id);
                                         record_http_observability(
@@ -1991,6 +2019,7 @@ impl Vm {
                                             req_obj,
                                             extracted_ctx,
                                             Arc::clone(&ws_state),
+                                            ws_cancel,
                                         )?;
                                         return Ok(DispatchedHttpResponse::WsUpgrade {
                                             head_101,
@@ -3118,11 +3147,34 @@ impl Vm {
                 self.host.http_clients.push(next);
                 self.objs[o_base + a as usize] = make_http_client_obj(new_cid);
             }
+            HTTP_CLIENT_PIN_SHA256 => {
+                let cid = self.extract_client_id(&self.objs[o_base + b as usize])?;
+                let pin_raw = self
+                    .sys_str(o_base, c, "Client.pin_sha256()")?
+                    .as_str()
+                    .to_string();
+                let mut next = self.host.http_clients[cid].clone();
+                match crate::native::tls::verify::parse_sha256_pin(&pin_raw) {
+                    Ok(digest) => next.tls_pins.push(digest),
+                    Err(msg) => {
+                        if next.tls_pin_err.is_none() {
+                            next.tls_pin_err = Some(msg);
+                        }
+                    }
+                }
+                let new_cid = self.host.http_clients.len();
+                self.host.http_clients.push(next);
+                self.objs[o_base + a as usize] = make_http_client_obj(new_cid);
+            }
             HTTP_CLIENT_REQUEST => {
                 let cid = self.extract_client_id(&self.objs[o_base + b as usize])?;
                 let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
                     return Err(err_msg("Expected packed Client.request args"));
                 };
+                if let Some(pin_err) = &self.host.http_clients[cid].tls_pin_err {
+                    self.objs[o_base + a as usize] = make_http_error("tls_error", pin_err.as_str());
+                    return Ok(());
+                }
                 let method = match packed.get_obj(0) {
                     Obj::Str(s) => s.as_str().to_string(),
                     _ => return Err(err_msg("Client.request method must be String")),
@@ -3153,8 +3205,9 @@ impl Vm {
                 let full_url = resolve_client_url(&self.host.http_clients[cid].base_url, &path);
                 let timeout_ms = self.host.http_clients[cid].timeout_ms;
                 let deny_private = self.host.http_clients[cid].deny_private_addrs;
+                let tls_pins = self.host.http_clients[cid].tls_pins.clone();
                 let pool = Arc::clone(&self.host.http_clients[cid].pool);
-                let resp = http_client_pooled_request_with_options_checked(
+                let resp = crate::native::http::http_client_pooled_request_with_options_and_pins_checked(
                     &method,
                     &full_url,
                     &body,
@@ -3162,6 +3215,7 @@ impl Vm {
                     timeout_ms,
                     &pool,
                     deny_private,
+                    &tls_pins,
                     &self.host.permissions,
                 )
                 .map_err(|e| err_msg(&e))?;
@@ -3172,6 +3226,10 @@ impl Vm {
                 let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
                     return Err(err_msg("Expected packed Client.get_json args"));
                 };
+                if let Some(pin_err) = &self.host.http_clients[cid].tls_pin_err {
+                    self.objs[o_base + a as usize] = make_http_error("tls_error", pin_err.as_str());
+                    return Ok(());
+                }
                 let plan_idx = packed.get_scalar(0) as usize;
                 let path = match packed.get_obj(0) {
                     Obj::Str(s) => s.as_str().to_string(),
@@ -3195,8 +3253,9 @@ impl Vm {
                 }
                 let timeout_ms = self.host.http_clients[cid].timeout_ms;
                 let deny_private = self.host.http_clients[cid].deny_private_addrs;
+                let tls_pins = self.host.http_clients[cid].tls_pins.clone();
                 let pool = Arc::clone(&self.host.http_clients[cid].pool);
-                let resp = http_client_pooled_request_with_options_checked(
+                let resp = crate::native::http::http_client_pooled_request_with_options_and_pins_checked(
                     "GET",
                     &full_url,
                     "",
@@ -3204,6 +3263,7 @@ impl Vm {
                     timeout_ms,
                     &pool,
                     deny_private,
+                    &tls_pins,
                     &self.host.permissions,
                 )
                 .map_err(|e| err_msg(&e))?;
@@ -3230,6 +3290,10 @@ impl Vm {
                 let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
                     return Err(err_msg("Expected packed Client.post_json args"));
                 };
+                if let Some(pin_err) = &self.host.http_clients[cid].tls_pin_err {
+                    self.objs[o_base + a as usize] = make_http_error("tls_error", pin_err.as_str());
+                    return Ok(());
+                }
                 let path = match packed.get_obj(0) {
                     Obj::Str(s) => s.as_str().to_string(),
                     _ => return Err(err_msg("Client.post_json path must be String")),
@@ -3247,8 +3311,9 @@ impl Vm {
                         let full_url = resolve_client_url(&self.host.http_clients[cid].base_url, &path);
                         let timeout_ms = self.host.http_clients[cid].timeout_ms;
                         let deny_private = self.host.http_clients[cid].deny_private_addrs;
+                        let tls_pins = self.host.http_clients[cid].tls_pins.clone();
                         let pool = Arc::clone(&self.host.http_clients[cid].pool);
-                        http_client_pooled_request_with_options_checked(
+                        crate::native::http::http_client_pooled_request_with_options_and_pins_checked(
                             "POST",
                             &full_url,
                             &body,
@@ -3256,6 +3321,7 @@ impl Vm {
                             timeout_ms,
                             &pool,
                             deny_private,
+                            &tls_pins,
                             &self.host.permissions,
                         )
                         .map_err(|e| err_msg(&e))?
@@ -3328,6 +3394,7 @@ impl Vm {
                         return Ok(());
                     }
                 };
+                let _ = self.host.routers[rid].reset_cancel_token();
                 let stop_flag = Arc::clone(&self.host.routers[rid].stop_flag);
                 let shared_mod = self
                     .host
@@ -3349,6 +3416,7 @@ impl Vm {
                     stop_flag,
                     true,
                 );
+                self.host.routers[rid].cancel_active();
                 if self.host.spawn_tracker.active_count() > 0 {
                     self.host
                         .spawn_tracker
@@ -3392,6 +3460,7 @@ impl Vm {
             }
             HTTP_STOP => {
                 let rid = self.extract_router_id(&self.objs[o_base + b as usize])?;
+                self.host.routers[rid].cancel_active();
                 self.host.routers[rid].stop_flag.store(true, Ordering::Release);
                 if let Ok(guard) = self.host.routers[rid].listen_addr.lock()
                     && let Some(mut addr) = *guard
@@ -6647,5 +6716,228 @@ mod tests {
 
         tracker_wait.wait_idle(Duration::from_secs(2));
         assert_eq!(tracker_wait.active_count(), 0);
+    }
+
+    #[test]
+    fn http_ws_spawn_cancel_and_interruptible_sleep_loopback_e2e() {
+        use std::io::{Read as _, Write as _};
+        use std::time::Instant;
+        use crate::native::ws::{
+            OP_TEXT, WsDecodedFrame, WsFrameDecoder, encode_ws_frame,
+        };
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as ws from "cdt.ws"
+            import * as chan from "cdt.chan"
+            import * as time from "cdt.time"
+
+            func bg_sleep_helper(st: chan.Chan<String>) -> Void | time.TimeError {
+                st.try_send("http_bg_started")
+                switch time.sleep(30000) {
+                    case time.TimeError(_e):
+                        st.try_send("http_bg_cancelled")
+                    case Void:
+                        st.try_send("http_bg_full")
+                }
+            }
+
+            export func setup(st: chan.Chan<String>) -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                r.ws("/ws", func(conn: ws.WsConn) -> Void {
+                    spawn {
+                        st.try_send("hb_started")
+                        while !conn.is_closed() {
+                            _s := time.sleep(30000)
+                            if !conn.is_closed() {
+                                _sent := conn.send_text("hb")
+                            }
+                        }
+                        st.try_send("hb_exited")
+                    }
+                    while true {
+                        switch conn.recv() {
+                            case ws.WsMessage(m):
+                                if m.is_text() {
+                                    _ok := conn.send_text("echo:{m.text}")
+                                }
+                            case Nil:
+                                return
+                            case ws.WsError(_e):
+                                return
+                        }
+                    }
+                })
+
+                r.ws("/close_me", func(conn: ws.WsConn) -> Void {
+                    spawn {
+                        st.try_send("close_hb_started")
+                        while !conn.is_closed() {
+                            _s := time.sleep(30000)
+                        }
+                        st.try_send("close_hb_exited")
+                    }
+                    _w := time.sleep(10)
+                    _c := conn.close(1000, "done")
+                })
+
+                r.get("/bg", func(_req: http.Request) -> http.Response {
+                    spawn {
+                        _r := bg_sleep_helper(st)
+                    }
+                    return http.text("ok")
+                })
+
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile ws cancel loopback test");
+        let setup_fid = module.func_id("setup").unwrap();
+        let st_id = crate::native::chan::open_channel(64);
+        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
+        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let open_ws = |path: &str| -> TcpStream {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if crate::native::http::find_crlf_crlf(&buf).is_some() {
+                    assert!(std::str::from_utf8(&buf).unwrap().starts_with("HTTP/1.1 101"));
+                    break;
+                }
+            }
+            s
+        };
+
+        // 1. Two WS clients on /ws; dropping c1 must wake c1's 30s sleep immediately without affecting c2.
+        let c1 = open_ws("/ws");
+        let mut c2 = open_ws("/ws");
+        assert_eq!(st_chan.recv_timeout(2_000).unwrap().format_obj(), "hb_started");
+        assert_eq!(st_chan.recv_timeout(2_000).unwrap().format_obj(), "hb_started");
+
+        let drop_t0 = Instant::now();
+        drop(c1);
+        let ev1 = st_chan
+            .recv_timeout(1_500)
+            .expect("WS peer disconnect must wake 30s time.sleep promptly");
+        assert_eq!(ev1.format_obj(), "hb_exited");
+        assert!(
+            drop_t0.elapsed() < Duration::from_millis(1500),
+            "disconnect wakeup took {:?}",
+            drop_t0.elapsed()
+        );
+
+        // c2 must still be open and responsive
+        let ping_frame = encode_ws_frame(OP_TEXT, b"still-alive", Some([1, 2, 3, 4]));
+        c2.write_all(&ping_frame).unwrap();
+        c2.flush().unwrap();
+        let mut dec = WsFrameDecoder::new(false, 65536, 65536);
+        let mut tmp = [0u8; 256];
+        loop {
+            if let Some(WsDecodedFrame::Text(txt)) = dec.next_frame().unwrap() {
+                assert_eq!(txt, "echo:still-alive");
+                break;
+            }
+            let n = c2.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            dec.feed(&tmp[..n]);
+        }
+
+        // 2. Server-initiated conn.close() must cancel the WS handler's spawned 30s sleep.
+        let _c3 = open_ws("/close_me");
+        assert_eq!(
+            st_chan.recv_timeout(2_000).unwrap().format_obj(),
+            "close_hb_started"
+        );
+        let close_ev = st_chan
+            .recv_timeout(1_500)
+            .expect("server conn.close() must wake spawned 30s time.sleep");
+        assert_eq!(close_ev.format_obj(), "close_hb_exited");
+
+        // 3. HTTP spawn task with 30s time.sleep + c2 idle WS connection must exit immediately on server stop.
+        let mut http_req = TcpStream::connect(addr).unwrap();
+        http_req
+            .write_all(b"GET /bg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut http_resp = String::new();
+        let _ = http_req.read_to_string(&mut http_resp);
+        assert!(http_resp.contains("ok"), "{http_resp}");
+        assert_eq!(
+            st_chan.recv_timeout(2_000).unwrap().format_obj(),
+            "http_bg_started"
+        );
+
+        let stop_t0 = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+
+        let mut remaining = [
+            st_chan
+                .recv_timeout(1_500)
+                .expect("expected first shutdown cancellation event")
+                .format_obj(),
+            st_chan
+                .recv_timeout(1_500)
+                .expect("expected second shutdown cancellation event")
+                .format_obj(),
+        ];
+        remaining.sort();
+        assert_eq!(remaining, ["hb_exited", "http_bg_cancelled"]);
+
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(1500),
+            "shutdown + spawn cancel drain took {:?}",
+            stop_t0.elapsed()
+        );
     }
 }

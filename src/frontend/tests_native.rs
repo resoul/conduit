@@ -1563,6 +1563,41 @@ fn cdt_http_client_deny_private_addrs_e2e() {
 }
 
 #[test]
+fn cdt_http_client_pin_sha256_bundle_and_invalid_pin_e2e() {
+    let src = r#"
+        import * as http from "cdt.http"
+
+        export func run() -> String {
+            bad := http.client("https://example.com").pin_sha256("not-a-valid-pin")
+            defer bad.close()
+            var k1 = ""
+            switch bad.get("/") {
+                case http.HttpError(e): k1 = e.kind
+                case http.Response(_): k1 = "unexpected"
+            }
+
+            good := http.client("http://127.0.0.1:1")
+                .pin_sha256("sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+                .deny_private_addrs()
+            defer good.close()
+            var k2 = ""
+            switch good.get("/test") {
+                case http.HttpError(e): k2 = e.kind
+                case http.Response(_): k2 = "unexpected"
+            }
+            return "{k1}:{k2}"
+        }
+    "#;
+    let module = crate::frontend::compile_source(src).unwrap();
+    let fid = module.func_id("run").unwrap();
+    let bytes = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ).unwrap();
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bytes).unwrap();
+    let mut vm = Vm::new();
+    let res = vm.call_obj(&decoded, dfid, &[], &[]).unwrap();
+    assert_eq!(res, Obj::str("tls_error:blocked_addr"));
+}
+
+#[test]
 fn cdt_http_server_graceful_shutdown_e2e() {
     use std::net::TcpListener;
 

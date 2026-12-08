@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod benchmarks;
 pub mod diagnostics;
 pub mod fmt;

@@ -1188,6 +1188,16 @@ impl Checker<'_> {
                 }
                 Ok(client_ty)
             }
+            ("Client", "pin_sha256") => {
+                if args.len() != 1 {
+                    return Err("Client.pin_sha256(pin: String) expects 1 String argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::String))?;
+                if args[0].ty != Type::String {
+                    return Err(format!("Client.pin_sha256() expects String, got {}", args[0].ty));
+                }
+                Ok(client_ty)
+            }
             ("Client", "get" | "delete") => {
                 if args.len() != 1 {
                     return Err(format!("Client.{}(path) expects 1 String argument", method));

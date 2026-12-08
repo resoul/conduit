@@ -1226,7 +1226,7 @@ impl Module {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                 }
-                                57..=59 | 63..=65 | 67 | 69 | 72 | 73 | 80 | 81 => {
+                                57..=59 | 63..=65 | 67 | 69 | 72 | 73 | 80 | 81 | 84 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;

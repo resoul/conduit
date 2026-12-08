@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::env;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

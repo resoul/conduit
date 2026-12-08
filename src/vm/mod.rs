@@ -26,7 +26,10 @@ mod tests;
 
 pub use permissions::{NetRule, Permissions, PermissionsBuilder};
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Condvar, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use value::{Obj, StructData};
 
 use crate::ir::Module;
@@ -160,6 +163,132 @@ impl SpawnTracker {
     }
 }
 
+struct CancelTokenInner {
+    cancelled: AtomicBool,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
+    children: Mutex<Vec<Weak<CancelTokenInner>>>,
+}
+
+/// Hierarchical, thread-safe cancellation token used to interrupt sleeping background tasks.
+#[derive(Clone)]
+pub(crate) struct CancelToken {
+    inner: Arc<CancelTokenInner>,
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: AtomicBool::new(false),
+                wait_mu: Mutex::new(()),
+                wait_cv: Condvar::new(),
+                children: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            inner: Arc::new(CancelTokenInner {
+                cancelled: AtomicBool::new(true),
+                wait_mu: Mutex::new(()),
+                wait_cv: Condvar::new(),
+                children: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut stack = vec![Arc::clone(&self.inner)];
+        while let Some(node) = stack.pop() {
+            if node.cancelled.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            {
+                let _guard = node.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+                node.wait_cv.notify_all();
+            }
+            let weak_children = {
+                let mut guard = node.children.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for w in weak_children {
+                if let Some(child) = w.upgrade() {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn child(&self) -> Self {
+        if self.is_cancelled() {
+            return Self::cancelled();
+        }
+        let child = Self::new();
+        {
+            let mut guard = self
+                .inner
+                .children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.inner.cancelled.load(Ordering::Acquire) {
+                return Self::cancelled();
+            }
+            if guard.len() >= 16 || guard.len() == guard.capacity() {
+                guard.retain(|w| w.strong_count() > 0);
+            }
+            guard.push(Arc::downgrade(&child.inner));
+        }
+        child
+    }
+
+    pub(crate) fn sleep_interruptible(&self, duration: std::time::Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + duration;
+        let mut guard = self.inner.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.inner.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .inner
+                .wait_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
 pub(crate) struct VmHostState {
     pub(crate) fs_readers: Vec<Option<std::io::BufReader<std::fs::File>>>,
     pub(crate) fs_writers: Vec<Option<std::io::BufWriter<std::fs::File>>>,
@@ -173,6 +302,7 @@ pub(crate) struct VmHostState {
     pub(crate) app_handles: Vec<Option<crate::vm::exec_app::AppHandleState>>,
     pub(crate) cached_http_req: Option<(Arc<StructData>, Arc<StructData>)>,
     pub(crate) spawn_tracker: Arc<SpawnTracker>,
+    pub(crate) cancel_token: CancelToken,
     pub(crate) shared_module: Option<Arc<Module>>,
     pub(crate) lifecycle_started: bool,
     pub(crate) lifecycle_stopped: bool,
@@ -195,6 +325,7 @@ impl Default for VmHostState {
             app_handles: Vec::new(),
             cached_http_req: None,
             spawn_tracker: Arc::default(),
+            cancel_token: CancelToken::new(),
             shared_module: None,
             lifecycle_started: false,
             lifecycle_stopped: false,
@@ -661,5 +792,69 @@ impl Vm {
 impl Default for Vm {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::CancelToken;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancel_token_hierarchy_immediate_wakeup_and_weak_pruning() {
+        let root = CancelToken::new();
+        let child_a = root.child();
+        let child_b = root.child();
+        let grandchild_a = child_a.child();
+
+        // Sibling isolation: cancelling child_a cancels grandchild_a, leaving root & child_b active.
+        let t_grand = grandchild_a.clone();
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let interrupted = t_grand.sleep_interruptible(Duration::from_secs(30));
+            (interrupted, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        child_a.cancel();
+
+        let (interrupted, elapsed) = handle.join().unwrap();
+        assert!(interrupted, "sleep must wake on parent cancellation");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancel wakeup took {:?}",
+            elapsed
+        );
+        assert!(child_a.is_cancelled());
+        assert!(grandchild_a.is_cancelled());
+        assert!(!root.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        // Creating a child from an already-cancelled token yields a cancelled token.
+        assert!(child_a.child().is_cancelled());
+
+        // Zero duration completes immediately without false cancellation.
+        assert!(!child_b.sleep_interruptible(Duration::ZERO));
+
+        // Cancelling root cancels child_b.
+        let t_b = child_b.clone();
+        let handle_b = std::thread::spawn(move || {
+            let start = Instant::now();
+            let interrupted = t_b.sleep_interruptible(Duration::from_secs(30));
+            (interrupted, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        root.cancel();
+        let (interrupted_b, elapsed_b) = handle_b.join().unwrap();
+        assert!(interrupted_b);
+        assert!(elapsed_b < Duration::from_millis(500));
+
+        // High-churn child creation prunes dropped Weak references instead of growing unboundedly.
+        let churn_parent = CancelToken::new();
+        for _ in 0..1000 {
+            let tmp = churn_parent.child();
+            drop(tmp);
+        }
+        let retained = churn_parent.inner.children.lock().unwrap().len();
+        assert!(retained < 64, "expected weak pruning, got {retained} retained");
     }
 }

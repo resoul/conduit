@@ -1,6 +1,7 @@
 import * as app from "cdt.app"
 import * as cache from "cdt.cache"
 import * as chan from "cdt.chan"
+import * as cron from "cdt.cron"
 import * as env from "cdt.env"
 import * as fs from "cdt.fs"
 import * as http from "cdt.http"
@@ -30,6 +31,20 @@ app HeadlessApp {
     on start => ready_hook
     on stop => flush_hook
     on stop => cleanup_hook
+}
+
+func sleep_job() -> Void {
+    c := cache.open(TEST_CACHE)
+    _st := c.set("cancel_started", "1")
+    switch time.sleep(30000) {
+        case time.TimeError(_e):
+            _done := c.set("cancel_interrupted", "1")
+        case Void:
+    }
+}
+
+schedule CancelDemoJobs {
+    interval 10ms => sleep_job
 }
 
 test "unit functions and assertions" {
@@ -178,4 +193,25 @@ test "control flow: guard binding, expressions, and switch ranges" {
 
     assert_eq(label_opt(nil), "guest")
     assert_eq(label_opt("  ada  "), "ada")
+}
+
+test "structured cancellation interrupts time.sleep on scheduler stop" {
+    _drop := cache.drop(TEST_CACHE)
+    store := cache.open(TEST_CACHE)
+    sched := cron.start<CancelDemoJobs>()?
+
+    var waits = 0
+    while (store.get("cancel_started") ?? "") != "1" && waits < 100 {
+        time.sleep(5)?
+        waits += 1
+    }
+    assert_eq(store.get("cancel_started") ?? "", "1")
+
+    sched.stop()
+    var done_waits = 0
+    while (store.get("cancel_interrupted") ?? "") != "1" && done_waits < 100 {
+        time.sleep(5)?
+        done_waits += 1
+    }
+    assert_eq(store.get("cancel_interrupted") ?? "", "1")
 }

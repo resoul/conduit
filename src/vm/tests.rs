@@ -643,6 +643,7 @@ func main() -> String {
 
 #[test]
 fn cdt_env_and_load_e2e() {
+    // SAFETY: Test helper mutates test-only `CONDUIT_TEST_*` variables not read by other tests.
     unsafe {
         std::env::set_var("CONDUIT_TEST_PORT", "9090");
         std::env::set_var("CONDUIT_TEST_DEBUG", "true");
@@ -685,6 +686,7 @@ func main() -> String {
     let fid = module.func_id("main").unwrap();
     let res = vm.call_obj(&module, fid, &[], &[]).unwrap();
 
+    // SAFETY: Test cleanup removes the test-only `CONDUIT_TEST_*` environment variables.
     unsafe {
         std::env::remove_var("CONDUIT_TEST_PORT");
         std::env::remove_var("CONDUIT_TEST_DEBUG");

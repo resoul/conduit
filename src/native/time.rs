@@ -1,5 +1,4 @@
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::vm::exec_cold::err_msg;
@@ -428,8 +427,13 @@ impl Vm {
                 let ms = self.scalars[s_base + arg_reg as usize] as i64;
                 if ms < 0 {
                     make_time_error("Sleep duration cannot be negative")
+                } else if self
+                    .host
+                    .cancel_token
+                    .sleep_interruptible(Duration::from_millis(ms as u64))
+                {
+                    make_time_error("Sleep interrupted by cancellation")
                 } else {
-                    thread::sleep(Duration::from_millis(ms as u64));
                     Obj::Empty
                 }
             }

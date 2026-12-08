@@ -7,6 +7,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-08
+
+### Added
+
+* **Hierarchical `CancelToken` & Structured `spawn` Cancellation**:
+  * Added thread-safe hierarchical `CancelToken` (`src/vm/mod.rs`, `VmHostState::cancel_token`) with iterative propagation, weak child pruning on churn, and lock-ordered zero-lost-wakeup condition waiting.
+  * `EXT_SPAWN` (`src/vm/exec_map.rs`), HTTP routers/servers (`src/native/http.rs`, `src/native/http_reactor.rs`, `src/vm/exec_http.rs`), server WebSocket sessions (`src/native/ws.rs`), cron schedulers (`src/native/cron.rs`, `src/vm/exec_cron.rs`), and `cdt.app` coordinators (`src/vm/exec_app.rs`) inherit child `CancelToken` scopes and cancel automatically on connection close (`conn.close()`, peer disconnect), `r.stop()`, `app.stop()`, or `SIGINT`/`SIGTERM`.
+* **Interruptible `time.sleep`**:
+  * Updated `TimeOpKind::Sleep` (`src/native/time.rs`) to wait via `CancelToken::sleep_interruptible(...)`, waking immediately when a WebSocket client disconnects or a server/app shuts down and returning `time.TimeError`.
+* **Security & Hardening**:
+  * Enabled `#![warn(clippy::undocumented_unsafe_blocks)]` in `src/lib.rs` and `src/main.rs` and documented `// SAFETY:` invariants across VM, pipeline, SIMD, reactor, and TLS modules.
+  * Added volatile `zeroize()` clearing for consumed slices in `fill_random_bytes` (`src/native/crypto.rs`).
+  * Added SHA-256 SPKI / certificate pinning across the built-in TLS client (`TlsConfig::pin_sha256`, `verify_cert_pins`, `SessionKey` ticket isolation), `http.Client.pin_sha256(...)`, and `?sslpin=` URL parameters for PostgreSQL, MySQL, and `rediss://`.
+  * Hardened Linux static file serving (`resolve_static_file_with_headers` in `src/native/http.rs`) with `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (falling back gracefully on pre-5.6 kernels).
+  * Added `miri` and `asan` jobs to `.github/workflows/security.yml` and documented CRL/OCSP boundaries alongside pinning across `docs/src/library/{http,ws,db,redis}.md`.
+
+### Tests & Documentation
+
+* Added unit tests (`vm::cancel_tests::cancel_token_hierarchy_immediate_wakeup_and_weak_pruning`, `native::tls::verify::tests::sha256_pin_parsing_and_spki_cert_verification`), TLS 1.2/1.3 OpenSSL pinning interop checks, `cdt_http_client_pin_sha256_bundle_and_invalid_pin_e2e`, loopback HTTP/WS cancellation E2E (`vm::exec_http::tests::http_ws_spawn_cancel_and_interruptible_sleep_loopback_e2e`), and `cli_e2e` runner verification (`cli_test_ws_spawn_cancel_and_shutdown_e2e`).
+* Updated `examples/realtime_chat/` (cancelable heartbeat `spawn`) and `examples/testing/service_test.cdt` (scheduler cancellation test), `docs/src/library/{time,http,ws,db,redis}.md`, `docs/src/getting-started/installation.md`, `ROADMAP.md`, and bumped version to `0.4.3`.
+
 ## [0.4.2] - 2026-12-08
 
 ### Added

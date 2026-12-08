@@ -16,13 +16,14 @@ const MAX_CACHED_SESSIONS: usize = 128;
 const MAX_TICKET_BYTES: usize = 4096;
 const MAX_LIFETIME_SECS: u32 = 7 * 24 * 60 * 60;
 
-#[derive(PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) struct SessionKey {
     host: String,
     port: u16,
     alpn: Vec<&'static [u8]>,
     verify: VerifyMode,
     custom_roots_hash: Option<[u8; 32]>,
+    pins: Vec<[u8; 32]>,
 }
 
 impl SessionKey {
@@ -35,12 +36,16 @@ impl SessionKey {
             }
             _ => None,
         };
+        let mut pins = cfg.pin_sha256.clone();
+        pins.sort_unstable();
+        pins.dedup();
         Self {
             host: cfg.server_name.to_ascii_lowercase(),
             port,
             alpn: cfg.alpn.clone(),
             verify: cfg.verify,
             custom_roots_hash,
+            pins,
         }
     }
 }
@@ -411,5 +416,17 @@ mod tests {
         for host in ["concurrent-a.test", "concurrent-b.test"] {
             let _ = take_ticket(&SessionKey::new(&TlsConfig::new(host), 443));
         }
+
+        // Changing configured pins must isolate the ticket cache key.
+        let mut pinned_a = TlsConfig::new("pin-key.test");
+        pinned_a.pin_sha256 = vec![[0x11; 32], [0x22; 32]];
+        let mut pinned_a_reordered = TlsConfig::new("pin-key.test");
+        pinned_a_reordered.pin_sha256 = vec![[0x22; 32], [0x11; 32]];
+        let mut pinned_b = TlsConfig::new("pin-key.test");
+        pinned_b.pin_sha256 = vec![[0x33; 32]];
+        let unpinned = TlsConfig::new("pin-key.test");
+        assert_eq!(SessionKey::new(&pinned_a, 443), SessionKey::new(&pinned_a_reordered, 443));
+        assert_ne!(SessionKey::new(&pinned_a, 443), SessionKey::new(&pinned_b, 443));
+        assert_ne!(SessionKey::new(&pinned_a, 443), SessionKey::new(&unpinned, 443));
     }
 }

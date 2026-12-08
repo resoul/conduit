@@ -969,3 +969,119 @@ fn cli_lint_reports_warnings_json_ignore_and_deny_warnings() {
 
     let _ = fs::remove_dir_all(&dir_path);
 }
+
+#[test]
+fn cli_test_ws_spawn_cancel_and_shutdown_e2e() {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir_path =
+        std::env::temp_dir().join(format!("conduit_ws_cancel_e2e_{}_{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir_path);
+    fs::create_dir_all(&dir_path).unwrap();
+    let test_cdt = dir_path.join("ws_cancel_test.cdt");
+    fs::write(
+        &test_cdt,
+        format!(
+            r#"
+import * as app from "cdt.app"
+import * as cache from "cdt.cache"
+import * as http from "cdt.http"
+import * as time from "cdt.time"
+import * as ws from "cdt.ws"
+
+const CACHE_NAME = "ws_cancel_e2e_{port}"
+
+func on_ws(conn: ws.WsConn) -> Void {{
+    c := cache.open(CACHE_NAME)
+    spawn {{
+        _st := c.incr("started", 1)
+        while !conn.is_closed() {{
+            _s := time.sleep(30000)
+        }}
+        _ex := c.incr("exited", 1)
+    }}
+    while true {{
+        switch conn.recv() {{
+            case ws.WsMessage(_m):
+            case Nil: return
+            case ws.WsError(_e): return
+        }}
+    }}
+}}
+
+router Api {{
+    ws "/ws" => on_ws
+}}
+
+app Service {{
+    http Api on "127.0.0.1:{port}"
+    shutdown 2s
+}}
+
+test "ws spawn tasks wake immediately on client close and app stop" {{
+    _drop := cache.drop(CACHE_NAME)
+    store := cache.open(CACHE_NAME)
+    handle := app.start<Service>()?
+
+    var i = 0
+    while i < 5 {{
+        i += 1
+        expected := "{{i}}"
+        client := ws.connect("ws://127.0.0.1:{port}/ws")?
+        // Wait briefly for the spawned task to enter its sleep loop
+        var waited_start = 0
+        while (store.get("started") ?? "0") != expected && waited_start < 100 {{
+            time.sleep(5)?
+            waited_start += 1
+        }}
+        assert_eq(store.get("started") ?? "", expected)
+        client.close()?
+        var waited_exit = 0
+        while (store.get("exited") ?? "0") != expected && waited_exit < 200 {{
+            time.sleep(5)?
+            waited_exit += 1
+        }}
+        assert_eq(store.get("exited") ?? "", expected)
+    }}
+
+    // Leave 1 client open across app.stop(); its spawn task must wake and exit during shutdown.
+    _open_client := ws.connect("ws://127.0.0.1:{port}/ws")?
+    var w_open = 0
+    while (store.get("started") ?? "0") != "6" && w_open < 100 {{
+        time.sleep(5)?
+        w_open += 1
+    }}
+    assert_eq(store.get("started") ?? "", "6")
+
+    handle.stop()?
+    assert_eq(store.get("exited") ?? "", "6")
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let out = Command::new(conduit_bin())
+        .args(["test", test_cdt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("1 passed; 0 failed"), "stdout:\n{stdout}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "conduit test took {:?}, expected fast cancel wakeup",
+        elapsed
+    );
+
+    let _ = fs::remove_dir_all(&dir_path);
+}

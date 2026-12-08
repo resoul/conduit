@@ -27,7 +27,7 @@ use crate::native::tls::record::{
 };
 use crate::native::tls::roots::RootStore;
 use crate::native::tls::session::{Resumption, ServerIdentity, SessionTicket};
-use crate::native::tls::verify::{unix_now, verify_server_cert_validity};
+use crate::native::tls::verify::{unix_now, verify_cert_pins, verify_server_cert_validity};
 use crate::native::tls::x509::{SubjectPublicKey, parse_x509};
 use crate::native::tls::{TlsConfig, VerifyMode};
 
@@ -392,6 +392,9 @@ fn authenticate_server<S: Read + Write>(
     } else {
         None
     };
+    if !cfg.pin_sha256.is_empty() {
+        verify_cert_pins(&cert_chain, &cfg.pin_sha256)?;
+    }
     let leaf_der = cert_chain.remove(0);
 
     // 3. CertificateVerify

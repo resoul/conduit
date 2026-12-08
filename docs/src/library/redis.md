@@ -28,9 +28,9 @@ func main() -> Void | redis.RedisError {
 ## Connection URL Format
 
 * `redis://[:password@]host[:port][/db][?timeout_ms=5000]`
-* `rediss://[:password@]host[:port][/db][?tls_verify=full|ca|none&ca_file=/path/to/ca.pem]`
+* `rediss://[:password@]host[:port][/db][?tls_verify=full|ca|none&ca_file=/path/to/ca.pem&sslpin=<sha256>]`
 * `redis://username:password@host:6379/1` (ACL `AUTH user pass` + `SELECT 1`)
-* Non-loopback connections using plaintext `redis://` or `tls_verify=none` emit a one-time security warning per host; use `rediss://` (default `tls_verify=full`, or `tls_verify=ca&ca_file=/path/to/ca.pem` for internal CAs) outside trusted local/VPC networks.
+* Non-loopback connections using plaintext `redis://` or `tls_verify=none` emit a one-time security warning per host; use `rediss://` (default `tls_verify=full`, or `tls_verify=ca&ca_file=/path/to/ca.pem`, plus optional `sslpin=` / `pin=` SPKI/cert pin) outside trusted local/VPC networks. Note: CRL/OCSP revocation checks are not supported.
 
 ## Types
 

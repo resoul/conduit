@@ -6,12 +6,16 @@ on:
     paths:
       - "src/native/tls/**"
       - "src/native/crypto.rs"
+      - "src/native/b64_simd.rs"
+      - "src/native/http.rs"
+      - "src/native/http_reactor.rs"
       - "src/native/ws.rs"
       - "src/native/compress.rs"
       - "src/native/http_forms.rs"
       - "src/native/regex.rs"
       - "src/native/json_decode.rs"
       - "src/ir/bundle.rs"
+      - "src/vm/**"
       - "fuzz/**"
       - "tools/wycheproof/**"
       - ".github/workflows/security.yml"
@@ -19,12 +23,16 @@ on:
     paths:
       - "src/native/tls/**"
       - "src/native/crypto.rs"
+      - "src/native/b64_simd.rs"
+      - "src/native/http.rs"
+      - "src/native/http_reactor.rs"
       - "src/native/ws.rs"
       - "src/native/compress.rs"
       - "src/native/http_forms.rs"
       - "src/native/regex.rs"
       - "src/native/json_decode.rs"
       - "src/ir/bundle.rs"
+      - "src/vm/**"
       - "fuzz/**"
       - "tools/wycheproof/**"
       - ".github/workflows/security.yml"
@@ -95,3 +103,49 @@ jobs:
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
           done
+
+  miri:
+    name: Miri Undefined Behavior Check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Nightly + Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run Miri on VM and crypto/parser unit tests
+        run: |
+          cargo +nightly miri test --lib -- \
+            vm::string::tests \
+            vm::value::layout_tests \
+            vm::opcode::tests \
+            vm::pipeline::tests \
+            native::tls::asn1::tests \
+            native::tls::x509::tests \
+            native::tls::verify::tests::sha256_pin_parsing_and_spki_cert_verification \
+            native::tls::crypto:: \
+            native::compress::tests \
+            native::regex::tests \
+            native::json_decode::tests
+
+  asan:
+    name: AddressSanitizer (--lib)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Nightly + rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Run full library suite under AddressSanitizer
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0"
+        run: |
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- \
+            --skip native::tls::tests::openssl_s_server_tls13_and_tls12_interop \
+            --skip native::ws::tests::wss_client_tls_handshake_and_echo_against_openssl_server

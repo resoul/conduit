@@ -52,6 +52,7 @@ impl Vm {
         // and `[o_base .. o_base + num_objs]`; `Module::validate` guarantees all register operands stay
         // within each function's declared frame window.
         let mut s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
+        // SAFETY: Same live capacity guarantee for the object register bank starting at `o_base`.
         let mut o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
         let mut s_cap = self.scalars.len();
         let mut o_cap = self.objs.len();
@@ -105,8 +106,9 @@ impl Vm {
         }
         macro_rules! sync_frame_ptrs {
             () => {
-                // SAFETY: Frame pointers are recomputed from live `Vec` allocations after any growth.
+                // SAFETY: Frame pointers are recomputed from live `Vec` allocations sized for the current frame.
                 s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
+                // SAFETY: Object frame pointer is recomputed from live `self.objs` allocation sized for the current frame.
                 o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
                 s_cap = self.scalars.len();
                 o_cap = self.objs.len();

@@ -51,6 +51,7 @@ pub struct TlsConfig {
     pub alpn: Vec<&'static [u8]>,
     pub min_version: TlsVersion,
     pub handshake_timeout: Duration,
+    pub pin_sha256: Vec<[u8; 32]>,
 }
 
 impl TlsConfig {
@@ -62,6 +63,7 @@ impl TlsConfig {
             alpn: Vec::new(),
             min_version: TlsVersion::Tls12,
             handshake_timeout: Duration::from_secs(10),
+            pin_sha256: Vec::new(),
         }
     }
 }
@@ -1021,6 +1023,33 @@ WXzLvyx+jgyLFnWKSF7Qj3o=
             let alpn = is_tls13.then_some(b"http/1.1".as_slice());
             let original_leaf = request(&cfg, false, alpn);
             assert_eq!(request(&cfg, is_tls13, alpn), original_leaf);
+
+            if cipher_flag.1 == "TLS_AES_128_GCM_SHA256" || !is_tls13 {
+                // SPKI / certificate SHA-256 pinning (TLS 1.3 & TLS 1.2)
+                let cert_pin = crate::native::crypto::sha256_bytes(&original_leaf);
+                let spki_pin = crate::native::crypto::sha256_bytes(
+                    crate::native::tls::x509::parse_x509(&original_leaf)
+                        .unwrap()
+                        .spki_raw,
+                );
+                let mut pinned = cfg.clone();
+                pinned.pin_sha256 = vec![spki_pin];
+                assert_eq!(request(&pinned, false, alpn), original_leaf);
+                assert_eq!(request(&pinned, is_tls13, alpn), original_leaf);
+
+                let mut self_signed_pinned = TlsConfig::new("localhost");
+                self_signed_pinned.verify = VerifyMode::Disable;
+                self_signed_pinned.min_version = min_ver;
+                self_signed_pinned.pin_sha256 = vec![cert_pin];
+                assert!(connect(connect_tcp(), &self_signed_pinned).is_ok());
+
+                let mut wrong_pin = cfg.clone();
+                wrong_pin.pin_sha256 = vec![[0xAA; 32]];
+                let Err(err) = connect(connect_tcp(), &wrong_pin) else {
+                    panic!("expected pin mismatch failure");
+                };
+                assert!(err.is_certificate_error(), "expected cert error, got {err}");
+            }
 
             if cipher_flag.1 == "TLS_AES_128_GCM_SHA256" {
                 let mut other = cfg.clone();

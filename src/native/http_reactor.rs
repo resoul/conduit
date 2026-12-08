@@ -209,6 +209,7 @@ mod imp {
 
         impl Drop for Poller {
             fn drop(&mut self) {
+                // SAFETY: `self.kq` is an owned kqueue fd opened in `Poller::new`.
                 unsafe {
                     close(self.kq);
                 }
@@ -216,6 +217,7 @@ mod imp {
         }
 
         fn set_cloexec_nonblock(fd: RawFd) -> io::Result<()> {
+            // SAFETY: Caller passes a valid open pipe file descriptor to `fcntl`.
             unsafe {
                 if fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 {
                     return Err(io::Error::last_os_error());
@@ -233,11 +235,13 @@ mod imp {
 
         pub(super) fn create_wake_pipe() -> io::Result<(RawFd, RawFd)> {
             let mut fds = [0i32; 2];
+            // SAFETY: `fds` is a valid 2-element stack buffer for `pipe(2)`.
             if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             if let Err(e) = set_cloexec_nonblock(fds[0]).and_then(|()| set_cloexec_nonblock(fds[1]))
             {
+                // SAFETY: Both descriptors were just opened by `pipe(2)` and are not yet shared.
                 unsafe {
                     close(fds[0]);
                     close(fds[1]);
@@ -248,6 +252,7 @@ mod imp {
         }
 
         pub(super) fn close_fd(fd: RawFd) {
+            // SAFETY: Caller transfers ownership of an open descriptor via `OwnedFd::drop`.
             unsafe {
                 close(fd);
             }
@@ -255,6 +260,7 @@ mod imp {
 
         pub(super) fn write_one_byte(fd: RawFd) {
             let b = 1u8;
+            // SAFETY: `fd` is the wake pipe write end kept alive by `ReactorWakePair`/`ReactorWaker`, and `&b` points to 1 valid byte.
             unsafe {
                 let _ = write(fd, (&b as *const u8).cast::<c_void>(), 1);
             }
@@ -263,6 +269,7 @@ mod imp {
         pub(super) fn drain_pipe(fd: RawFd) {
             let mut buf = [0u8; 64];
             loop {
+                // SAFETY: `fd` is a valid non-blocking wake pipe read end and `buf` is 64 writable stack bytes.
                 let rc = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
                 if rc > 0 {
                     continue;
@@ -280,12 +287,15 @@ mod imp {
 
         impl Poller {
             pub(super) fn new() -> io::Result<Self> {
+                // SAFETY: `kqueue()` takes no pointers and returns a new fd or -1.
                 let kq = unsafe { kqueue() };
                 if kq < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // SAFETY: `kq` is a newly created valid kqueue descriptor.
                 if unsafe { fcntl(kq, F_SETFD, FD_CLOEXEC) } < 0 {
                     let err = io::Error::last_os_error();
+                    // SAFETY: `kq` is owned and must be closed before returning error.
                     unsafe {
                         close(kq);
                     }
@@ -295,6 +305,7 @@ mod imp {
             }
 
             fn change(&self, ev: Kevent, ignore_missing: bool) -> io::Result<()> {
+                // SAFETY: `self.kq` is open, `&ev` is a single initialized `Kevent`, and `eventlist` is null with count 0.
                 let rc = unsafe {
                     kevent(
                         self.kq,
@@ -432,6 +443,7 @@ mod imp {
                     None => core::ptr::null(),
                 };
                 loop {
+                    // SAFETY: `self.kq` is valid, `raw` has space for `max <= raw.len()` events, and `ts_ptr` is either null or valid.
                     let n = unsafe {
                         kevent(
                             self.kq,
@@ -514,6 +526,7 @@ mod imp {
 
         impl Drop for Poller {
             fn drop(&mut self) {
+                // SAFETY: `self.epfd` is an owned epoll fd opened in `Poller::new`.
                 unsafe {
                     close(self.epfd);
                 }
@@ -522,6 +535,7 @@ mod imp {
 
         pub(super) fn create_wake_pipe() -> io::Result<(RawFd, RawFd)> {
             let mut fds = [0i32; 2];
+            // SAFETY: `fds` is a valid 2-element stack buffer for `pipe2(2)`.
             if unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -529,6 +543,7 @@ mod imp {
         }
 
         pub(super) fn close_fd(fd: RawFd) {
+            // SAFETY: Caller transfers ownership of an open descriptor via `OwnedFd::drop`.
             unsafe {
                 close(fd);
             }
@@ -536,6 +551,7 @@ mod imp {
 
         pub(super) fn write_one_byte(fd: RawFd) {
             let b = 1u8;
+            // SAFETY: `fd` is the wake pipe write end kept alive by `ReactorWakePair`/`ReactorWaker`, and `&b` points to 1 valid byte.
             unsafe {
                 let _ = write(fd, (&b as *const u8).cast::<c_void>(), 1);
             }
@@ -544,6 +560,7 @@ mod imp {
         pub(super) fn drain_pipe(fd: RawFd) {
             let mut buf = [0u8; 64];
             loop {
+                // SAFETY: `fd` is a valid non-blocking wake pipe read end and `buf` is 64 writable stack bytes.
                 let rc = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
                 if rc > 0 {
                     continue;
@@ -561,6 +578,7 @@ mod imp {
 
         impl Poller {
             pub(super) fn new() -> io::Result<Self> {
+                // SAFETY: `epoll_create1` takes flags only and returns a new fd or -1.
                 let epfd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
                 if epfd < 0 {
                     return Err(io::Error::last_os_error());
@@ -573,6 +591,7 @@ mod imp {
                     events: EPOLLIN | EPOLLRDHUP,
                     data: token,
                 };
+                // SAFETY: `self.epfd` and `fd` are valid open descriptors and `&mut ev` points to an initialized `EpollEvent`.
                 if unsafe { epoll_ctl(self.epfd, EPOLL_CTL_ADD, fd, &mut ev as *mut EpollEvent) }
                     < 0
                 {
@@ -604,6 +623,7 @@ mod imp {
                     events: mask,
                     data: token,
                 };
+                // SAFETY: `self.epfd` and `fd` are valid open descriptors and `&mut ev` points to an initialized `EpollEvent`.
                 if unsafe { epoll_ctl(self.epfd, EPOLL_CTL_MOD, fd, &mut ev as *mut EpollEvent) }
                     < 0
                 {
@@ -615,6 +635,7 @@ mod imp {
             }
 
             pub(super) fn deregister(&self, fd: RawFd, _armed_read: bool, _armed_write: bool) {
+                // SAFETY: `EPOLL_CTL_DEL` ignores the event pointer (null allowed on Linux 2.6.9+).
                 let rc = unsafe {
                     epoll_ctl(self.epfd, EPOLL_CTL_DEL, fd, core::ptr::null_mut())
                 };
@@ -636,6 +657,7 @@ mod imp {
                     None => -1,
                 };
                 loop {
+                    // SAFETY: `self.epfd` is open and `raw` provides `max <= raw.len()` writable `EpollEvent` slots.
                     let n = unsafe { epoll_wait(self.epfd, raw.as_mut_ptr(), max as i32, timeout_arg) };
                     if n < 0 {
                         let err = io::Error::last_os_error();
@@ -2414,6 +2436,7 @@ mod imp {
     pub(crate) fn run_http_reactor<P, FAcquire, FReject>(
         listener: TcpListener,
         stop_flag: Arc<AtomicBool>,
+        server_cancel: crate::vm::CancelToken,
         cfg: ReactorConfig,
         acquire_permit: FAcquire,
         reject_503: FReject,
@@ -2469,6 +2492,7 @@ mod imp {
             if stop_flag.load(Ordering::Acquire) {
                 if shutdown_deadline.is_none() {
                     shutdown_deadline = Some(now + SHUTDOWN_DRAIN_TIMEOUT);
+                    server_cancel.cancel();
                     if listener_active {
                         reactor.poller.deregister(listener_fd, true, false);
                         listener_active = false;
@@ -2672,6 +2696,7 @@ mod imp {
             reactor.sweep_timeouts(now, &stop_flag, &job_tx);
         }
 
+        server_cancel.cancel();
         if listener_active {
             reactor.poller.deregister(listener_fd, true, false);
         }
@@ -2948,6 +2973,7 @@ mod imp {
                     run_http_reactor(
                         listener,
                         r_stop,
+                        crate::vm::CancelToken::new(),
                         cfg,
                         move |_ip| {
                             let cur = r_permits.fetch_add(1, Ordering::SeqCst);

@@ -58,6 +58,7 @@ pub struct MysqlConfig {
     pub prepare: bool,
     pub ssl_mode: MysqlSslMode,
     pub ssl_root_cert: Option<String>,
+    pub ssl_pins: Vec<[u8; 32]>,
 }
 
 fn decode_url_part(text: &str) -> Result<String, String> {
@@ -125,6 +126,7 @@ pub fn parse_mysql_url(url: &str) -> Result<MysqlConfig, String> {
         MysqlSslMode::VerifyIdentity
     };
     let mut ssl_root_cert = None;
+    let mut ssl_pins = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
         let val = decode_url_part(val)?;
@@ -163,6 +165,11 @@ pub fn parse_mysql_url(url: &str) -> Result<MysqlConfig, String> {
                 }
                 ssl_root_cert = Some(val);
             }
+            "sslpin" => {
+                let pin = crate::native::tls::verify::parse_sha256_pin(&val)
+                    .map_err(|e| format!("sslpin: {e}"))?;
+                ssl_pins.push(pin);
+            }
             _ => {}
         }
     }
@@ -176,6 +183,7 @@ pub fn parse_mysql_url(url: &str) -> Result<MysqlConfig, String> {
         prepare,
         ssl_mode,
         ssl_root_cert,
+        ssl_pins,
     })
 }
 
@@ -1038,6 +1046,7 @@ fn open_connection(config: &MysqlConfig) -> Result<Conn, String> {
             tls_cfg.verify = verify;
             tls_cfg.min_version = TlsVersion::Tls12;
             tls_cfg.handshake_timeout = config.connect_timeout;
+            tls_cfg.pin_sha256 = config.ssl_pins.clone();
             if let Some(ca_path) = &config.ssl_root_cert {
                 tls_cfg.roots = RootSource::File(PathBuf::from(ca_path));
             }
@@ -1177,6 +1186,14 @@ mod tests {
         assert_eq!(cfg2.ssl_mode, MysqlSslMode::VerifyIdentity);
         assert_eq!(cfg2.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
         assert!(parse_mysql_url("mysql://root@localhost/app?ssl-mode=invalid").is_err());
+
+        let pin_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cfg_pin = parse_mysql_url(&format!(
+            "mysql://root@db.example.com/app?sslpin={pin_hex}"
+        ))
+        .unwrap();
+        assert_eq!(cfg_pin.ssl_pins.len(), 1);
+        assert!(parse_mysql_url("mysql://root@db.example.com/app?sslpin=bad").is_err());
         assert_eq!(cfg.port, 3307);
         assert_eq!(cfg.database.as_deref(), Some("app"));
         assert_eq!(cfg.connect_timeout, Duration::from_secs(3));

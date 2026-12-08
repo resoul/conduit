@@ -111,6 +111,7 @@ pub fn make_redis_lock(client_id: u64, key: String, token: String) -> Obj {
 pub struct RedisTlsConfig {
     pub verify: VerifyMode,
     pub ca_file: Option<String>,
+    pub ssl_pins: Vec<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub fn parse_redis_url(raw: &str) -> Result<RedisConfig, RedisErr> {
     let mut timeout_ms = 5_000u64;
     let mut tls_verify = VerifyMode::VerifyFull;
     let mut ca_file: Option<String> = None;
+    let mut ssl_pins = Vec::new();
     if let Some(q) = query {
         for pair in q.split('&') {
             if pair.is_empty() {
@@ -199,6 +201,19 @@ pub fn parse_redis_url(raw: &str) -> Result<RedisConfig, RedisErr> {
                         return Err(RedisErr::new("invalid_url", "ca_file cannot be empty"));
                     }
                     ca_file = Some(decoded);
+                }
+                "sslpin" | "pin" => {
+                    if !is_tls {
+                        return Err(RedisErr::new(
+                            "invalid_url",
+                            format!("{k} is only supported with rediss://"),
+                        ));
+                    }
+                    let decoded = percent_decode(v, false)
+                        .map_err(|_| RedisErr::new("invalid_url", "Invalid sslpin encoding"))?;
+                    let digest = crate::native::tls::verify::parse_sha256_pin(&decoded)
+                        .map_err(|e| RedisErr::new("invalid_url", e))?;
+                    ssl_pins.push(digest);
                 }
                 _ => {
                     return Err(RedisErr::new(
@@ -298,6 +313,7 @@ pub fn parse_redis_url(raw: &str) -> Result<RedisConfig, RedisErr> {
         Some(RedisTlsConfig {
             verify: tls_verify,
             ca_file,
+            ssl_pins,
         })
     } else {
         None
@@ -1069,6 +1085,7 @@ impl RedisConn {
                 tcfg.verify = tls_cfg.verify;
                 tcfg.min_version = TlsVersion::Tls12;
                 tcfg.handshake_timeout = timeout;
+                tcfg.pin_sha256 = tls_cfg.ssl_pins.clone();
                 if let Some(ca) = &tls_cfg.ca_file {
                     tcfg.roots = RootSource::File(PathBuf::from(ca));
                 }
@@ -1356,6 +1373,15 @@ mod tests {
         assert_eq!(t.verify, VerifyMode::VerifyCa);
         assert_eq!(t.ca_file.as_deref(), Some("/tmp/ca.pem"));
         assert!(parse_redis_url("redis://localhost?tls_verify=none").is_err());
+
+        let pin_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let c_pin = parse_redis_url(&format!(
+            "rediss://redis.example.com:6380/0?sslpin=sha256:{pin_hex}"
+        ))
+        .unwrap();
+        assert_eq!(c_pin.tls.unwrap().ssl_pins.len(), 1);
+        assert!(parse_redis_url(&format!("redis://localhost?sslpin={pin_hex}")).is_err());
+        assert!(parse_redis_url("rediss://redis.example.com?sslpin=bad").is_err());
     }
 
     #[test]

@@ -1033,6 +1033,7 @@ impl Vm {
                     ..
                 }] => {
                     for &item in src {
+                        // SAFETY: Scalar leaf stage register accesses and const indices are validated in `Module::validate`.
                         unsafe {
                             *s_ptr = to_u64(item);
                             let res =
@@ -1048,6 +1049,7 @@ impl Vm {
                     ..
                 }] => {
                     for &item in src {
+                        // SAFETY: Scalar leaf stage register accesses and const indices are validated in `Module::validate`.
                         unsafe {
                             *s_ptr = to_u64(item);
                             if exec_scalar_leaf(s_ptr, ops, int_consts, float_consts, *closure)?
@@ -1073,6 +1075,7 @@ impl Vm {
                     },
                 ] => {
                     for &item in src {
+                        // SAFETY: Scalar leaf stages are validated in `Module::validate` and fit within `s_win`.
                         unsafe {
                             *s_ptr = to_u64(item);
                             let mapped =
@@ -1089,6 +1092,7 @@ impl Vm {
                         let mut cur = to_u64(item);
                         let mut keep = true;
                         for st in &leaf_stages {
+                            // SAFETY: Scalar leaf stage is validated in `Module::validate` and fits within `s_win`.
                             let res = unsafe {
                                 *s_ptr = cur;
                                 exec_scalar_leaf(
@@ -1307,7 +1311,8 @@ impl Vm {
                                     let _slot_guard = BorrowedObjSlot(o_ptr);
                                     for item in src_arc.iter() {
                                         // SAFETY: `o0_read_only` guarantees `exec_obj_leaf` never mutates or drops
-                                        // `o_win[0]`; `_slot_guard` restores `Obj::Empty` via `ptr::write` even on panic.
+                                        // SAFETY: `o0_read_only` guarantees `exec_obj_leaf` only borrows `o_win[0]`;
+                                        // `_slot_guard` clears `o_win[0]` via `ptr::write` even on panic.
                                         unsafe {
                                             std::ptr::copy_nonoverlapping(
                                                 item as *const Obj,
@@ -1315,6 +1320,7 @@ impl Vm {
                                                 1,
                                             );
                                         }
+                                        // SAFETY: Object leaf stage register/const bounds are validated by `is_obj_leaf_ops` + `ensure_capacity`.
                                         match unsafe {
                                             exec_obj_leaf(s_ptr, o_ptr, ops, module, *closure)
                                         } {
@@ -1403,7 +1409,9 @@ impl Vm {
                                 }] = leaf_stages.as_slice()
                                 {
                                     for item in src_arc.iter() {
+                                        // SAFETY: `o_ptr` points to the live `o_win[0]` slot.
                                         unsafe { *o_ptr = item.clone() };
+                                        // SAFETY: `s_ptr`/`o_ptr` fit the validated leaf stage register windows.
                                         match unsafe {
                                             exec_obj_leaf(s_ptr, o_ptr, ops, module, *closure)
                                         }? {
@@ -1416,7 +1424,9 @@ impl Vm {
                                         }
                                     }
                                 } else {
+                                    // SAFETY: `o_ptr` points to the live `o_win[0]` slot.
                                     if !matches!(unsafe { &*o_ptr }, Obj::Empty) {
+                                        // SAFETY: `o_ptr` is valid and writable within `o_win`.
                                         unsafe { *o_ptr = Obj::Empty };
                                     }
                                     for item in src_arc.iter() {
@@ -1429,6 +1439,7 @@ impl Vm {
                                                 // SAFETY: `o0_read_only` guarantees `exec_obj_leaf` only reads `o_win[0]`,
                                                 // and `_slot_guard` clears the alias via `ptr::write` even on panic.
                                                 let _slot_guard = BorrowedObjSlot(o_ptr);
+                                                // SAFETY: `o_ptr` is empty (`Obj::Empty`) and `s_ptr`/`o_ptr` cover `st.ops`.
                                                 unsafe {
                                                     std::ptr::copy_nonoverlapping(
                                                         item as *const Obj,
@@ -1440,6 +1451,7 @@ impl Vm {
                                                     )
                                                 }
                                             } else {
+                                                // SAFETY: `o_ptr` points to `o_win[0]` and `s_ptr`/`o_ptr` cover `st.ops`.
                                                 unsafe {
                                                     *o_ptr = match st.kind {
                                                         StageKind::MapObj => owned_cur
@@ -1573,6 +1585,7 @@ impl Vm {
             match leaf_stages.as_slice() {
                 [LeafStage { kind: StageKind::ReduceScalar, ops, closure, .. }] => {
                     for &item in src {
+                        // SAFETY: Reduce stage uses `s_ptr[0..=1]` within the validated `s_win` capacity.
                         unsafe {
                             *s_ptr = acc;
                             *s_ptr.add(1) = to_u64(item);
@@ -1586,6 +1599,7 @@ impl Vm {
                     LeafStage { kind: StageKind::ReduceScalar, ops: ops_r, closure: cr, .. },
                 ] => {
                     for &item in src {
+                        // SAFETY: Filter/map/reduce stages fit within `s_win` per `is_scalar_leaf_ops`.
                         unsafe {
                             let x = to_u64(item);
                             *s_ptr = x;
@@ -1604,6 +1618,7 @@ impl Vm {
                     LeafStage { kind: StageKind::ReduceScalar, ops: ops_r, closure: cr, .. },
                 ] => {
                     for &item in src {
+                        // SAFETY: Filter/reduce stages fit within `s_win` per `is_scalar_leaf_ops`.
                         unsafe {
                             let x = to_u64(item);
                             *s_ptr = x;
@@ -1620,6 +1635,7 @@ impl Vm {
                     LeafStage { kind: StageKind::ReduceScalar, ops: ops_r, closure: cr, .. },
                 ] => {
                     for &item in src {
+                        // SAFETY: Map/reduce stages fit within `s_win` per `is_scalar_leaf_ops`.
                         unsafe {
                             *s_ptr = to_u64(item);
                             let mapped = exec_scalar_leaf(s_ptr, ops_m, int_consts, float_consts, *cm)?;
@@ -1635,12 +1651,14 @@ impl Vm {
                         for st in &leaf_stages {
                             match st.kind {
                                 StageKind::MapScalar => {
+                                    // SAFETY: `st.ops` is validated to access only registers within `s_win`.
                                     cur = unsafe {
                                         *s_ptr = cur;
                                         exec_scalar_leaf(s_ptr, st.ops, int_consts, float_consts, st.closure)?
                                     };
                                 }
                                 StageKind::FilterScalar => {
+                                    // SAFETY: `st.ops` is validated to access only registers within `s_win`.
                                     let pass = unsafe {
                                         *s_ptr = cur;
                                         exec_scalar_leaf(s_ptr, st.ops, int_consts, float_consts, st.closure)?
@@ -1650,6 +1668,7 @@ impl Vm {
                                     }
                                 }
                                 StageKind::ReduceScalar => {
+                                    // SAFETY: `st.ops` is validated to access `s_ptr[0..=1]` within `s_win`.
                                     acc = unsafe {
                                         *s_ptr = acc;
                                         *s_ptr.add(1) = cur;
@@ -1899,6 +1918,7 @@ mod tests {
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = BorrowedObjSlot(o_ptr);
+            // SAFETY: `win[0]` is `Obj::Empty`; `_guard` resets it via `ptr::write` before `item` is dropped.
             unsafe {
                 std::ptr::copy_nonoverlapping(&item as *const Obj, o_ptr, 1);
             }

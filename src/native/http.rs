@@ -386,10 +386,33 @@ pub struct RouterState {
     pub access_log_enabled: bool,
     pub rate_limit_store: Arc<Mutex<RateLimitStore>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub(crate) cancel_token: Arc<Mutex<crate::vm::CancelToken>>,
     pub listen_addr: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 }
 
 impl RouterState {
+    pub(crate) fn reset_cancel_token(&self) -> crate::vm::CancelToken {
+        let mut guard = self.cancel_token.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = crate::vm::CancelToken::new();
+        *guard = fresh.clone();
+        fresh
+    }
+
+    pub(crate) fn ensure_active_cancel_token(&self, stop_flag: &AtomicBool) -> crate::vm::CancelToken {
+        let mut guard = self.cancel_token.lock().unwrap_or_else(|e| e.into_inner());
+        if !stop_flag.load(std::sync::atomic::Ordering::Acquire) && guard.is_cancelled() {
+            *guard = crate::vm::CancelToken::new();
+        }
+        guard.clone()
+    }
+
+    pub(crate) fn cancel_active(&self) {
+        let tok = {
+            let guard = self.cancel_token.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        tok.cancel();
+    }
     pub fn push_route(&mut self, entry: RouteEntry) {
         self.last_route_was_ws = false;
         let route_idx = self.routes.len();
@@ -657,6 +680,84 @@ pub(crate) fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRange
     }
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn open_static_file_beneath(
+    base_dir: &std::path::Path,
+    rel: &str,
+    fallback_canon: &std::path::Path,
+) -> io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+
+    const SYS_OPENAT2: core::ffi::c_long = 437;
+    const O_RDONLY: u64 = 0;
+    const O_CLOEXEC: u64 = 0x80000;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const ENOSYS: i32 = 38;
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    unsafe extern "C" {
+        fn syscall(
+            num: core::ffi::c_long,
+            dirfd: i32,
+            pathname: *const core::ffi::c_char,
+            how: *const OpenHow,
+            size: usize,
+        ) -> core::ffi::c_long;
+    }
+
+    let dir_file = std::fs::File::open(base_dir)?;
+    if !dir_file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "static root is not a directory",
+        ));
+    }
+    let c_rel = CString::new(rel)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in static path"))?;
+    let how = OpenHow {
+        flags: O_RDONLY | O_CLOEXEC,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: `dir_file` is an open directory descriptor, `c_rel` is NUL-terminated, and
+    // `&how` points to an initialized `OpenHow` of `size_of::<OpenHow>()` bytes.
+    let rc = unsafe {
+        syscall(
+            SYS_OPENAT2,
+            dir_file.as_raw_fd(),
+            c_rel.as_ptr(),
+            &how as *const OpenHow,
+            core::mem::size_of::<OpenHow>(),
+        )
+    };
+    if rc >= 0 {
+        // SAFETY: `rc` is a newly opened owned file descriptor returned by `openat2`.
+        return Ok(unsafe { std::fs::File::from_raw_fd(rc as RawFd) });
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ENOSYS) {
+        return std::fs::File::open(fallback_canon);
+    }
+    Err(err)
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn open_static_file_beneath(
+    _base_dir: &std::path::Path,
+    _rel: &str,
+    fallback_canon: &std::path::Path,
+) -> io::Result<std::fs::File> {
+    std::fs::File::open(fallback_canon)
+}
+
 pub fn resolve_static_file(
     statics: &[(Box<str>, Box<str>)],
     method: &str,
@@ -722,7 +823,7 @@ pub fn resolve_static_file_with_headers(
         let mut opened_file = if method == "HEAD" {
             None
         } else {
-            let Ok(file) = std::fs::File::open(&canon) else {
+            let Ok(file) = open_static_file_beneath(&base_dir, rel, &canon) else {
                 continue;
             };
             Some(file)
@@ -3234,6 +3335,7 @@ struct PoolKey {
     host: String,
     port: u16,
     deny_private_addrs: bool,
+    tls_pins: Vec<[u8; 32]>,
 }
 
 struct PooledConn {
@@ -3313,6 +3415,8 @@ pub struct HttpClientState {
     pub default_headers: Vec<(String, String)>,
     pub timeout_ms: i64,
     pub deny_private_addrs: bool,
+    pub tls_pins: Vec<[u8; 32]>,
+    pub tls_pin_err: Option<String>,
     pub pool: Arc<HttpConnPool>,
 }
 
@@ -3323,6 +3427,8 @@ impl HttpClientState {
             default_headers: Vec::new(),
             timeout_ms: 30_000,
             deny_private_addrs: false,
+            tls_pins: Vec::new(),
+            tls_pin_err: None,
             pool: Arc::new(HttpConnPool::new()),
         }
     }
@@ -3415,6 +3521,7 @@ fn open_http_transport(
     parsed: &ParsedUrl,
     timeout: Duration,
     deny_private_addrs: bool,
+    tls_pins: &[[u8; 32]],
 ) -> Result<Transport, Obj> {
     check_target_host_allowed(parsed, deny_private_addrs)?;
     let addr_str = format!("{}:{}", parsed.host, parsed.port);
@@ -3483,6 +3590,7 @@ fn open_http_transport(
         tls_cfg.alpn = vec![b"http/1.1"];
         tls_cfg.min_version = TlsVersion::Tls12;
         tls_cfg.handshake_timeout = remaining;
+        tls_cfg.pin_sha256 = tls_pins.to_vec();
         match crate::native::tls::connect(stream, &tls_cfg) {
             Ok(tls_stream) => Transport::Tls(Box::new(tls_stream)),
             Err(e) => {
@@ -3591,6 +3699,7 @@ fn tcp_http_request_once(
     timeout: Duration,
     pool: Option<&HttpConnPool>,
     deny_private_addrs: bool,
+    tls_pins: &[[u8; 32]],
     permissions: Option<&crate::vm::Permissions>,
 ) -> Result<RawHttpResponse, HttpClientFailure> {
     if let Some(perms) = permissions {
@@ -3601,11 +3710,15 @@ fn tcp_http_request_once(
     check_target_host_allowed(parsed, deny_private_addrs)?;
     let want_keep_alive = pool.is_some();
     let req = build_http_request_bytes(method, parsed, body, headers, want_keep_alive)?;
+    let mut norm_pins = tls_pins.to_vec();
+    norm_pins.sort_unstable();
+    norm_pins.dedup();
     let pool_key = PoolKey {
         is_https: parsed.is_https,
         host: parsed.host.to_ascii_lowercase(),
         port: parsed.port,
         deny_private_addrs,
+        tls_pins: norm_pins,
     };
 
     if let Some(p) = pool
@@ -3626,7 +3739,7 @@ fn tcp_http_request_once(
         }
     }
 
-    let transport = open_http_transport(parsed, timeout, deny_private_addrs)?;
+    let transport = open_http_transport(parsed, timeout, deny_private_addrs, tls_pins)?;
     let mut reader = BufReader::new(transport);
     let (resp, can_ka) = send_http_request(&mut reader, method, &req)?;
     if let Some(p) = pool
@@ -3646,6 +3759,7 @@ fn http_client_request_raw(
     timeout_ms: i64,
     pool: Option<&HttpConnPool>,
     deny_private_addrs: bool,
+    tls_pins: &[[u8; 32]],
     permissions: Option<&crate::vm::Permissions>,
 ) -> Result<RawHttpResponse, HttpClientFailure> {
     if timeout_ms <= 0 {
@@ -3678,6 +3792,7 @@ fn http_client_request_raw(
             timeout,
             pool,
             deny_private_addrs,
+            tls_pins,
             permissions,
         )?;
         if matches!(resp.status, 301..=303 | 307 | 308)
@@ -3758,7 +3873,7 @@ pub fn http_client_request_with_timeout(
     timeout_ms: i64,
 ) -> Obj {
     finish_http_client_result(
-        http_client_request_raw(method, url, body.as_bytes(), headers, timeout_ms, None, false, None),
+        http_client_request_raw(method, url, body.as_bytes(), headers, timeout_ms, None, false, &[], None),
         |resp| build_response_obj(resp.status, &resp.body, resp.headers),
     )
     .expect("unchecked HTTP client never fails permission check")
@@ -3782,6 +3897,7 @@ pub fn http_client_request_with_timeout_checked(
             timeout_ms,
             None,
             false,
+            &[],
             Some(permissions),
         ),
         |resp| build_response_obj(resp.status, &resp.body, resp.headers),
@@ -3806,6 +3922,7 @@ pub fn http_client_pooled_request_with_options(
             timeout_ms,
             Some(pool),
             deny_private_addrs,
+            &[],
             None,
         ),
         |resp| build_response_obj(resp.status, &resp.body, resp.headers),
@@ -3825,6 +3942,32 @@ pub fn http_client_pooled_request_with_options_checked(
     deny_private_addrs: bool,
     permissions: &crate::vm::Permissions,
 ) -> Result<Obj, String> {
+    http_client_pooled_request_with_options_and_pins_checked(
+        method,
+        url,
+        body,
+        headers,
+        timeout_ms,
+        pool,
+        deny_private_addrs,
+        &[],
+        permissions,
+    )
+}
+
+/// Performs a pooled HTTP/HTTPS request with TLS SPKI/certificate pins and permission checks.
+#[allow(clippy::too_many_arguments)]
+pub fn http_client_pooled_request_with_options_and_pins_checked(
+    method: &str,
+    url: &str,
+    body: &str,
+    headers: &[(String, String)],
+    timeout_ms: i64,
+    pool: &HttpConnPool,
+    deny_private_addrs: bool,
+    tls_pins: &[[u8; 32]],
+    permissions: &crate::vm::Permissions,
+) -> Result<Obj, String> {
     finish_http_client_result(
         http_client_request_raw(
             method,
@@ -3834,6 +3977,7 @@ pub fn http_client_pooled_request_with_options_checked(
             timeout_ms,
             Some(pool),
             deny_private_addrs,
+            tls_pins,
             Some(permissions),
         ),
         |resp| build_response_obj(resp.status, &resp.body, resp.headers),
@@ -3859,7 +4003,7 @@ pub fn http_client_bytes_request(
     timeout_ms: i64,
 ) -> Obj {
     finish_http_client_result(
-        http_client_request_raw(method, url, body, headers, timeout_ms, None, false, None),
+        http_client_request_raw(method, url, body, headers, timeout_ms, None, false, &[], None),
         |resp| build_binary_response_obj(resp.status, resp.body, resp.headers),
     )
     .expect("unchecked HTTP client never fails permission check")
@@ -3883,6 +4027,7 @@ pub fn http_client_bytes_request_checked(
             timeout_ms,
             None,
             false,
+            &[],
             Some(permissions),
         ),
         |resp| build_binary_response_obj(resp.status, resp.body, resp.headers),

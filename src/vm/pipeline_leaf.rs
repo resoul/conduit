@@ -128,26 +128,31 @@ pub(crate) unsafe fn exec_scalar_leaf(
 
     macro_rules! s_get {
         ($r:expr) => {
+            // SAFETY: `is_scalar_leaf_ops` and `Module::validate` bound every scalar operand inside the caller's `s_ptr` window.
             unsafe { *s_ptr.add($r as usize) }
         };
     }
     macro_rules! s_set {
         ($r:expr, $val:expr) => {{
             let val = $val;
+            // SAFETY: `is_scalar_leaf_ops` and `Module::validate` bound every scalar destination inside `s_ptr`.
             unsafe { *s_ptr.add($r as usize) = val };
         }};
     }
 
     loop {
         debug_assert!(ip < ops.len());
+        // SAFETY: `is_scalar_leaf_ops` ensures control flow ends cleanly in `ReturnScalar`.
         let op = unsafe { *ops_ptr.add(ip) };
         ip += 1;
         match op {
             Op::LoadImmInt { dst, imm } => s_set!(dst, (imm as i64) as u64),
             Op::LoadConstInt { dst, idx } => {
+                // SAFETY: `Module::validate` checks constant pool index `idx` is in bounds of `int_consts`.
                 s_set!(dst, unsafe { *int_consts.add(idx as usize) } as u64);
             }
             Op::LoadConstFloat { dst, idx } => {
+                // SAFETY: `Module::validate` checks constant pool index `idx` is in bounds of `float_consts`.
                 s_set!(dst, unsafe { *float_consts.add(idx as usize) }.to_bits());
             }
             Op::LoadBool { dst, val } => s_set!(dst, val as u64),
@@ -367,36 +372,43 @@ pub(crate) unsafe fn exec_obj_leaf(
 
     macro_rules! s_get {
         ($r:expr) => {
+            // SAFETY: `is_obj_leaf_ops` and `Module::validate` bound every scalar operand inside `s_ptr`.
             unsafe { *s_ptr.add($r as usize) }
         };
     }
     macro_rules! s_set {
         ($r:expr, $val:expr) => {{
             let val = $val;
+            // SAFETY: `is_obj_leaf_ops` and `Module::validate` bound every scalar destination inside `s_ptr`.
             unsafe { *s_ptr.add($r as usize) = val };
         }};
     }
     macro_rules! o_ref {
         ($r:expr) => {
+            // SAFETY: `is_obj_leaf_ops` and `Module::validate` bound every object operand inside `o_ptr`.
             unsafe { &*o_ptr.add($r as usize) }
         };
     }
     macro_rules! o_mut {
         ($r:expr) => {
+            // SAFETY: `is_obj_leaf_ops` and `Module::validate` bound every object destination inside `o_ptr`.
             unsafe { &mut *o_ptr.add($r as usize) }
         };
     }
 
     loop {
         debug_assert!(ip < ops.len());
+        // SAFETY: `is_obj_leaf_ops` ensures execution terminates cleanly via a validated return op.
         let op = unsafe { *ops_ptr.add(ip) };
         ip += 1;
         match op {
             Op::LoadImmInt { dst, imm } => s_set!(dst, (imm as i64) as u64),
             Op::LoadConstInt { dst, idx } => {
+                // SAFETY: `Module::validate` checks constant pool index `idx` is in bounds of `int_consts`.
                 s_set!(dst, unsafe { *int_consts.add(idx as usize) } as u64);
             }
             Op::LoadConstFloat { dst, idx } => {
+                // SAFETY: `Module::validate` checks constant pool index `idx` is in bounds of `float_consts`.
                 s_set!(dst, unsafe { *float_consts.add(idx as usize) }.to_bits());
             }
             Op::LoadBool { dst, val } => s_set!(dst, val as u64),
@@ -590,6 +602,7 @@ pub(crate) unsafe fn exec_obj_leaf(
                 b_obj,
             } => s_set!(dst_s, (o_ref!(a_obj) == o_ref!(b_obj)) as u64),
             Op::LoadConstObj { dst_obj, idx } => {
+                // SAFETY: `Module::validate` ensures `idx` is in bounds of `module.obj_consts`.
                 *o_mut!(dst_obj) = unsafe { module.obj_consts.get_unchecked(idx as usize) }.clone();
             }
             Op::MoveObj { dst_obj, src } => *o_mut!(dst_obj) = o_ref!(src).clone(),
@@ -625,13 +638,18 @@ pub(crate) unsafe fn exec_obj_leaf(
                 s_set!(dst_s, len);
             }
             Op::NewRecord { dst_obj, desc_idx } => {
+                // SAFETY: `Module::validate` ensures `desc_idx` is in bounds of `module.records`.
                 let desc = unsafe { module.records.get_unchecked(desc_idx as usize) };
+                // SAFETY: `s_ptr`/`o_ptr` cover all registers in `desc` and `dst_obj`.
                 unsafe { build_record_into_reg(desc, s_ptr, o_ptr, dst_obj, false) };
             }
             Op::NewRecordMove { dst_obj, desc_idx } => {
+                // SAFETY: `Module::validate` ensures `desc_idx` is in bounds of `module.records`.
                 let desc = unsafe { module.records.get_unchecked(desc_idx as usize) };
+                // SAFETY: `s_ptr`/`o_ptr` cover all registers in `desc`.
                 let rec = unsafe { build_record_from_regs(desc, s_ptr, o_ptr, true) };
                 if ip < ops.len()
+                    // SAFETY: `ip < ops.len()` was just verified above.
                     && matches!(unsafe { *ops_ptr.add(ip) }, Op::ReturnObj { src } if src == dst_obj)
                 {
                     return Ok(ExecResult::Obj(rec));

@@ -110,6 +110,7 @@ If a pooled request fails while sending the request or parsing the response, the
 | `timeout_ms` | `c.timeout_ms(ms: Int) -> Client` | Sets request timeout in milliseconds. |
 | `base_url` | `c.base_url(url: String) -> Client` | Updates the client's `base_url`. |
 | `deny_private_addrs` | `c.deny_private_addrs(enabled?: Bool) -> Client` | Blocks loopback, private RFC 1918, CGNAT, link-local/metadata (`169.254.169.254`), and internal IPv6 addresses across URLs, DNS answers, and redirects (`"blocked_addr"`). Default `true` when called without arguments. |
+| `pin_sha256` | `c.pin_sha256(pin: String) -> Client` | Pins server certificate or SubjectPublicKeyInfo (SPKI) SHA-256 digests (`64`-char hex, optional `sha256:` / `:` separators, or `sha256//<base64>`). Isolates pooled connections and TLS 1.3 tickets per pin set. Note: CRL/OCSP revocation checks are not performed. |
 | `get` | `c.get(path: String) -> Response \| HttpError` | Pooled `GET` against `base_url + path` (or full URL). |
 | `delete` | `c.delete(path: String) -> Response \| HttpError` | Pooled `DELETE` request. |
 | `post` | `c.post(path: String, body: String) -> Response \| HttpError` | Pooled `POST` request with string `body`. |
@@ -209,7 +210,7 @@ Inside `router Name { ... }`:
 - `guard auth_user { get "/me" => me }` — Typed route guard block: `auth_user(req: http.Request) -> Ctx | http.Response` short-circuits on `http.Response` or passes `Ctx` as the last typed parameter to handlers inside the block.
 - `@http.query` struct binding — Annotate a struct with `@http.query` to automatically parse and validate `:param` path parameters and `?key=val` query parameters (with defaults and `@validation.*` -> `400 invalid_query` / `422 validation_failed`). Handlers can accept `(http.Request, QueryStruct)`, `(http.Request, QueryStruct, BodyStruct)`, and/or `GuardCtx`.
 - `@http.status(code)` & typed return/error unions — Handlers can return any JSON-serializable type `T`, `Void` (`204`), `T?` (`200`/`404`), `http.Response`, or a union `T | AppError` directly; annotate `error` or `struct` types with `@http.status(404)` (unannotated `error` defaults to `500`, `struct` defaults to `200`). Both `@http.query` parameters and typed return/error responses are reflected in `conduit openapi`.
-- `static "/assets" => "./public"` — Serves static files with `Content-Type` detection, path-traversal protection, weak `ETag` / `Last-Modified` conditional validation (`304 Not Modified`), `Accept-Ranges: bytes`, and single byte-range streaming (`206 Partial Content` / `416 Range Not Satisfiable`).
+- `static "/assets" => "./public"` — Serves static files with `Content-Type` detection, path-traversal protection (using Linux `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS` where supported), weak `ETag` / `Last-Modified` conditional validation (`304 Not Modified`), `Accept-Ranges: bytes`, and single byte-range streaming (`206 Partial Content` / `416 Range Not Satisfiable`).
 - `rate_limit 100 / 1m` — Declarative sliding-window rate limit directive allowed at `router` root or inside `group "/prefix" { ... }` blocks; emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers and rejects bursts with `429 Too Many Requests` + `Retry-After`. When the direct peer belongs to `trusted_proxies`, the client IP is resolved right-to-left from `X-Forwarded-For`.
 - `compress` / `compress true` / `compress false` — Enables automatic `gzip` compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when the client accepts `gzip` (`Accept-Encoding`), setting `Content-Encoding: gzip` and `Vary: Accept-Encoding`. Outbound `http.get` / `http.Client` requests advertise `Accept-Encoding: gzip, deflate` and transparently decompress `gzip` / `deflate` responses.
 - `metrics` / `metrics "/metrics"` — Root-only directive exposing Prometheus `render()` output at `path` (after `before` middleware) and recording `http_requests_total`, `http_request_duration_seconds`, `http_in_flight_requests`, and `http_rejected_total`. See [`cdt.metrics`](metrics.md).
@@ -255,7 +256,7 @@ router Api {
 ```
 
 Shutdown sequence when `r.stop()` is called or `SIGINT` (`Ctrl+C`) / `SIGTERM` is received:
-1. New connections are rejected and `listener.accept()` wakes up immediately.
+1. New connections are rejected, the router's `CancelToken` triggers (immediately interrupting `time.sleep` inside active handlers, WebSocket sessions, and child `spawn` tasks), and `listener.accept()` wakes up immediately.
 2. In-flight HTTP requests finish normally.
 3. Active `spawn` background tasks are drained (up to 5 seconds).
 4. Router `on_stop` hooks run, followed by top-level `on stop` hooks.

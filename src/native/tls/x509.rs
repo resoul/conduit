@@ -84,6 +84,7 @@ pub struct X509Cert<'a> {
     pub subject_raw: &'a [u8],
     pub not_before: i64,
     pub not_after: i64,
+    pub spki_raw: &'a [u8],
     pub spki: SubjectPublicKey,
     pub san: Vec<SanEntry>,
     pub is_ca: bool,
@@ -164,7 +165,9 @@ pub fn parse_x509<'a>(der: &'a [u8]) -> Result<X509Cert<'a>, TlsError> {
     }
 
     let subject_raw = tbs.read_tag(TAG_SEQUENCE)?.raw;
-    let spki = parse_spki(&mut tbs)?;
+    let spki_tlv = tbs.read_tag(TAG_SEQUENCE)?;
+    let spki_raw = spki_tlv.raw;
+    let spki = parse_spki(&mut DerReader::new(spki_raw))?;
 
     // Optional issuerUniqueID [1], subjectUniqueID [2]
     if tbs.peek_tag() == Some(0x81) {
@@ -263,6 +266,7 @@ pub fn parse_x509<'a>(der: &'a [u8]) -> Result<X509Cert<'a>, TlsError> {
         subject_raw,
         not_before,
         not_after,
+        spki_raw,
         spki,
         san,
         is_ca,

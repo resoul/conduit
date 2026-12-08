@@ -32,6 +32,8 @@ pub(crate) unsafe fn encode_prefix(src: &[u8], dst: &mut Vec<u8>) -> usize {
     }
     dst.reserve(blocks * 64);
 
+    // SAFETY: aarch64 NEON intrinsics are baseline; `dst.reserve(blocks * 64)` guarantees space
+    // for all encoded output bytes written before `set_len`, and `in_ptr` reads `blocks * 48 <= src.len()`.
     unsafe {
         let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let tbl = uint8x16x4_t(
@@ -78,6 +80,8 @@ pub(crate) unsafe fn decode_prefix(src: &[u8], dst: &mut Vec<u8>) -> usize {
     }
     dst.reserve(blocks * 48);
 
+    // SAFETY: aarch64 NEON intrinsics are baseline; `dst.reserve(blocks * 48)` covers at most
+    // `blocks * 48` written bytes before `set_len`, and `in_ptr` reads `blocks * 64 <= src.len()`.
     unsafe {
         let lo_lut_arr: [u8; 16] = [
             0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, // 0..7
@@ -152,6 +156,8 @@ pub(crate) unsafe fn encode_prefix(src: &[u8], dst: &mut Vec<u8>) -> usize {
     let iters = (src.len() - 28) / 24 + 1;
     dst.reserve(iters * 32);
 
+    // SAFETY: Caller guarantees AVX2 (`target_feature(enable = "avx2")`); `iters * 24 + 4 <= src.len()`
+    // covers every 16-byte load (`off + 12 + 16`), and `dst.reserve(iters * 32)` covers all writes.
     unsafe {
         let shuf = _mm256_setr_epi8(
             1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, //
@@ -235,6 +241,8 @@ pub(crate) unsafe fn decode_prefix(src: &[u8], dst: &mut Vec<u8>) -> usize {
     }
     dst.reserve(blocks * 24 + 8);
 
+    // SAFETY: Caller guarantees AVX2 (`target_feature(enable = "avx2")`); `blocks * 32 <= src.len()`
+    // covers every 32-byte load and `dst.reserve(blocks * 24 + 8)` covers every 32-byte store (24B stride + 8B tail).
     unsafe {
         let lut_lo = _mm256_setr_epi8(
             0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, //
@@ -333,6 +341,7 @@ mod tests {
         }
         let data: Vec<u8> = (0..257).map(|i| (i * 37) as u8).collect();
         let mut out = Vec::new();
+        // SAFETY: Guarded by `available()` runtime feature detection.
         let consumed = unsafe { encode_prefix(&data, &mut out) };
         assert!(consumed > 0);
         assert_eq!(consumed % 3, 0);
@@ -347,6 +356,7 @@ mod tests {
         let raw: Vec<u8> = (0..192).map(|i| (i * 53) as u8).collect();
         let mut enc = ref_encode(&raw);
         let mut dec = Vec::new();
+        // SAFETY: Guarded by `available()` runtime feature detection.
         let consumed = unsafe { decode_prefix(&enc, &mut dec) };
         assert_eq!(consumed, enc.len());
         assert_eq!(dec, raw);
@@ -359,6 +369,7 @@ mod tests {
             let saved = enc[37];
             enc[37] = b;
             dec.clear();
+            // SAFETY: Guarded by `available()` runtime feature detection.
             let c = unsafe { decode_prefix(&enc, &mut dec) };
             assert!(c <= 37, "bad byte 0x{:02x} was not rejected", b);
             enc[37] = saved;

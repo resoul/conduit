@@ -16,7 +16,7 @@ use crate::vm::exec_http::{SIGNAL_STOP, install_signal_handlers, serve_http_list
 use crate::vm::value::{
     Obj, SCHEMA_APP_ERROR, SCHEMA_APP_HANDLE, SCHEMA_ENV_ERROR, SCHEMA_HTTP_ROUTER, StructData,
 };
-use crate::vm::{RuntimeError, Vm};
+use crate::vm::{CancelToken, RuntimeError, Vm};
 
 pub const APP_RUN: u8 = 0;
 pub const APP_START: u8 = 1;
@@ -29,6 +29,7 @@ pub(crate) struct AppHandleState {
     pub shutdown_ms: u64,
     pub on_stop_funcs: Vec<u32>,
     pub running: Arc<AtomicBool>,
+    pub cancel_token: CancelToken,
 }
 
 pub fn make_app_error(kind: &str, message: &str) -> Obj {
@@ -301,12 +302,15 @@ impl Vm {
                         .map_err(|e| err_msg(&e))?;
                 }
 
+                let app_cancel = self.host.cancel_token.child();
+
                 let cron_state = if let Some(sched_idx) = plan.schedule_idx {
                     let sched = &module.schedules[sched_idx as usize];
                     match start_cron_scheduler(
                         Arc::clone(&shared_mod),
                         sched,
                         Some(Arc::clone(&self.host.spawn_tracker)),
+                        app_cancel.child(),
                         Arc::clone(&perms),
                     ) {
                         Ok(st) => Some(st),
@@ -337,6 +341,7 @@ impl Vm {
 
                 if aux == APP_RUN {
                     if let (Some(r_id), Some(l)) = (rid, listener) {
+                        let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
                         serve_http_listener(
                             Arc::clone(&shared_mod),
@@ -353,6 +358,7 @@ impl Vm {
                             stop_flag,
                             true,
                         );
+                        self.host.routers[r_id].cancel_active();
                     } else {
                         SIGNAL_STOP.store(false, Ordering::Release);
                         install_signal_handlers();
@@ -360,6 +366,7 @@ impl Vm {
                             std::thread::sleep(Duration::from_millis(50));
                         }
                     }
+                    app_cancel.cancel();
 
                     if let Some(st) = cron_state {
                         stop_cron_scheduler(st);
@@ -378,6 +385,7 @@ impl Vm {
                     };
                 } else {
                     let http_stop = if let (Some(r_id), Some(l)) = (rid, listener) {
+                        let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
                         let stop_bg = Arc::clone(&stop_flag);
                         let routers = self.host.routers.clone();
@@ -418,6 +426,7 @@ impl Vm {
                         shutdown_ms: plan.shutdown_ms,
                         on_stop_funcs: plan.on_stop_funcs,
                         running: Arc::new(AtomicBool::new(true)),
+                        cancel_token: app_cancel,
                     }));
                     self.objs[o_base + a as usize] = make_app_handle(id as i64);
                 }
@@ -432,16 +441,19 @@ impl Vm {
                         let cron = state.cron.take();
                         let shutdown_ms = state.shutdown_ms;
                         let on_stop_funcs = state.on_stop_funcs.clone();
-                        Some((http_stop, cron, shutdown_ms, on_stop_funcs))
+                        let cancel_token = state.cancel_token.clone();
+                        Some((http_stop, cron, shutdown_ms, on_stop_funcs, cancel_token))
                     }
                 } else {
                     None
                 };
 
-                let stop_err = if let Some((http_stop, cron, shutdown_ms, on_stop_funcs)) = stop_plan {
+                let stop_err = if let Some((http_stop, cron, shutdown_ms, on_stop_funcs, cancel_token)) = stop_plan {
+                    cancel_token.cancel();
                     let mut rid_opt = None;
                     if let Some((rid, stop_flag, handle)) = http_stop {
                         rid_opt = Some(rid);
+                        self.host.routers[rid].cancel_active();
                         stop_flag.store(true, Ordering::Release);
                         self.wake_router_listener(rid);
                         if let Some(h) = handle {

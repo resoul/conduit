@@ -4,6 +4,7 @@ import * as http from "cdt.http"
 import * as json from "cdt.json"
 import * as log from "cdt.log"
 import * as metrics from "cdt.metrics"
+import * as time from "cdt.time"
 import * as ws from "cdt.ws"
 
 struct ChatEvent {
@@ -48,6 +49,18 @@ func ws_chat(conn: ws.WsConn, req: http.Request) -> Void {
     c_path := conn.path()
     log.info("WS joined room={room} path={c_path}")
     _sent := conn.send_text("joined:{room}")
+    spawn {
+        while !conn.is_closed() {
+            switch time.sleep(15000) {
+                case time.TimeError(_e):
+                    return
+                case Void:
+            }
+            if !conn.is_closed() {
+                _ping := conn.ping()
+            }
+        }
+    }
     while true {
         switch conn.recv() {
             case ws.WsMessage(msg):

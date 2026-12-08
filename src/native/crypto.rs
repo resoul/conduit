@@ -114,6 +114,7 @@ fn sha256_compress_scalar(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 #[target_feature(enable = "sha2")]
 unsafe fn sha256_compress_aarch64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::aarch64::*;
+    // SAFETY: Caller must ensure ARMv8 `sha2` target feature is supported by the CPU.
     unsafe {
         let mut abcd = vld1q_u32(h.as_ptr());
         let mut efgh = vld1q_u32(h.as_ptr().add(4));
@@ -171,6 +172,7 @@ unsafe fn sha256_compress_aarch64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 #[target_feature(enable = "sha,sse4.1,ssse3")]
 unsafe fn sha256_compress_x86_64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::x86_64::*;
+    // SAFETY: Caller must ensure x86_64 `sha`, `sse4.1`, and `ssse3` target features are supported.
     unsafe {
         let mut state0 = _mm_set_epi32(h[0] as i32, h[1] as i32, h[4] as i32, h[5] as i32);
         let mut state1 = _mm_set_epi32(h[2] as i32, h[3] as i32, h[6] as i32, h[7] as i32);
@@ -599,6 +601,7 @@ fn os_fill_random(buf: &mut [u8], _cur_pid: u32) -> Result<(), String> {
     }
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
     for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable byte slice within `u32::MAX` length; `dw_flags` uses the system RNG.
         let status = unsafe {
             BCryptGenRandom(
                 core::ptr::null_mut(),
@@ -626,6 +629,7 @@ fn os_fill_random(buf: &mut [u8], _cur_pid: u32) -> Result<(), String> {
         fn getentropy(buf: *mut core::ffi::c_void, buflen: usize) -> i32;
     }
     for chunk in buf.chunks_mut(256) {
+        // SAFETY: Each chunk is at most 256 bytes (POSIX `getentropy` limit) and points to valid writable memory.
         let rc = unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
         if rc != 0 {
             return Err(format!("getentropy failed: {}", std::io::Error::last_os_error()));
@@ -674,6 +678,7 @@ fn os_fill_random(buf: &mut [u8], cur_pid: u32) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < buf.len() {
         let rem = &mut buf[offset..];
+        // SAFETY: `rem` is a valid mutable slice backed by `buf`.
         let rc = unsafe { getrandom(rem.as_mut_ptr().cast(), rem.len(), 0) };
         if rc > 0 {
             offset += rc as usize;
@@ -726,7 +731,7 @@ pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
             *cached_pid = cur_pid;
         }
         buf.copy_from_slice(&pool[*pos..*pos + buf.len()]);
-        pool[*pos..*pos + buf.len()].fill(0);
+        pool[*pos..*pos + buf.len()].zeroize();
         *pos += buf.len();
         Ok(())
     })
