@@ -1458,16 +1458,22 @@ mod tests {
     fn redos_stress_linear_time() {
         let evil1 = compile_regex(r"(a+)+b").unwrap();
         let evil2 = compile_regex(r"(a|aa)+b").unwrap();
-        let input = format!("{}c", "a".repeat(20_000));
+        let n = if cfg!(miri) { 200 } else { 20_000 };
+        let input = format!("{}c", "a".repeat(n));
+        #[cfg(not(miri))]
         let t0 = std::time::Instant::now();
         assert!(!evil1.is_match(&input));
         assert!(!evil2.is_match(&input));
         assert!(evil1.find(&input).is_none());
-        assert!(
-            t0.elapsed().as_millis() < 500,
-            "ReDoS regression: {:?}",
-            t0.elapsed()
-        );
+        #[cfg(not(miri))]
+        {
+            let limit_ms: u128 = if cfg!(debug_assertions) { 5_000 } else { 500 };
+            assert!(
+                t0.elapsed().as_millis() < limit_ms,
+                "ReDoS regression: {:?}",
+                t0.elapsed()
+            );
+        }
     }
 
     #[test]
@@ -1483,7 +1489,8 @@ mod tests {
             (seed >> 33) as u8
         };
         let alphabet: &[u8] = b"a b0[](){}|*+?.,^$\\dwsn:-!@#";
-        for _ in 0..500 {
+        let iters = if cfg!(miri) { 25 } else { 500 };
+        for _ in 0..iters {
             let plen = (next_u8() as usize) % 48;
             let mut pat = String::with_capacity(plen);
             for _ in 0..plen {

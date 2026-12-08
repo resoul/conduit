@@ -143,7 +143,7 @@ jobs:
 
       - name: Run full library suite under AddressSanitizer
         env:
-          RUSTFLAGS: "-Zsanitizer=address"
+          RUSTFLAGS: "-Zsanitizer=address -C opt-level=2"
           ASAN_OPTIONS: "detect_leaks=0"
         run: |
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- \
