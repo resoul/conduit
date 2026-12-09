@@ -82,6 +82,7 @@ jobs:
   fuzz-smoke:
     name: cargo-fuzz Smoke Run
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -107,6 +108,7 @@ jobs:
   miri:
     name: Miri Undefined Behavior Check
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -115,24 +117,32 @@ jobs:
         with:
           components: miri
 
-      - name: Run Miri on VM and crypto/parser unit tests
+      - name: Run Miri on unsafe VM and native fast paths
         run: |
           cargo +nightly miri test --lib -- \
             vm::string::tests \
             vm::value::layout_tests \
             vm::opcode::tests \
             vm::pipeline::tests \
-            native::tls::asn1::tests \
-            native::tls::x509::tests \
-            native::tls::verify::tests::sha256_pin_parsing_and_spki_cert_verification \
-            native::tls::crypto:: \
-            native::compress::tests \
-            native::regex::tests \
-            native::json_decode::tests
+            vm::tests::checked_int_overflow_and_div_zero \
+            vm::tests::closure_captures_snapshot_and_isolation \
+            vm::tests::cow_list_and_map_isolation \
+            vm::tests::large_struct_inline_and_overflow_slots \
+            vm::tests::non_leaf_and_float_pipelines \
+            vm::tests::json_lists_maps_scalars_and_escaping \
+            vm::tests::pipeline_reduce_fast_path_matches_interpreter_on_edge_cases \
+            vm::tests::reduce_sum_overflow_is_error_not_wrap \
+            vm::tests::pipeline_cmp_minmax_and_float_fast_paths \
+            vm::tests::list_sum_min_max_methods \
+            vm::tests::cross_scalar_obj_pipeline_map \
+            native::crypto::tests::rng_pool_resets_on_pid_mismatch_and_zeroes_consumed_bytes \
+            native::tls::crypto::aes::tests::aes128_fips197_vectors \
+            native::tls::crypto::ghash::tests::ghash_sp800_38d_vector
 
   asan:
     name: AddressSanitizer (--lib)
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

@@ -105,6 +105,7 @@ impl<'a> Checker<'a> {
             "cdt.app" => self.check_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.check_metrics_call(sym, type_args, args, named_args),
             "cdt.ws" => self.check_ws_call(sym, type_args, args, named_args),
+            "cdt.topic" => self.check_topic_call(sym, type_args, args, named_args),
             other => Err(format!("Unknown native module '{}'", other)),
         }
     }
@@ -770,6 +771,12 @@ impl<'a> Checker<'a> {
             {
                 let target_targs = target_targs.clone();
                 self.check_chan_method(&target_targs, m, type_args, args)
+            }
+            (Type::Generic { type_id: tid, type_args: target_targs }, m)
+                if tid.module == ModuleId::Native("cdt.topic".to_string()) && tid.name == "Topic" =>
+            {
+                let target_targs = target_targs.clone();
+                self.check_topic_method(&target_targs, m, type_args, args)
             }
             (ty, m) => Err(format!("Type {} has no method '.{}()'", ty, m)),
         }

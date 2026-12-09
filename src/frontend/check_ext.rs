@@ -936,4 +936,126 @@ impl Checker<'_> {
             other => Err(format!("Chan has no method '.{}()'", other)),
         }
     }
+
+    // ── cdt.topic ───────────────────────────────────────────────────────────
+
+    pub(crate) fn check_topic_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        let topic_err = Type::Custom(TypeId::native("cdt.topic", "TopicError"));
+        match sym {
+            "TopicError" => {
+                if !type_args.is_empty() {
+                    return Err("TopicError does not accept type arguments".to_string());
+                }
+                check_fields_ctor(
+                    self,
+                    "TopicError",
+                    &[("kind", Type::String), ("message", Type::String)],
+                    args,
+                    named_args,
+                    topic_err,
+                )
+            }
+            "open" | "try_open" => {
+                if !named_args.is_empty() {
+                    return Err(format!("topic.{} does not accept named arguments", sym));
+                }
+                if type_args.len() != 1 || args.len() != 1 {
+                    return Err(format!(
+                        "topic.{}<T>(name: String) expects 1 type argument and 1 name argument",
+                        sym
+                    ));
+                }
+                let elem_ty = self.checked.resolve_type_mut(&type_args[0])?;
+                if elem_ty == Type::Void {
+                    return Err("Topic element type cannot be Void".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &Type::String, &format!("topic.{} name", sym))?;
+                let topic_ty = Type::Generic {
+                    type_id: TypeId::native("cdt.topic", "Topic"),
+                    type_args: vec![elem_ty],
+                };
+                if sym == "open" {
+                    Ok(topic_ty)
+                } else {
+                    Ok(Type::union(vec![topic_ty, topic_err]))
+                }
+            }
+            "drop" => {
+                if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                    return Err("topic.drop(name: String) expects 1 String argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &Type::String, "topic.drop name")?;
+                Ok(Type::Bool)
+            }
+            other => Err(format!("Unknown cdt.topic symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_topic_method(
+        &mut self,
+        target_type_args: &[Type],
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        if !type_args.is_empty() {
+            return Err(format!("Topic.{}() does not accept type arguments", method));
+        }
+        let elem_ty = target_type_args.first().cloned().unwrap_or(Type::Any);
+        let ws_conn_ty = Type::Custom(TypeId::native("cdt.ws", "WsConn"));
+        match method {
+            "publish" => {
+                if args.len() != 1 {
+                    return Err("Topic.publish(value) expects 1 argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &elem_ty, "Topic.publish value")?;
+                Ok(Type::Int)
+            }
+            "subscribe" => {
+                if args.len() > 1 {
+                    return Err("Topic.subscribe(capacity?) expects 0 or 1 arguments".to_string());
+                }
+                if args.len() == 1 {
+                    self.expect_arg_ty(&mut args[0], &Type::Int, "Topic.subscribe capacity")?;
+                }
+                Ok(Type::Generic {
+                    type_id: TypeId::native("cdt.chan", "Chan"),
+                    type_args: vec![elem_ty],
+                })
+            }
+            "join" => {
+                if args.len() != 1 {
+                    return Err("Topic.join(conn: ws.WsConn) expects 1 argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &ws_conn_ty, "Topic.join conn")?;
+                Ok(Type::Void)
+            }
+            "leave" => {
+                if args.len() != 1 {
+                    return Err("Topic.leave(conn: ws.WsConn) expects 1 argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &ws_conn_ty, "Topic.leave conn")?;
+                Ok(Type::Bool)
+            }
+            "subscribers" => {
+                if !args.is_empty() {
+                    return Err("Topic.subscribers() takes 0 arguments".to_string());
+                }
+                Ok(Type::Int)
+            }
+            "name" => {
+                if !args.is_empty() {
+                    return Err("Topic.name() takes 0 arguments".to_string());
+                }
+                Ok(Type::String)
+            }
+            other => Err(format!("Topic has no method '.{}()'", other)),
+        }
+    }
 }

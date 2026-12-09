@@ -7,6 +7,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-09
+
+### Added
+
+* **Typed In-Process Pub/Sub (`cdt.topic`)**:
+  * Added process-wide `TopicHub` with generational handle validation (`src/native/topic.rs`), VM dispatcher `EXT_TOPIC_OP = 57` (`src/vm/exec_topic.rs`), and handle/error schemas (`SCHEMA_TOPIC_HANDLE`, `SCHEMA_TOPIC_ERROR` in `src/vm/value.rs`).
+  * Exposed `topic.open<T>(name: String) -> Topic<T>`, `topic.try_open<T>(name: String) -> Topic<T> | TopicError`, `topic.drop(name: String) -> Bool`, and `Topic<T>` methods `.publish(val)`, `.subscribe(capacity?) -> Chan<T>`, `.join(conn: ws.WsConn)`, `.leave(conn: ws.WsConn) -> Bool`, `.subscribers() -> Int`, and `.name() -> String`.
+  * Enforced compile-time element type checking across generic `Topic<T>` calls, pattern matching (`case Topic<T>(_):` / `case TopicError(e):`), `.cdtb` bundle roundtrip, and runtime element-type mismatch checks per topic name.
+  * Integrated zero-bridge WebSocket delivery via `ServerWsQueues` (lazy single serialization per broadcast: raw UTF-8 text frames for `String`, binary frames for `Bytes`, `data` text frames for `http.SseEvent`, and JSON text frames for structs/enums/collections) alongside `Chan<T>` subscribers for `http.sse(t.subscribe(64))` and `http.stream`.
+  * Added non-blocking slow-consumer and disconnect protection: saturated bounded channels and closed `Chan<T>` / `WsConn` subscribers are immediately detached during `publish()` without blocking publishers or healthy clients.
+
+### Fixed
+
+* **Windows / Non-Reactor HTTP+WS Server Deadlock**: Offloaded `drive_ws_connection_blocking` onto dedicated `conduit-ws-io` threads and switched non-reactor `serve_http_listener_impl` (`src/vm/exec_http.rs`) from per-worker channels to a shared `SharedConnQueue`, preventing idle HTTP workers from starving behind active WebSocket connections.
+* **CI Sanitizer & Stress Test Bounds**: Enabled `-C opt-level=2` for ASan builds in `.github/workflows/security.yml` and adjusted Miri/debug wall-clock thresholds in `src/native/regex.rs`.
+
+### Tests & Documentation
+
+* Added multi-threaded unit tests (`native::topic::tests`), `.cdtb` bundle + negative type-check tests (`frontend::tests_native::cdt_topic_pubsub_types_drop_errors_and_bundle_e2e`), and HTTP/WS/SSE loopback broadcast E2E tests (`vm::exec_http::tests::http_topic_broadcast_ws_and_sse_loopback_e2e`).
+* Added `docs/src/library/topic.md`, updated `docs/src/SUMMARY.md`, `docs/.vitepress/config.ts`, `docs/src/library/{index,http,ws,chan}.md`, `README.md`, `src/lsp_docs.rs`, `editors/textmate/`, `ROADMAP.md`, and bumped version to `0.4.4`.
+
 ## [0.4.3] - 2026-12-08
 
 ### Added

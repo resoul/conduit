@@ -201,6 +201,7 @@ func events(_req: http.Request) -> http.Response {
 * `http.SseEvent(data)` or `http.SseEvent(event?: String?, id?: String?, data: String, retry?: Int?)` formats optional `event:`, `id:`, `retry:`, and multi-line `data:` fields followed by `\n\n`.
 * On `kqueue`/`epoll` targets, `ConnPhase::Streaming` wakes the reactor directly when items arrive on `ch`, pauses reading under socket write backpressure, emits `: keep-alive\n\n` on idle intervals, and closes `ch` immediately if the client disconnects or the server shuts down (so blocked `ch.send(...)` producers exit cleanly).
 * In-memory `r.dispatch(...)` drains closed/buffered channel payloads synchronously for fast offline unit tests.
+* For fan-out across multiple SSE clients and WebSockets, pair `http.sse(t.subscribe(64))` with [`cdt.topic`](topic.md).
 
 ## Declarative `router` DSL Features
 

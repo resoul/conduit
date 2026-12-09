@@ -187,6 +187,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         fns: &["connect"],
         types: &["WsConn", "WsMessage", "WsError"],
     },
+    NativeModuleSpec {
+        name: "cdt.topic",
+        fns: &["open", "try_open", "drop"],
+        types: &["Topic", "TopicError"],
+    },
 ];
 
 pub fn find_native_module(path: &str) -> Option<&'static NativeModuleSpec> {
@@ -210,6 +215,22 @@ pub(crate) fn is_chan_type_name(name: &str, checked: &CheckedProgram) -> bool {
     }
     if let Some((alias, sub)) = name.split_once('.') {
         return sub == "Chan" && checked.native_aliases.get(alias) == Some(&"cdt.chan");
+    }
+    false
+}
+
+pub(crate) fn is_topic_type_name(name: &str, checked: &CheckedProgram) -> bool {
+    if name == "Topic"
+        && !checked.generic_structs.contains_key("Topic")
+        && !checked.struct_by_name.contains_key("Topic")
+    {
+        return true;
+    }
+    if let Some((mod_name, ty_name)) = checked.native_direct_types.get(name) {
+        return *mod_name == "cdt.topic" && ty_name == "Topic";
+    }
+    if let Some((alias, sub)) = name.split_once('.') {
+        return sub == "Topic" && checked.native_aliases.get(alias) == Some(&"cdt.topic");
     }
     false
 }
@@ -284,6 +305,9 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
             _ if is_chan_type_name(name, checked) => {
                 Err("Generic type 'Chan' requires 1 type argument(s)".to_string())
             }
+            _ if is_topic_type_name(name, checked) => {
+                Err("Generic type 'Topic' requires 1 type argument(s)".to_string())
+            }
             _ if checked.generic_structs.contains_key(name) => Err(format!(
                 "Generic type '{}' requires {} type argument(s)",
                 name,
@@ -331,6 +355,21 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
                 }
                 Ok(Type::Generic {
                     type_id: TypeId::native("cdt.chan", "Chan"),
+                    type_args: vec![elem],
+                })
+            } else if is_topic_type_name(name, checked) {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'Topic' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr(&type_args[0], checked)?;
+                if elem == Type::Void {
+                    return Err("Topic element type cannot be Void".to_string());
+                }
+                Ok(Type::Generic {
+                    type_id: TypeId::native("cdt.topic", "Topic"),
                     type_args: vec![elem],
                 })
             } else if checked.generic_structs.contains_key(name) {
@@ -438,6 +477,7 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
             "cdt.regex" => name == "RegexError",
             "cdt.metrics" => name == "MetricsError",
             "cdt.ws" => name == "WsError",
+            "cdt.topic" => name == "TopicError",
             _ => false,
         },
         Type::Custom(TypeId {
@@ -624,6 +664,8 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
         ("cdt.ws", "WsMessage", "kind") => Ok((Type::String, 0)),
         ("cdt.ws", "WsMessage", "text") => Ok((Type::String, 1)),
         ("cdt.ws", "WsMessage", "data") => Ok((Type::Bytes, 2)),
+        ("cdt.topic", "TopicError", "kind") => Ok((Type::String, 0)),
+        ("cdt.topic", "TopicError", "message") => Ok((Type::String, 1)),
         _ => Err(format!("Type '{}' has no field '{}'", tid, field)),
     }
 }

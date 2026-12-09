@@ -23,6 +23,7 @@ const libraryItems = [
   { text: 'cdt.jwt', link: '/library/jwt' },
   { text: 'cdt.lock', link: '/library/lock' },
   { text: 'cdt.chan', link: '/library/chan' },
+  { text: 'cdt.topic', link: '/library/topic' },
   { text: 'cdt.cache', link: '/library/cache' },
   { text: 'cdt.redis', link: '/library/redis' },
   { text: 'cdt.app', link: '/library/app' },

@@ -144,6 +144,7 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.ws", "WsError") => Ok(SCHEMA_WS_ERROR),
                 ("cdt.ws", "WsMessage") => Ok(SCHEMA_WS_MESSAGE),
                 ("cdt.ws", "WsConn") => Ok(SCHEMA_WS_CONN),
+                ("cdt.topic", "TopicError") => Ok(crate::vm::value::SCHEMA_TOPIC_ERROR),
                 _ => Err(format!("Unsupported native type '{}' in switch pattern", tid)),
             },
             _ => Err(format!("Unsupported type '{}' in switch pattern", tid)),
@@ -152,6 +153,11 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
             if tid.module == ModuleId::Native("cdt.chan".to_string()) && tid.name == "Chan" =>
         {
             Ok(crate::vm::value::SCHEMA_CHAN_HANDLE)
+        }
+        Type::Generic { type_id: tid, .. }
+            if tid.module == ModuleId::Native("cdt.topic".to_string()) && tid.name == "Topic" =>
+        {
+            Ok(crate::vm::value::SCHEMA_TOPIC_HANDLE)
         }
         other => Err(format!("Unsupported type '{}' in switch pattern", other)),
     }
@@ -2404,6 +2410,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.chan"
         {
             return self.lower_chan_method(&tid.name, target, method, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.topic"
+        {
+            return self.lower_topic_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.regex"

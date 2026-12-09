@@ -7,6 +7,7 @@ import * as fs from "cdt.fs"
 import * as http from "cdt.http"
 import * as path from "cdt.path"
 import * as time from "cdt.time"
+import * as topic from "cdt.topic"
 import * as validation from "cdt.validation"
 import {
     DoubleWorker,
@@ -214,4 +215,34 @@ test "structured cancellation interrupts time.sleep on scheduler stop" {
         done_waits += 1
     }
     assert_eq(store.get("cancel_interrupted") ?? "", "1")
+}
+
+test "typed in-process pub/sub topic fan-out, slow-consumer eviction, and type safety" {
+    _cleanup := topic.drop("example_orders_topic")
+    t := topic.open<String>("example_orders_topic")
+    assert_eq(t.name(), "example_orders_topic")
+
+    fast := t.subscribe(4)
+    slow := t.subscribe(1)
+    assert_eq(t.subscribers(), 2)
+
+    assert_eq(t.publish("order:1"), 2)
+    // Second publish overflows slow(1) -> slow is evicted & closed without blocking fast
+    assert_eq(t.publish("order:2"), 1)
+    assert(slow.is_closed())
+    assert_eq(t.subscribers(), 1)
+
+    assert_eq(fast.recv() ?? "", "order:1")
+    assert_eq(fast.recv() ?? "", "order:2")
+    assert_eq(slow.recv() ?? "", "order:1")
+    assert(slow.recv() == nil)
+
+    err_kind := switch topic.try_open<Int>("example_orders_topic") {
+        case topic.Topic<Int>(_): "unexpected"
+        case topic.TopicError(e): e.kind
+    }
+    assert_eq(err_kind, "type_mismatch")
+
+    assert(topic.drop("example_orders_topic"))
+    assert(fast.is_closed())
 }

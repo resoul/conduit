@@ -396,7 +396,7 @@
         },
         {
           "name": "support.type.conduit",
-          "match": "\\b(Reader|Writer|Output|Url|Request|Response|BinaryResponse|Router|Connection|Param|Scheduler|Chan|Violation|Duration|Instant|Timestamp|Issue)\\b"
+          "match": "\\b(Reader|Writer|Output|Url|Request|Response|BinaryResponse|Router|Connection|Param|Scheduler|Chan|Topic|WsConn|WsMessage|Violation|Duration|Instant|Timestamp|Issue)\\b"
         },
         {
           "name": "constant.other.conduit",

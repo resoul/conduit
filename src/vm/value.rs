@@ -297,6 +297,8 @@ pub const SCHEMA_HTTP_STREAM_BODY: u32 = 0xFFFF_0064;
 pub const SCHEMA_WS_ERROR: u32 = 0xFFFF_0065;
 pub const SCHEMA_WS_MESSAGE: u32 = 0xFFFF_0066;
 pub const SCHEMA_WS_CONN: u32 = 0xFFFF_0067;
+pub const SCHEMA_TOPIC_HANDLE: u32 = 0xFFFF_0068;
+pub const SCHEMA_TOPIC_ERROR: u32 = 0xFFFF_0069;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -328,6 +330,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_REGEX_ERROR
             | SCHEMA_METRICS_ERROR
             | SCHEMA_WS_ERROR
+            | SCHEMA_TOPIC_ERROR
     )
 }
 
@@ -1067,12 +1070,14 @@ impl Obj {
                 | SCHEMA_CACHE_ERROR
                 | SCHEMA_REDIS_ERROR
                 | SCHEMA_APP_ERROR
+                | SCHEMA_TOPIC_ERROR
                     if rec.inline_objs.len() >= 2 =>
                 {
                     rec.inline_objs[1].format_obj()
                 }
                 SCHEMA_FS_ERROR if rec.obj_len >= 3 => rec.get_obj(2).format_obj(),
                 SCHEMA_CHAN_HANDLE => "<chan>".to_string(),
+                SCHEMA_TOPIC_HANDLE => "<topic>".to_string(),
                 SCHEMA_APP_HANDLE => "<app>".to_string(),
                 _ if !rec.inline_objs.is_empty() && matches!(&rec.inline_objs[0], Obj::Str(_)) => {
                     rec.inline_objs[0].format_obj()

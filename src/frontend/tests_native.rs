@@ -5434,3 +5434,120 @@ fn cdt_ws_dsl_types_and_bundle_e2e() {
     "#;
     assert!(compile_source(bad_connect_arg).is_err());
 }
+
+#[test]
+fn cdt_topic_pubsub_types_drop_errors_and_bundle_e2e() {
+    let src = r#"
+        import * as topic from "cdt.topic"
+        import { Topic } from "cdt.topic"
+        import { Chan } from "cdt.chan"
+
+        struct Event {
+            room: String,
+            seq: Int,
+        }
+
+        func publish_ev(t: Topic<Event>, ch: Chan<Event>) -> String {
+            subs_before := t.subscribers()
+            delivered := t.publish(Event(room: "lobby", seq: 42))
+
+            var received = "none"
+            for ev in ch {
+                received = "{ev.room}:{ev.seq}"
+                break
+            }
+            ch.close()
+            subs_after_close := t.subscribers()
+            return "{subs_before}:{delivered}:{subs_after_close}|{received}"
+        }
+
+        export func run_all() -> String {
+            _c1 := topic.drop("fe_events_044")
+            _c2 := topic.drop("fe_ints_044")
+
+            var t: Topic<Event> = topic.open<Event>("fe_events_044")
+            t_same := topic.open<Event>("fe_events_044")
+            var ch: Chan<Event> = t_same.subscribe(4)
+            pub_res := publish_ev(t, ch)
+
+            var mismatch_kind = "none"
+            switch topic.try_open<Int>("fe_events_044") {
+                case Topic<Int>(_):
+                    mismatch_kind = "unexpected_ok"
+                case topic.TopicError(e):
+                    mismatch_kind = e.kind
+            }
+
+            var empty_kind = "none"
+            switch topic.try_open<String>("") {
+                case Topic<String>(_):
+                    empty_kind = "unexpected_ok"
+                case topic.TopicError(e):
+                    empty_kind = e.kind
+            }
+
+            tname := t.name()
+            dropped := topic.drop("fe_events_044")
+            stale_pub := t.publish(Event(room: "stale", seq: 0))
+            stale_name := t.name()
+
+            // Reopen the dropped name with a completely different type
+            ti := topic.open<Int>("fe_events_044")
+            ch_i := ti.subscribe(4)
+            _p_i := ti.publish(777)
+            got_i := ch_i.recv() ?? -1
+            ch_i.close()
+            _cleanup := topic.drop("fe_events_044")
+
+            return "{tname}|{pub_res}|{mismatch_kind}|{empty_kind}|{dropped}:{stale_pub}:{stale_name}|{got_i}"
+        }
+    "#;
+
+    let module = compile_source(src).expect("compile cdt.topic program");
+    let fid = module.func_id("run_all").unwrap();
+
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode cdt.topic bundle");
+    let (decoded, dfid, _) = crate::ir::bundle::decode_bundle(&bundled).expect("decode cdt.topic bundle");
+    decoded.validate().unwrap();
+
+    let expected = Obj::str("fe_events_044|1:1:0|lobby:42|type_mismatch|invalid_name|true:0:|777");
+    assert_eq!(Vm::new().call_obj(&module, fid, &[], &[]).unwrap(), expected);
+    assert_eq!(Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap(), expected);
+
+    // Negative compile-time type checks
+    assert!(compile_source(r#"
+        import * as topic from "cdt.topic"
+        export func main() -> Int {
+            t := topic.open<String>("bad1")
+            return t.publish(123)
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as topic from "cdt.topic"
+        export func main() -> Void {
+            t := topic.open<String>("bad2")
+            t.join(123)
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as topic from "cdt.topic"
+        export func main() -> Void {
+            _t := topic.open<Void>("bad3")
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as topic from "cdt.topic"
+        export func main() -> Void {
+            _t := topic.open("missing_t")
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import { Topic } from "cdt.topic"
+        export func bad(t: Topic) -> Void {}
+    "#).is_err());
+}

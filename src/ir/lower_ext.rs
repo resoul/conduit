@@ -8,10 +8,13 @@ use crate::native::chan::*;
 use crate::native::jwt::{JWT_DECODE_UNVERIFIED, JWT_SIGN, JWT_VERIFY};
 use crate::native::lock::*;
 use crate::native::redis::*;
-use crate::vm::opcode::{EXT_CACHE_OP, EXT_CHAN_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_REDIS_OP, Op};
+use crate::native::topic::*;
+use crate::vm::opcode::{
+    EXT_CACHE_OP, EXT_CHAN_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_REDIS_OP, EXT_TOPIC_OP, Op,
+};
 use crate::vm::value::{
     SCHEMA_CACHE_ERROR, SCHEMA_CACHE_HANDLE, SCHEMA_JWT_ERROR, SCHEMA_LOCK_ERROR,
-    SCHEMA_LOCK_GUARD, SCHEMA_REDIS_CLIENT, SCHEMA_REDIS_ERROR,
+    SCHEMA_LOCK_GUARD, SCHEMA_REDIS_CLIENT, SCHEMA_REDIS_ERROR, SCHEMA_TOPIC_ERROR,
 };
 
 #[inline]
@@ -983,6 +986,155 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(0)
             }
             _ => Err(format!("Unsupported chan.Chan method '.{}()'", method)),
+        }
+    }
+
+    // ── cdt.topic ───────────────────────────────────────────────────────────
+
+    pub(crate) fn lower_topic_drop(&mut self, name_expr: &Expr) -> Result<u16, String> {
+        let name_o = self.lower_obj(name_expr)?;
+        let dst_s = self.alloc_temp_s();
+        self.ops.push(Op::ExtOp {
+            kind: EXT_TOPIC_OP,
+            aux: TOPIC_DROP,
+            a: dst_s,
+            b: name_o,
+            c: 0,
+        });
+        Ok(dst_s)
+    }
+
+    pub(crate) fn lower_topic_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        match sym {
+            "TopicError" => {
+                self.lower_native_record(SCHEMA_TOPIC_ERROR, &["kind", "message"], args, named_args)
+            }
+            "open" | "try_open" => {
+                let elem_ty = self.mc.resolve_type(&type_args[0])?;
+                let tag = elem_ty.to_string();
+                let name_o = self.lower_obj(&args[0])?;
+                let tag_o = self.load_const_str_reg(&tag)?;
+                let dst = self.alloc_temp_o();
+                let aux = if sym == "open" {
+                    TOPIC_OPEN
+                } else {
+                    TOPIC_TRY_OPEN
+                };
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux,
+                    a: dst,
+                    b: name_o,
+                    c: tag_o,
+                });
+                Ok(dst)
+            }
+            _ => Err(format!("Unsupported cdt.topic symbol '{}'", sym)),
+        }
+    }
+
+    pub(crate) fn lower_topic_scalar_method(
+        &mut self,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        let topic_o = self.lower_obj(target)?;
+        let dst_s = self.alloc_temp_s();
+        match method {
+            "publish" => {
+                let val_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_PUBLISH,
+                    a: dst_s,
+                    b: topic_o,
+                    c: val_o,
+                });
+            }
+            "leave" => {
+                let ws_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_LEAVE,
+                    a: dst_s,
+                    b: topic_o,
+                    c: ws_o,
+                });
+            }
+            "subscribers" => {
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_SUBSCRIBERS,
+                    a: dst_s,
+                    b: topic_o,
+                    c: 0,
+                });
+            }
+            _ => return Err(format!("Unsupported scalar Topic method '.{}()'", method)),
+        }
+        Ok(dst_s)
+    }
+
+    pub(crate) fn lower_topic_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        if type_name != "Topic" {
+            return Err(format!("Unsupported topic method '{}.{}()'", type_name, method));
+        }
+        let topic_o = self.lower_obj(target)?;
+        match method {
+            "subscribe" => {
+                let cap_s = if let Some(cap) = args.first() {
+                    self.lower_scalar(cap)?
+                } else {
+                    let r = self.alloc_temp_s();
+                    self.load_int_into(r, DEFAULT_TOPIC_SUB_CAPACITY)?;
+                    r
+                };
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_SUBSCRIBE,
+                    a: dst,
+                    b: topic_o,
+                    c: cap_s,
+                });
+                Ok(dst)
+            }
+            "join" => {
+                let ws_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_JOIN,
+                    a: 0,
+                    b: topic_o,
+                    c: ws_o,
+                });
+                Ok(0)
+            }
+            "name" => {
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_TOPIC_OP,
+                    aux: TOPIC_NAME,
+                    a: dst,
+                    b: topic_o,
+                    c: 0,
+                });
+                Ok(dst)
+            }
+            _ => Err(format!("Unsupported topic.Topic method '.{}()'", method)),
         }
     }
 }

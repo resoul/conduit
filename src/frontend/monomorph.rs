@@ -438,12 +438,25 @@ pub(crate) fn resolve_switch_pattern_type(
         other => std::slice::from_ref(other),
     };
     for v in variants {
-        if let Type::Generic { type_id, .. } = v
-            && (v.to_string() == name
+        if let Type::Generic { type_id, type_args } = v {
+            let short_rendered = format!(
+                "{}<{}>",
+                type_id.name,
+                type_args
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if v.to_string() == name
+                || short_rendered == name
                 || (type_id.name == "Chan"
-                    && crate::frontend::check_native::is_chan_type_name(name, checked)))
-        {
-            return Ok(v.clone());
+                    && crate::frontend::check_native::is_chan_type_name(name, checked))
+                || (type_id.name == "Topic"
+                    && crate::frontend::check_native::is_topic_type_name(name, checked))
+            {
+                return Ok(v.clone());
+            }
         }
     }
     if !name.contains('<') {

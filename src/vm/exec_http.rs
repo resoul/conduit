@@ -7020,4 +7020,223 @@ mod tests {
             stop_t0.elapsed()
         );
     }
+
+    #[test]
+    fn http_topic_broadcast_ws_and_sse_loopback_e2e() {
+        use std::io::{Read as _, Write as _};
+        use crate::native::ws::{WsDecodedFrame, WsFrameDecoder};
+
+        let _ = crate::native::topic::drop_topic("e2e_ws_broadcast_044");
+        let _ = crate::native::topic::drop_topic("e2e_sse_broadcast_044");
+
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as ws from "cdt.ws"
+            import * as topic from "cdt.topic"
+            import * as chan from "cdt.chan"
+
+            struct ChatMsg {
+                room: String,
+                body: String,
+            }
+
+            export func setup(st: chan.Chan<String>) -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                r.ws("/ws", func(conn: ws.WsConn) -> Void {
+                    t := topic.open<ChatMsg>("e2e_ws_broadcast_044")
+                    t.join(conn)
+                    st.try_send("ws_joined")
+                    while true {
+                        switch conn.recv() {
+                            case ws.WsMessage(_m):
+                                _noop := 0
+                            case Nil:
+                                st.try_send("ws_left")
+                                return
+                            case ws.WsError(_e):
+                                st.try_send("ws_left")
+                                return
+                        }
+                    }
+                })
+
+                r.get("/events", func(_req: http.Request) -> http.Response {
+                    sse_t := topic.open<http.SseEvent>("e2e_sse_broadcast_044")
+                    return http.sse(sse_t.subscribe(64))
+                })
+
+                r.post("/broadcast", func(req: http.Request) -> http.Response {
+                    msg := req.query.get("msg") ?? req.body
+                    ws_t := topic.open<ChatMsg>("e2e_ws_broadcast_044")
+                    sse_t := topic.open<http.SseEvent>("e2e_sse_broadcast_044")
+                    ws_cnt := ws_t.publish(ChatMsg(room: "general", body: msg))
+                    sse_cnt := sse_t.publish(http.SseEvent(event: "msg", id: nil, data: msg, retry: nil))
+                    return http.text("{ws_cnt}:{sse_cnt}")
+                })
+
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile topic e2e test");
+        let setup_fid = module.func_id("setup").unwrap();
+        let st_id = crate::native::chan::open_channel(64);
+        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
+        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let open_ws = || -> (TcpStream, WsFrameDecoder) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(end) = crate::native::http::find_crlf_crlf(&buf) {
+                    assert!(std::str::from_utf8(&buf[..end]).unwrap().starts_with("HTTP/1.1 101"));
+                    let mut dec = WsFrameDecoder::new(false, 65536, 65536);
+                    if end < buf.len() {
+                        dec.feed(&buf[end..]);
+                    }
+                    return (s, dec);
+                }
+            }
+        };
+
+        let (mut ws1, _dec1) = open_ws();
+        let (mut ws2, mut dec2) = open_ws();
+        let mut dec1 = _dec1;
+        assert_eq!(st_chan.recv_timeout(2_000).unwrap().format_obj(), "ws_joined");
+        assert_eq!(st_chan.recv_timeout(2_000).unwrap().format_obj(), "ws_joined");
+
+        // Open SSE subscriber and wait for 200 OK header frame
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sse.write_all(
+            format!("GET /events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        sse.flush().unwrap();
+        let mut sse_buf = Vec::new();
+        loop {
+            let mut tmp = [0u8; 512];
+            let n = sse.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            sse_buf.extend_from_slice(&tmp[..n]);
+            if let Some(end) = crate::native::http::find_crlf_crlf(&sse_buf) {
+                let head = std::str::from_utf8(&sse_buf[..end]).unwrap();
+                assert!(head.contains("200 OK") && head.contains("text/event-stream"), "{head}");
+                break;
+            }
+        }
+
+        let post_broadcast = |msg: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            c.write_all(
+                format!(
+                    "POST /broadcast?msg={msg} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            c.flush().unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        let read_ws_text = |s: &mut TcpStream, dec: &mut WsFrameDecoder| -> String {
+            let mut tmp = [0u8; 512];
+            loop {
+                if let Some(WsDecodedFrame::Text(txt)) = dec.next_frame().unwrap() {
+                    return txt;
+                }
+                let n = s.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                dec.feed(&tmp[..n]);
+            }
+        };
+
+        // 1st broadcast -> delivered to 2 WS clients + 1 SSE client
+        let resp1 = post_broadcast("hello1");
+        assert!(resp1.ends_with("2:1"), "expected 2:1, got {resp1}");
+        let w1_m1 = read_ws_text(&mut ws1, &mut dec1);
+        let w2_m1 = read_ws_text(&mut ws2, &mut dec2);
+        assert!(w1_m1.contains("general") && w1_m1.contains("hello1"), "{w1_m1}");
+        assert!(w2_m1.contains("general") && w2_m1.contains("hello1"), "{w2_m1}");
+
+        while !String::from_utf8_lossy(&sse_buf).contains("data: hello1") {
+            let mut tmp = [0u8; 512];
+            let n = sse.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            sse_buf.extend_from_slice(&tmp[..n]);
+        }
+
+        // Disconnect ws1; ws2 and SSE must remain subscribed and receive 2nd broadcast
+        drop(ws1);
+        assert_eq!(st_chan.recv_timeout(2_000).unwrap().format_obj(), "ws_left");
+
+        let resp2 = post_broadcast("hello2");
+        assert!(resp2.ends_with("1:1"), "expected 1:1 after ws1 disconnect, got {resp2}");
+        let w2_m2 = read_ws_text(&mut ws2, &mut dec2);
+        assert!(w2_m2.contains("general") && w2_m2.contains("hello2"), "{w2_m2}");
+        while !String::from_utf8_lossy(&sse_buf).contains("data: hello2") {
+            let mut tmp = [0u8; 512];
+            let n = sse.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            sse_buf.extend_from_slice(&tmp[..n]);
+        }
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+        let _ = crate::native::topic::drop_topic("e2e_ws_broadcast_044");
+        let _ = crate::native::topic::drop_topic("e2e_sse_broadcast_044");
+    }
 }

@@ -31,6 +31,7 @@ pub mod redis;
 pub mod regex;
 pub mod time;
 pub mod tls;
+pub mod topic;
 pub mod url;
 pub mod validation;
 pub mod ws;

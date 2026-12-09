@@ -890,7 +890,7 @@ impl ServerWsQueues {
         }
     }
 
-    fn enqueue_outbound(&self, bytes: Vec<u8>, initiates_close: bool) -> Result<(), WsErr> {
+    pub(crate) fn enqueue_outbound(&self, bytes: Vec<u8>, initiates_close: bool) -> Result<(), WsErr> {
         let len = bytes.len();
         let waker = {
             let mut out = self.outbound.lock().unwrap_or_else(|e| e.into_inner());

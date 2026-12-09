@@ -78,6 +78,22 @@ pub(crate) fn resolve_type_expr_with_scope(
                     type_args: vec![elem],
                 });
             }
+            if crate::frontend::check_native::is_topic_type_name(name, checked) {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'Topic' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr_with_scope(&type_args[0], checked, type_params)?;
+                if elem == Type::Void {
+                    return Err("Topic element type cannot be Void".to_string());
+                }
+                return Ok(Type::Generic {
+                    type_id: TypeId::native("cdt.topic", "Topic"),
+                    type_args: vec![elem],
+                });
+            }
             let expected_arity = checked
                 .generic_structs
                 .get(name)
@@ -169,6 +185,8 @@ pub(crate) fn type_to_type_expr(ty: &Type) -> TypeExpr {
         Type::Generic { type_id, type_args } => TypeExpr::Generic {
             name: if type_id.module == ModuleId::Native("cdt.chan".to_string()) {
                 "Chan".to_string()
+            } else if type_id.module == ModuleId::Native("cdt.topic".to_string()) {
+                "Topic".to_string()
             } else {
                 type_id.name.clone()
             },

@@ -42,6 +42,7 @@
 - [cdt.jwt](library/jwt.md)
 - [cdt.lock](library/lock.md)
 - [cdt.chan](library/chan.md)
+- [cdt.topic](library/topic.md)
 - [cdt.cache](library/cache.md)
 - [cdt.redis](library/redis.md)
 - [cdt.app](library/app.md)

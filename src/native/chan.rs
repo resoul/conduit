@@ -198,12 +198,17 @@ fn chan_registry() -> &'static Mutex<Vec<Arc<ChannelState>>> {
     CHANNELS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-pub fn open_channel(capacity: i64) -> u64 {
+pub fn open_channel_arc(capacity: i64) -> (u64, Arc<ChannelState>) {
     let cap = if capacity <= 0 { 0 } else { capacity as usize };
+    let ch = Arc::new(ChannelState::new(cap));
     let mut reg = chan_registry().lock().unwrap_or_else(|e| e.into_inner());
     let id = reg.len() as u64;
-    reg.push(Arc::new(ChannelState::new(cap)));
-    id
+    reg.push(Arc::clone(&ch));
+    (id, ch)
+}
+
+pub fn open_channel(capacity: i64) -> u64 {
+    open_channel_arc(capacity).0
 }
 
 pub fn get_channel(id: u64) -> Option<Arc<ChannelState>> {

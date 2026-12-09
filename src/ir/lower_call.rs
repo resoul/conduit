@@ -231,6 +231,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.math" => self.lower_math_call(sym, args),
             "cdt.cron" if sym == "validate" => self.lower_cron_validate(&args[0]),
             "cdt.cache" if sym == "drop" => self.lower_cache_drop(&args[0]),
+            "cdt.topic" if sym == "drop" => self.lower_topic_drop(&args[0]),
             other => Err(format!("Unsupported scalar native call '{}.{}'", other, sym)),
         }
     }
@@ -268,6 +269,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.app" => self.lower_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.lower_metrics_call(sym, args, named_args),
             "cdt.ws" => self.lower_ws_call(sym, args, named_args),
+            "cdt.topic" => self.lower_topic_call(sym, type_args, args, named_args),
             other => Err(format!("Unsupported native call '{}.{}'", other, sym)),
         }
     }
@@ -496,7 +498,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(())
             }
             (Type::Generic { type_id: tid, .. }, _)
-                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan") =>
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan" || m == "cdt.topic") =>
             {
                 self.lower_native_method_obj(tid, target, method, &[], args)?;
                 Ok(())
@@ -711,6 +713,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ) if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan") =>
             {
                 self.lower_chan_scalar_method(target, method, args)
+            }
+            (
+                Type::Generic { type_id: tid, .. },
+                "publish" | "leave" | "subscribers",
+            ) if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.topic") =>
+            {
+                self.lower_topic_scalar_method(target, method, args)
             }
             (
                 Type::Custom(tid),

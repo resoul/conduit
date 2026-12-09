@@ -100,3 +100,5 @@ func main() -> Void {
 * Inside the body, `msg` is each received value from the channel; you can use `?`, early `return`, and `defer` per item when returning `Void | Error`.
 * Calling `Name(ch, ...extra)` consumes `Chan<MsgType>` until `ch` is closed and drained across `concurrency` workers (default `1`) and returns `Int` (the count of successfully completed items).
 * If an item fails, it is retried up to `retry` times (default `0`), sleeping `backoff` between attempts. Permanently failing items are skipped and do not increment the returned count.
+
+For 1-to-many Pub/Sub fan-out where slow subscribers are automatically dropped instead of stalling senders, see [`cdt.topic`](topic.md) (`t.subscribe()` returns a `Chan<T>`).
