@@ -260,7 +260,7 @@ fn make_response_with_headers(status: i64, body: Obj, headers: OrderedMap) -> Ob
 )))]
 use crate::native::http::{
     HttpStreamKind, ReadHttpError, append_http_chunk, deadline_reader_writer_pair,
-    read_http_request_deadline, write_error_response, write_http_file_response_with_cookies,
+    write_error_response, write_http_file_response_with_cookies,
 };
 #[cfg(not(any(
     target_os = "macos",
