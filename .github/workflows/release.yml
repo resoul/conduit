@@ -126,6 +126,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: conduit-*
           path: dist
           merge-multiple: true
 
