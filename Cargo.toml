@@ -1,6 +1,6 @@
 [package]
 name = "conduit"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2024"
 
 [lib]
@@ -12,6 +12,10 @@ name = "conduit"
 path = "src/main.rs"
 
 [dependencies]
+
+[features]
+default = []
+checked-vm = []
 
 [profile.release]
 opt-level = 3

@@ -2243,6 +2243,17 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(router_o)
             }
+            ("Router", "max_body") => {
+                let limit_s = self.lower_scalar(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_HTTP_OP,
+                    aux: HTTP_ROUTER_MAX_BODY,
+                    a: router_o,
+                    b: limit_s,
+                    c: 0,
+                });
+                Ok(router_o)
+            }
             ("Router", "trusted_proxies") => {
                 let cidrs_o = self.lower_obj(&args[0])?;
                 self.ops.push(Op::ExtOp {

@@ -100,7 +100,7 @@ jobs:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '15' }}
         run: |
           set -euo pipefail
-          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler; do
+          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode bundle_exec json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler; do
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
           done
@@ -162,6 +162,7 @@ jobs:
           RUSTFLAGS: "-Zsanitizer=address -C opt-level=2"
           ASAN_OPTIONS: "detect_leaks=0"
         run: |
+          cargo test --features checked-vm --lib -- vm::tests
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib -- \
             --skip native::tls::tests::openssl_s_server_tls13_and_tls12_interop \
             --skip native::ws::tests::wss_client_tls_handshake_and_echo_against_openssl_server

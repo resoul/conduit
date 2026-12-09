@@ -312,6 +312,9 @@ pub(crate) struct VmHostState {
     pub(crate) test_mocks: std::collections::HashMap<u32, (Obj, Option<usize>, i64)>,
     pub(crate) mock_closures: Vec<Obj>,
     pub(crate) coverage: Option<CoverageCollector>,
+    pub(crate) fuel_remaining: Option<u64>,
+    pub(crate) op_pairs: Option<std::collections::HashMap<(&'static str, &'static str), u64>>,
+    pub(crate) prev_op_name: Option<&'static str>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -346,6 +349,9 @@ impl Default for VmHostState {
             test_mocks: std::collections::HashMap::new(),
             mock_closures: Vec::new(),
             coverage: None,
+            fuel_remaining: None,
+            op_pairs: None,
+            prev_op_name: None,
         }
     }
 }
@@ -496,6 +502,44 @@ impl Vm {
         self.host.coverage.take()
     }
 
+    pub fn set_fuel(&mut self, max_ops: u64) {
+        self.host.fuel_remaining = Some(max_ops);
+        self.exec_hooks |= 4;
+    }
+
+    pub fn clear_fuel(&mut self) {
+        self.host.fuel_remaining = None;
+        self.exec_hooks &= !4;
+    }
+
+    pub fn call_with_fuel(
+        &mut self,
+        module: &Module,
+        func_id: u32,
+        scalar_args: &[u64],
+        obj_args: &[Obj],
+        max_ops: u64,
+    ) -> Result<ExecResult, RuntimeError> {
+        self.set_fuel(max_ops);
+        let res = self.call(module, func_id, scalar_args, obj_args);
+        self.clear_fuel();
+        res
+    }
+
+    pub fn enable_op_profile(&mut self) {
+        self.host.op_pairs = Some(std::collections::HashMap::new());
+        self.host.prev_op_name = None;
+        self.exec_hooks |= 8;
+    }
+
+    pub fn take_op_profile(
+        &mut self,
+    ) -> Option<std::collections::HashMap<(&'static str, &'static str), u64>> {
+        self.exec_hooks &= !8;
+        self.host.prev_op_name = None;
+        self.host.op_pairs.take()
+    }
+
     #[inline]
     pub(crate) fn resolve_closure_obj(&self, slot: usize) -> Option<&Obj> {
         if slot == usize::MAX {
@@ -537,8 +581,15 @@ impl Vm {
         if self.frame_depth >= MAX_CALL_DEPTH {
             return Err(exec_cold::err_call_depth());
         }
-        // SAFETY: `self.frame_depth < MAX_CALL_DEPTH`, matching `self.frames.len()`.
-        unsafe { *self.frames.get_unchecked_mut(self.frame_depth) = frame };
+        #[cfg(feature = "checked-vm")]
+        {
+            self.frames[self.frame_depth] = frame;
+        }
+        #[cfg(not(feature = "checked-vm"))]
+        {
+            // SAFETY: `self.frame_depth < MAX_CALL_DEPTH`, matching `self.frames.len()`.
+            unsafe { *self.frames.get_unchecked_mut(self.frame_depth) = frame };
+        }
         self.frame_depth += 1;
         Ok(())
     }
@@ -549,8 +600,15 @@ impl Vm {
             return None;
         }
         self.frame_depth -= 1;
-        // SAFETY: `self.frame_depth` was strictly above `base_depth` and `< MAX_CALL_DEPTH`.
-        Some(unsafe { *self.frames.get_unchecked(self.frame_depth) })
+        #[cfg(feature = "checked-vm")]
+        {
+            Some(self.frames[self.frame_depth])
+        }
+        #[cfg(not(feature = "checked-vm"))]
+        {
+            // SAFETY: `self.frame_depth` was strictly above `base_depth` and `< MAX_CALL_DEPTH`.
+            Some(unsafe { *self.frames.get_unchecked(self.frame_depth) })
+        }
     }
 
     #[inline(always)]

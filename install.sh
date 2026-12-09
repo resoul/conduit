@@ -75,6 +75,15 @@ if [ "$expected" != "$actual" ]; then
 fi
 say "Checksum verified successfully."
 
+if [ -n "${CONDUIT_MINISIGN_PUBKEY:-}" ] || [ "${CONDUIT_REQUIRE_SIG:-0}" = "1" ]; then
+  [ -n "${CONDUIT_MINISIGN_PUBKEY:-}" ] || fail "CONDUIT_REQUIRE_SIG=1 requires CONDUIT_MINISIGN_PUBKEY"
+  have minisign || fail "minisign is required to verify the release signature"
+  say "Verifying minisign signature..."
+  download "$base/$archive.minisig" "$tmp/$archive.minisig"
+  minisign -Vm "$tmp/$archive" -P "$CONDUIT_MINISIGN_PUBKEY" || fail "Signature verification failed; installation aborted"
+  say "Signature verified successfully."
+fi
+
 tar -xzf "$tmp/$archive" -C "$tmp" || fail "Failed to unpack archive"
 [ -f "$tmp/conduit" ] || fail "Archive does not contain conduit binary"
 

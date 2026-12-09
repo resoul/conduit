@@ -5,6 +5,7 @@ pub mod workloads_compute;
 pub mod workloads_json;
 pub mod workloads_pipelines;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::ir::Module;
@@ -79,6 +80,16 @@ pub fn all_workloads() -> Vec<Workload> {
 }
 
 pub fn run_workload(w: &Workload) -> Result<BenchResult, String> {
+    let (res, _) = run_workload_inner(w, false)?;
+    Ok(res)
+}
+
+type OpPairList = Vec<((&'static str, &'static str), u64)>;
+
+fn run_workload_inner(
+    w: &Workload,
+    collect_op_pairs: bool,
+) -> Result<(BenchResult, OpPairList), String> {
     let mut vm = Vm::new();
     let state = (w.setup)(&mut vm);
     state.module.validate()?;
@@ -161,18 +172,34 @@ pub fn run_workload(w: &Workload) -> Result<BenchResult, String> {
     let (median_us, mad_us) = median_and_mad(&samples);
     let gate_passed = w.target_us.map(|target| median_us <= target);
 
-    Ok(BenchResult {
-        name: w.name,
-        size: w.size,
-        median_us,
-        mad_us,
-        target_us: w.target_us,
-        old_conduit_us: w.old_conduit_us,
-        php_us: w.php_us,
-        go_us: w.go_us,
-        rust_us: w.rust_us,
-        gate_passed,
-    })
+    let op_pairs = if collect_op_pairs {
+        vm.enable_op_profile();
+        let _ = vm
+            .call_scalar(&state.module, state.bench_func, &run_scalars, &state.obj_args)
+            .map_err(|e| format!("{}: op-pair profile failed: {}", w.name, e))?;
+        vm.take_op_profile()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        BenchResult {
+            name: w.name,
+            size: w.size,
+            median_us,
+            mad_us,
+            target_us: w.target_us,
+            old_conduit_us: w.old_conduit_us,
+            php_us: w.php_us,
+            go_us: w.go_us,
+            rust_us: w.rust_us,
+            gate_passed,
+        },
+        op_pairs,
+    ))
 }
 
 fn fmt_opt_us(v: Option<f64>) -> String {
@@ -190,6 +217,10 @@ fn fmt_speedup(base: Option<f64>, current: f64) -> String {
 }
 
 pub fn run_all(filter: Option<&str>) -> Result<bool, String> {
+    run_all_with_options(filter, false)
+}
+
+pub fn run_all_with_options(filter: Option<&str>, op_pairs: bool) -> Result<bool, String> {
     let workloads = all_workloads();
     println!(
         "{:<30} {:>5} {:>10} {:>8} {:>9} {:>6} {:>9} {:>9} {:>9}",
@@ -198,13 +229,17 @@ pub fn run_all(filter: Option<&str>) -> Result<bool, String> {
     println!("{}", "-".repeat(106));
 
     let mut all_gates_passed = true;
+    let mut pair_totals: HashMap<(&'static str, &'static str), u64> = HashMap::new();
     for w in &workloads {
         if let Some(pat) = filter
             && !w.name.contains(pat)
         {
             continue;
         }
-        let r = run_workload(w)?;
+        let (r, pairs) = run_workload_inner(w, op_pairs)?;
+        for (pair, count) in pairs {
+            *pair_totals.entry(pair).or_insert(0) += count;
+        }
         let gate_str = match r.gate_passed {
             Some(true) => "PASS",
             Some(false) => {
@@ -226,5 +261,21 @@ pub fn run_all(filter: Option<&str>) -> Result<bool, String> {
             fmt_speedup(r.go_us, r.median_us),
         );
     }
+
+    if op_pairs {
+        let total_transitions: u64 = pair_totals.values().copied().sum();
+        let mut sorted: Vec<((&'static str, &'static str), u64)> = pair_totals.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        println!("\nTop opcode pairs (transitions: {total_transitions}):");
+        for ((op_a, op_b), count) in sorted.into_iter().take(20) {
+            let pct = if total_transitions > 0 {
+                (count as f64) * 100.0 / (total_transitions as f64)
+            } else {
+                0.0
+            };
+            println!("  {op_a:<18} -> {op_b:<18} {count:>12} ({pct:>5.2}%)");
+        }
+    }
+
     Ok(all_gates_passed)
 }

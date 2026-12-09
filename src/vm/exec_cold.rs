@@ -197,6 +197,37 @@ pub(crate) unsafe fn build_record_into_reg(
     unsafe { *o_ptr.add(dst_obj as usize) = rec };
 }
 
+#[cfg(feature = "checked-vm")]
+#[inline(never)]
+pub(crate) fn build_record_into_reg_checked(
+    scalars: &[u64],
+    objs: &mut [Obj],
+    s_base: usize,
+    o_base: usize,
+    desc: &crate::ir::RecordDesc,
+    dst_obj: u16,
+    move_objs: bool,
+) {
+    let mut rec = StructData::new(
+        desc.schema_id,
+        desc.scalar_regs.len() as u16,
+        desc.obj_regs.len() as u16,
+    );
+    for (i, &r) in desc.scalar_regs.iter().enumerate() {
+        rec.set_scalar(i, scalars[s_base + r as usize]);
+    }
+    for (i, &r) in desc.obj_regs.iter().enumerate() {
+        let slot = &mut objs[o_base + r as usize];
+        let val = if move_objs {
+            std::mem::take(slot)
+        } else {
+            slot.clone()
+        };
+        rec.set_obj(i, val);
+    }
+    objs[o_base + dst_obj as usize] = Obj::Record(Arc::new(rec));
+}
+
 // Keep the arithmetic kernels that meet the range and float benchmark gates.
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -557,5 +588,23 @@ impl Vm {
             next_o_base + next_func.num_objs as usize,
         );
         Ok(Some((next_fid, next_s_base, next_o_base, next_cslot)))
+    }
+
+    #[inline(never)]
+    pub(crate) fn exec_dispatch_hook(&mut self, op: &crate::vm::opcode::Op) -> Result<(), RuntimeError> {
+        if let Some(rem) = &mut self.host.fuel_remaining {
+            if *rem == 0 {
+                return Err(err_msg("Execution fuel limit exceeded"));
+            }
+            *rem -= 1;
+        }
+        if let Some(pairs) = &mut self.host.op_pairs {
+            let cur = crate::vm::opcode::op_name(op);
+            if let Some(prev) = self.host.prev_op_name {
+                *pairs.entry((prev, cur)).or_insert(0) += 1;
+            }
+            self.host.prev_op_name = Some(cur);
+        }
+        Ok(())
     }
 }

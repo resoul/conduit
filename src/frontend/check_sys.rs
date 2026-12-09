@@ -1572,6 +1572,16 @@ impl Checker<'_> {
                 }
                 Ok(Type::Void)
             }
+            ("Router", "max_body") => {
+                if args.len() != 1 {
+                    return Err("Router.max_body(bytes: Int) expects 1 Int argument".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::Int))?;
+                if args[0].ty != Type::Int {
+                    return Err(format!("Router.max_body expects Int, got {}", args[0].ty));
+                }
+                Ok(Type::Void)
+            }
             ("Router", "trusted_proxies") => {
                 if args.len() != 1 {
                     return Err(

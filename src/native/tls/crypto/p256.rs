@@ -2,9 +2,11 @@ use super::Zeroize;
 use super::bigint::BigUint;
 use super::p384::parse_der_ecdsa_sig;
 
-const P_U32: [u32; 8] = [
-    0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0001,
-    0xffff_ffff,
+const P_U64: [u64; 4] = [
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0000,
+    0xffff_ffff_0000_0001,
 ];
 
 const B_BE: [u8; 32] = [
@@ -28,7 +30,7 @@ const GY_BE: [u8; 32] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Fe([u32; 8]);
+struct Fe([u64; 4]);
 
 impl Zeroize for Fe {
     fn zeroize(&mut self) {
@@ -37,17 +39,26 @@ impl Zeroize for Fe {
 }
 
 impl Fe {
-    const ZERO: Self = Self([0; 8]);
-    const ONE: Self = Self([1, 0, 0, 0, 0, 0, 0, 0]);
+    const ZERO: Self = Self([0; 4]);
+    const ONE: Self = Self([1, 0, 0, 0]);
 
     fn from_be_bytes(b: &[u8; 32]) -> Option<Self> {
-        let mut limbs = [0u32; 8];
+        let mut limbs = [0u64; 4];
         for (i, limb) in limbs.iter_mut().enumerate() {
-            let off = (7 - i) * 4;
-            *limb = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+            let off = (3 - i) * 8;
+            *limb = u64::from_be_bytes([
+                b[off],
+                b[off + 1],
+                b[off + 2],
+                b[off + 3],
+                b[off + 4],
+                b[off + 5],
+                b[off + 6],
+                b[off + 7],
+            ]);
         }
         let fe = Self(limbs);
-        let (_, borrow) = sub_raw(&fe.0, &P_U32);
+        let (_, borrow) = sub_raw(&fe.0, &P_U64);
         if borrow == 0 {
             return None;
         }
@@ -57,34 +68,30 @@ impl Fe {
     fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, &limb) in self.0.iter().enumerate() {
-            let off = (7 - i) * 4;
-            out[off..off + 4].copy_from_slice(&limb.to_be_bytes());
+            let off = (3 - i) * 8;
+            out[off..off + 8].copy_from_slice(&limb.to_be_bytes());
         }
         out
     }
 
     #[inline]
     fn is_zero_ct(self) -> u32 {
-        let mut acc = 0u32;
-        for &w in &self.0 {
-            acc |= w;
-        }
-
-        ((acc | acc.wrapping_neg()) >> 31) ^ 1
+        let acc = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        (((acc | acc.wrapping_neg()) >> 63) ^ 1) as u32
     }
 
     #[inline]
     fn cmov(&mut self, other: &Self, cond: u32) {
-        let mask = 0u32.wrapping_sub(cond & 1);
-        for i in 0..8 {
+        let mask = 0u64.wrapping_sub((cond & 1) as u64);
+        for i in 0..4 {
             self.0[i] ^= mask & (self.0[i] ^ other.0[i]);
         }
     }
 
     #[inline]
     fn cswap(&mut self, other: &mut Self, cond: u32) {
-        let mask = 0u32.wrapping_sub(cond & 1);
-        for i in 0..8 {
+        let mask = 0u64.wrapping_sub((cond & 1) as u64);
+        for i in 0..4 {
             let diff = mask & (self.0[i] ^ other.0[i]);
             self.0[i] ^= diff;
             other.0[i] ^= diff;
@@ -94,9 +101,9 @@ impl Fe {
     #[inline]
     fn add(self, rhs: Self) -> Self {
         let (sum, carry) = add_raw(&self.0, &rhs.0);
-        let (reduced, borrow) = sub_raw(&sum, &P_U32);
+        let (reduced, borrow) = sub_raw(&sum, &P_U64);
         // If carry == 1 or borrow == 0, use `reduced`
-        let use_reduced = carry | (borrow ^ 1);
+        let use_reduced = (carry | (borrow ^ 1)) as u32;
         let mut out = Self(sum);
         out.cmov(&Self(reduced), use_reduced);
         out
@@ -105,27 +112,72 @@ impl Fe {
     #[inline]
     fn sub(self, rhs: Self) -> Self {
         let (diff, borrow) = sub_raw(&self.0, &rhs.0);
-        let (added, _) = add_raw(&diff, &P_U32);
+        let (added, _) = add_raw(&diff, &P_U64);
         let mut out = Self(diff);
-        out.cmov(&Self(added), borrow);
+        out.cmov(&Self(added), borrow as u32);
         out
     }
 
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let mut prod = [0u64; 16];
-        for i in 0..8 {
-            let mut carry = 0u64;
-            for j in 0..8 {
-                let v = (self.0[i] as u64) * (rhs.0[j] as u64) + prod[i + j] + carry;
-                prod[i + j] = v & 0xffff_ffff;
-                carry = v >> 32;
+        let mut prod = [0u64; 8];
+        for i in 0..4 {
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let v = (self.0[i] as u128) * (rhs.0[j] as u128)
+                    + (prod[i + j] as u128)
+                    + carry;
+                prod[i + j] = v as u64;
+                carry = v >> 64;
             }
-            prod[i + 8] = carry;
+            prod[i + 4] = carry as u64;
         }
+        Self::reduce_wide(&prod)
+    }
+
+    #[inline]
+    fn sq(self) -> Self {
+        let a = &self.0;
+        let mut prod = [0u64; 8];
+        // Off-diagonal pairs (i < j)
+        for i in 0..3 {
+            let mut carry = 0u128;
+            for j in (i + 1)..4 {
+                let v = (a[i] as u128) * (a[j] as u128) + (prod[i + j] as u128) + carry;
+                prod[i + j] = v as u64;
+                carry = v >> 64;
+            }
+            prod[i + 4] = carry as u64;
+        }
+        // Double off-diagonal terms (2 * sum_{i<j} a_i a_j < 2^512, so no overflow out of prod[7])
+        let mut dbl_carry = 0u64;
+        for w in &mut prod {
+            let next_carry = *w >> 63;
+            *w = (*w << 1) | dbl_carry;
+            dbl_carry = next_carry;
+        }
+        debug_assert_eq!(dbl_carry, 0);
+        // Add diagonal squares a[i]^2
+        let mut carry = 0u64;
+        for i in 0..4 {
+            let lo = (prod[2 * i] as u128)
+                + (a[i] as u128) * (a[i] as u128)
+                + (carry as u128);
+            prod[2 * i] = lo as u64;
+            let hi = (prod[2 * i + 1] as u128) + (lo >> 64);
+            prod[2 * i + 1] = hi as u64;
+            carry = (hi >> 64) as u64;
+        }
+        debug_assert_eq!(carry, 0);
+        Self::reduce_wide(&prod)
+    }
+
+    #[inline]
+    fn reduce_wide(prod: &[u64; 8]) -> Self {
         let mut c = [0i64; 16];
-        for i in 0..16 {
-            c[i] = prod[i] as i64;
+        for (i, &w) in prod.iter().enumerate() {
+            c[2 * i] = (w & 0xffff_ffff) as i64;
+            c[2 * i + 1] = (w >> 32) as i64;
         }
 
         // NIST FIPS 186-4 §D.2.3 fast reduction mod P-256
@@ -161,56 +213,45 @@ impl Fe {
             }
         }
         let mut res = Self([
-            acc[0] as u32,
-            acc[1] as u32,
-            acc[2] as u32,
-            acc[3] as u32,
-            acc[4] as u32,
-            acc[5] as u32,
-            acc[6] as u32,
-            acc[7] as u32,
+            (acc[0] as u64) | ((acc[1] as u64) << 32),
+            (acc[2] as u64) | ((acc[3] as u64) << 32),
+            (acc[4] as u64) | ((acc[5] as u64) << 32),
+            (acc[6] as u64) | ((acc[7] as u64) << 32),
         ]);
         // Final constant-time reduction: if carry < 0 add p; if carry > 0 or res >= p sub p
-        let neg_mask = ((carry >> 63) & 1) as u32;
-        let (added, _) = add_raw(&res.0, &P_U32);
-        res.cmov(&Self(added), neg_mask);
-        carry += neg_mask as i64;
+        for _ in 0..2 {
+            let neg_mask = ((carry >> 63) & 1) as u32;
+            let (added, add_carry) = add_raw(&res.0, &P_U64);
+            res.cmov(&Self(added), neg_mask);
+            carry += ((neg_mask as u64) & add_carry) as i64;
+        }
 
         for _ in 0..3 {
-            let (subbed, borrow) = sub_raw(&res.0, &P_U32);
+            let (subbed, borrow) = sub_raw(&res.0, &P_U64);
             let pos_mask = (((-carry) >> 63) & 1) as u32;
-            let need_sub = pos_mask | (borrow ^ 1);
+            let need_sub = pos_mask | ((borrow ^ 1) as u32);
             res.cmov(&Self(subbed), need_sub);
-            carry -= pos_mask as i64;
+            carry -= (borrow & (need_sub as u64)) as i64;
         }
         res
-    }
-
-    #[inline]
-    fn sq(self) -> Self {
-        self.mul(self)
     }
 
     /// Fermat inversion x^(p-2) mod p (constant-time).
     fn inv(self) -> Self {
         let mut res = Self::ONE;
         let mut base = self;
-        // p - 2 in little-endian u32
-        let exp: [u32; 8] = [
-            0xffff_fffd,
-            0xffff_ffff,
-            0xffff_ffff,
-            0x0000_0000,
-            0x0000_0000,
-            0x0000_0000,
-            0x0000_0001,
-            0xffff_ffff,
+        // p - 2 in little-endian u64
+        let exp: [u64; 4] = [
+            0xffff_ffff_ffff_fffd,
+            0x0000_0000_ffff_ffff,
+            0x0000_0000_0000_0000,
+            0xffff_ffff_0000_0001,
         ];
         for (wi, &word) in exp.iter().enumerate() {
-            for bit in 0..32 {
+            for bit in 0..64 {
                 let prod = res.mul(base);
-                res.cmov(&prod, (word >> bit) & 1);
-                if !(wi == 7 && bit == 31) {
+                res.cmov(&prod, ((word >> bit) & 1) as u32);
+                if !(wi == 3 && bit == 63) {
                     base = base.sq();
                 }
             }
@@ -220,29 +261,29 @@ impl Fe {
 }
 
 #[inline]
-fn add_raw(a: &[u32; 8], b: &[u32; 8]) -> ([u32; 8], u32) {
-    let mut out = [0u32; 8];
-    let mut carry = 0u64;
-    for i in 0..8 {
-        let s = (a[i] as u64) + (b[i] as u64) + carry;
-        out[i] = s as u32;
-        carry = s >> 32;
+fn add_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
     }
-    (out, carry as u32)
+    (out, carry as u64)
 }
 
 #[inline]
-fn sub_raw(a: &[u32; 8], b: &[u32; 8]) -> ([u32; 8], u32) {
-    let mut out = [0u32; 8];
-    let mut borrow = 0u64;
-    for i in 0..8 {
-        let diff = (a[i] as u64)
-            .wrapping_sub(b[i] as u64)
+fn sub_raw(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let diff = (a[i] as u128)
+            .wrapping_sub(b[i] as u128)
             .wrapping_sub(borrow);
-        out[i] = diff as u32;
-        borrow = (diff >> 63) & 1;
+        out[i] = diff as u64;
+        borrow = (diff >> 127) & 1;
     }
-    (out, borrow as u32)
+    (out, borrow as u64)
 }
 
 #[derive(Clone, Copy)]

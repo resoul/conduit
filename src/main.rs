@@ -67,6 +67,7 @@ fn main() {
         Some("bench") | None => {
             let mut filter: Option<&str> = None;
             let mut strict = false;
+            let mut op_pairs = false;
             let mut i = usize::from(args.first().map(|s| s.as_str()) == Some("bench"));
             while i < args.len() {
                 match args[i].as_str() {
@@ -80,6 +81,7 @@ fn main() {
                         }
                     }
                     "--strict" => strict = true,
+                    "--op-pairs" => op_pairs = true,
                     other => {
                         eprintln!("Unknown argument: {}", other);
                         process::exit(2);
@@ -87,7 +89,7 @@ fn main() {
                 }
                 i += 1;
             }
-            match benchmarks::run_all(filter) {
+            match benchmarks::run_all_with_options(filter, op_pairs) {
                 Ok(all_passed) => {
                     if !all_passed {
                         eprintln!("\nOne or more benchmark target gates FAILED.");
@@ -132,7 +134,7 @@ fn main() {
         }
         Some("--help" | "-h" | "help") => {
             println!(
-                "Conduit v{}\n\nUsage:\n  conduit init [dir] [--name <pkg>]\n  conduit new <name>\n  conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>\n  conduit update\n  conduit bench [--filter <pat>] [--strict]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
+                "Conduit v{}\n\nUsage:\n  conduit init [dir] [--name <pkg>]\n  conduit new <name>\n  conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>\n  conduit update\n  conduit bench [--filter <pat>] [--strict] [--op-pairs]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
                 env!("CARGO_PKG_VERSION")
             );
         }

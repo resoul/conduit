@@ -22,6 +22,8 @@ pub const MAX_LINE: usize = 8 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HEADERS: usize = 100;
 pub const MAX_BODY: usize = 1024 * 1024;
+pub const MIN_CONFIG_BODY: usize = 1024;
+pub const MAX_CONFIG_BODY: usize = 64 * 1024 * 1024;
 pub(crate) const BODY_INITIAL_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,7 @@ pub struct RouterServerOptions {
     pub header_timeout_ms: Option<u64>,
     pub body_timeout_ms: Option<u64>,
     pub max_conns_per_ip: Option<usize>,
+    pub max_body_bytes: Option<usize>,
     pub trusted_proxies: Vec<String>,
 }
 
@@ -628,7 +631,7 @@ pub enum ByteRangeResult {
 
 pub fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRangeResult {
     let trimmed = header.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    if trimmed.len() < 6 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"bytes=") {
         return ByteRangeResult::Ignore;
     }
     let spec = trimmed[6..].trim();
@@ -2253,7 +2256,14 @@ pub struct ParsedHttpHead {
     pub keep_alive: bool,
 }
 
-pub fn parse_http_head(mut rem: &[u8]) -> Result<ParsedHttpHead, ReadHttpError> {
+pub fn parse_http_head(rem: &[u8]) -> Result<ParsedHttpHead, ReadHttpError> {
+    parse_http_head_with_limit(rem, MAX_BODY)
+}
+
+pub fn parse_http_head_with_limit(
+    mut rem: &[u8],
+    max_body: usize,
+) -> Result<ParsedHttpHead, ReadHttpError> {
     let req_line_bytes = next_crlf_line(&mut rem).unwrap_or(&[]);
     if req_line_bytes.len() > MAX_LINE {
         return Err(ReadHttpError::TooLarge);
@@ -2340,7 +2350,7 @@ pub fn parse_http_head(mut rem: &[u8]) -> Result<ParsedHttpHead, ReadHttpError> 
                 .and_then(|val| val.parse::<usize>().ok())
                 .ok_or(())
                 .map_err(|_| ReadHttpError::Bad("Invalid Content-Length".to_string()))?;
-            if content_length > MAX_BODY {
+            if content_length > max_body {
                 return Err(ReadHttpError::TooLarge);
             }
         } else if name.eq_ignore_ascii_case(b"connection") {
@@ -2380,6 +2390,7 @@ pub fn parse_http_head(mut rem: &[u8]) -> Result<ParsedHttpHead, ReadHttpError> 
 
 fn read_http_request_inner<R: BufRead, F, M>(
     reader: &mut R,
+    max_body: usize,
     on_headers_done: F,
     map_io_err: M,
 ) -> Result<RawHttpRequest, ReadHttpError>
@@ -2388,7 +2399,7 @@ where
     M: Fn(&R, io::Error) -> ReadHttpError,
 {
     let head_buf = read_http_head(reader, &map_io_err)?;
-    let parsed = parse_http_head(&head_buf[..head_buf.len() - 4])?;
+    let parsed = parse_http_head_with_limit(&head_buf[..head_buf.len() - 4], max_body)?;
 
     on_headers_done(reader);
     let mut body_bytes = Vec::with_capacity(parsed.content_length.min(BODY_INITIAL_CAP));
@@ -2425,7 +2436,7 @@ where
 }
 
 pub fn read_http_request<R: BufRead>(reader: &mut R) -> Result<RawHttpRequest, ReadHttpError> {
-    read_http_request_inner(reader, |_| {}, |_, e| ReadHttpError::Io(e))
+    read_http_request_inner(reader, MAX_BODY, |_| {}, |_, e| ReadHttpError::Io(e))
 }
 
 pub fn read_http_request_deadline<R: Read + DeadlineSource>(
@@ -2434,6 +2445,22 @@ pub fn read_http_request_deadline<R: Read + DeadlineSource>(
     header_timeout: Duration,
     body_timeout: Duration,
 ) -> Result<RawHttpRequest, ReadHttpError> {
+    read_http_request_deadline_with_limit(
+        reader,
+        idle_timeout,
+        header_timeout,
+        body_timeout,
+        MAX_BODY,
+    )
+}
+
+pub fn read_http_request_deadline_with_limit<R: Read + DeadlineSource>(
+    reader: &mut BufReader<R>,
+    idle_timeout: Duration,
+    header_timeout: Duration,
+    body_timeout: Duration,
+    max_body: usize,
+) -> Result<RawHttpRequest, ReadHttpError> {
     if reader.buffer().is_empty() {
         reader.get_mut().set_idle(idle_timeout, header_timeout);
     } else {
@@ -2441,6 +2468,7 @@ pub fn read_http_request_deadline<R: Read + DeadlineSource>(
     }
     read_http_request_inner(
         reader,
+        max_body,
         |r| r.get_mut().arm_deadline(body_timeout),
         |r, e| map_deadline_io_err(r.get_ref(), e),
     )
@@ -5174,5 +5202,8 @@ mod tests {
         let _ = parse_http_date("garbage");
         let _ = parse_single_byte_range("bytes=0-10", 100);
         let _ = parse_single_byte_range("bytes=-999999999999999999999", 0);
+        let multibyte_crash = std::str::from_utf8(&[44, 0, 59, 195, 138, 216, 159, 32]).unwrap();
+        assert_eq!(parse_single_byte_range(multibyte_crash, 1024), ByteRangeResult::Ignore);
+        assert_eq!(parse_single_byte_range("bytes=؟", 1024), ByteRangeResult::Ignore);
     }
 }

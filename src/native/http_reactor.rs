@@ -20,7 +20,8 @@ mod imp {
     use crate::native::http::{
         BODY_INITIAL_CAP, HttpStreamKind, HttpStreamSpec, MAX_HEADER_BYTES, ParsedHttpHead,
         RawHttpRequest, ReadHttpError, append_http_chunk, find_crlf_crlf,
-        format_error_response_bytes, format_stream_item_payload, has_bare_lf, parse_http_head,
+        format_error_response_bytes, format_stream_item_payload, has_bare_lf,
+        parse_http_head_with_limit,
     };
     use crate::native::ws::{
         OP_PING, OP_PONG, WsConnState, WsDecodedFrame, WsErr, WsFrameDecoder,
@@ -119,6 +120,7 @@ mod imp {
         pub write_timeout: Duration,
         pub max_conns: usize,
         pub max_keepalive_requests: usize,
+        pub max_body: usize,
         pub metrics_enabled: bool,
     }
 
@@ -1907,7 +1909,7 @@ mod imp {
                                             "Bare LF in HTTP request".to_string(),
                                         )
                                     } else {
-                                        match parse_http_head(&buf[..head_end - 4]) {
+                                        match parse_http_head_with_limit(&buf[..head_end - 4], self.cfg.max_body) {
                                             Ok(head) => {
                                                 let mut extra = buf.split_off(head_end);
                                                 if !rest.is_empty() {
@@ -3085,6 +3087,7 @@ mod imp {
                 write_timeout: Duration::from_millis(160),
                 max_conns: 32,
                 max_keepalive_requests: 100,
+                max_body: crate::native::http::MAX_BODY,
                 metrics_enabled: false,
             };
             let big_payload = Arc::new(vec![b'B'; 16 * 1024 * 1024]);
@@ -3183,6 +3186,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 64,
                 max_keepalive_requests: 100,
+                max_body: crate::native::http::MAX_BODY,
                 metrics_enabled: false,
             };
             let big_buf = Arc::new(vec![b'Z'; 4 * 1024 * 1024]);
@@ -3316,6 +3320,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 12,
                 max_keepalive_requests: 10,
+                max_body: crate::native::http::MAX_BODY,
                 metrics_enabled: false,
             };
             let fp = file_path.clone();
@@ -3415,6 +3420,7 @@ mod imp {
                 write_timeout: Duration::from_secs(2),
                 max_conns: 64,
                 max_keepalive_requests: 10,
+                max_body: crate::native::http::MAX_BODY,
                 metrics_enabled: false,
             };
             let srv = TestReactorHarness::spawn(cfg, 0, |job| {

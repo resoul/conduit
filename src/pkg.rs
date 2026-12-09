@@ -530,11 +530,18 @@ fn safe_join_path(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn locked_git_rev(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("git:")?;
+    let (_, rev) = rest.split_once('#')?;
+    (!rev.is_empty()).then_some(rev)
+}
+
 fn resolve_dep_dir(
     manifest_dir: &Path,
     pkg_name: &str,
     dep: &DepSpec,
     refresh_git: bool,
+    locked_rev: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
     if let Some(raw_path) = &dep.path {
         let p = Path::new(raw_path);
@@ -585,9 +592,10 @@ fn resolve_dep_dir(
                 )
             })?;
         }
+        let target_ref = locked_rev.or(dep.rev.as_deref()).or(dep.tag.as_deref());
         let mut clone_cmd = Command::new("git");
         clone_cmd.arg("clone");
-        if dep.rev.is_none() && dep.tag.is_none() {
+        if target_ref.is_none() {
             clone_cmd.arg("--depth").arg("1");
         }
         clone_cmd.arg(git_url).arg(&pkg_cache_dir);
@@ -603,7 +611,7 @@ fn resolve_dep_dir(
                 stderr.trim()
             ));
         }
-        if let Some(target_ref) = dep.rev.as_deref().or(dep.tag.as_deref()) {
+        if let Some(target_ref) = target_ref {
             let co = Command::new("git")
                 .args(["-C"])
                 .arg(&pkg_cache_dir)
@@ -674,7 +682,7 @@ fn write_lockfile_for_manifest(
 ) -> Result<Lockfile, String> {
     let mut packages = BTreeMap::new();
     for (name, dep) in &manifest.dependencies {
-        let (dep_dir, source) = resolve_dep_dir(manifest_dir, name, dep, refresh_git)?;
+        let (dep_dir, source) = resolve_dep_dir(manifest_dir, name, dep, refresh_git, None)?;
         let entry = find_dep_entry(&dep_dir)?;
         let checksum = compute_package_checksum(&dep_dir)?;
         packages.insert(
@@ -721,9 +729,8 @@ pub fn resolve_package_import(search_dir: &Path, imp: &str) -> Result<Option<Pat
         return Ok(None);
     };
 
-    let (dep_dir, _) = resolve_dep_dir(&manifest_dir, pkg_name, dep, false)?;
     let lock_path = manifest_dir.join("conduit.lock");
-    let locked_entry = if lock_path.is_file() {
+    let lock_entry = if lock_path.is_file() {
         let lock_raw = fs::read_to_string(&lock_path)
             .map_err(|e| format!("Failed to read conduit.lock: {}", e))?;
         let lock = parse_lockfile(&lock_raw)?;
@@ -733,6 +740,16 @@ pub fn resolve_package_import(search_dir: &Path, imp: &str) -> Result<Option<Pat
                 pkg_name
             )
         })?;
+        Some(entry.clone())
+    } else {
+        None
+    };
+
+    let locked_rev = lock_entry
+        .as_ref()
+        .and_then(|e| locked_git_rev(&e.source));
+    let (dep_dir, _) = resolve_dep_dir(&manifest_dir, pkg_name, dep, false, locked_rev)?;
+    let locked_entry = if let Some(entry) = &lock_entry {
         let actual_checksum = compute_package_checksum(&dep_dir)?;
         if actual_checksum != entry.checksum {
             return Err(format!(
@@ -1066,5 +1083,15 @@ netlib = { git = "https://example.com/netlib.git", tag = "v1.0.0" }
         assert!(resolve_package_import(&app_dir, "mylib").unwrap().is_some());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locked_git_rev_extracts_commit_sha() {
+        assert_eq!(
+            locked_git_rev("git:https://example.com/lib.git#abcdef123456"),
+            Some("abcdef123456")
+        );
+        assert_eq!(locked_git_rev("git:https://example.com/lib.git"), None);
+        assert_eq!(locked_git_rev("path:../mylib"), None);
     }
 }

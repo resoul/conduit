@@ -41,7 +41,8 @@ use crate::native::ws::{
 use crate::native::crypto::PasswordHashGate;
 use crate::native::compress;
 use crate::native::http::{
-    HttpClientState, HttpStreamSpec, IpNet, MatchedParams, RateLimitDecision, RateLimitInfo,
+    HttpClientState, HttpStreamSpec, IpNet, MAX_BODY, MAX_CONFIG_BODY, MIN_CONFIG_BODY, MatchedParams,
+    RateLimitDecision, RateLimitInfo,
     RateLimitRule, RouteEntry, RouterServerOptions, RouterState, StaticFileBody, StaticFileMeta,
     StaticFileOutcome, extract_raw_header_str, extract_response_stream_spec,
     format_503_response_bytes, format_stream_item_payload, header_key,
@@ -286,6 +287,7 @@ struct HttpServerConfig {
     header_timeout: Duration,
     body_timeout: Duration,
     max_conns_per_ip: usize,
+    max_body: usize,
     #[cfg_attr(
         not(any(
             target_os = "macos",
@@ -352,6 +354,11 @@ impl HttpServerConfig {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(16, 65_536))
             .unwrap_or(default_max_conns);
+        let max_body = get_env("CONDUIT_HTTP_MAX_BODY")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .or(opts.max_body_bytes)
+            .map(|n| n.clamp(MIN_CONFIG_BODY, MAX_CONFIG_BODY))
+            .unwrap_or(MAX_BODY);
         let trusted_proxies = match get_env("CONDUIT_HTTP_TRUSTED_PROXIES") {
             Some(raw) => raw.split(',').filter_map(IpNet::parse).collect(),
             None => opts
@@ -387,6 +394,7 @@ impl HttpServerConfig {
                 DEFAULT_BODY_TIMEOUT,
             ),
             max_conns_per_ip,
+            max_body,
             max_conns,
             trusted_proxies,
         }
@@ -610,6 +618,7 @@ pub const HTTP_ROUTE_WS: u8 = 81;
 pub const HTTP_ROUTER_WS_LIMITS: u8 = 82;
 pub const HTTP_ROUTER_WS_PROTOCOLS: u8 = 83;
 pub const HTTP_CLIENT_PIN_SHA256: u8 = 84;
+pub const HTTP_ROUTER_MAX_BODY: u8 = 85;
 
 struct HttpInFlightGuard(bool);
 
@@ -1025,6 +1034,7 @@ fn serve_http_listener_impl(
         write_timeout: Duration::from_secs(30),
         max_conns: cfg.max_conns,
         max_keepalive_requests: HTTP_MAX_KEEPALIVE_REQUESTS,
+        max_body: cfg.max_body,
         metrics_enabled,
     };
     let Ok(wake_pair) = ReactorWakePair::new() else {
@@ -1199,6 +1209,7 @@ fn serve_http_listener_impl(
     let idle_timeout = cfg.idle_timeout;
     let header_timeout = cfg.header_timeout;
     let body_timeout = cfg.body_timeout;
+    let max_body = cfg.max_body;
     let ip_limiter = IpConnLimiter::with_config(workers, cfg.max_conns_per_ip, cfg.trusted_proxies);
     struct SharedConnQueue {
         buf: std::collections::VecDeque<(TcpStream, IpConnPermit)>,
@@ -1264,6 +1275,7 @@ fn serve_http_listener_impl(
                         idle_timeout,
                         header_timeout,
                         body_timeout,
+                        max_body,
                     );
                     crate::vm::exec_map::flush_stdout();
                 }
@@ -2832,6 +2844,19 @@ impl Vm {
                     None
                 };
             }
+            HTTP_ROUTER_MAX_BODY => {
+                let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
+                let limit = self.scalars[s_base + b as usize] as i64;
+                if limit <= 0 {
+                    return Err(err_msg(
+                        "Router.max_body(bytes) expects a positive byte limit",
+                    ));
+                }
+                let clamped = usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .clamp(MIN_CONFIG_BODY, MAX_CONFIG_BODY);
+                self.host.routers[rid].server_opts.max_body_bytes = Some(clamped);
+            }
             HTTP_ROUTER_TRUSTED_PROXIES => {
                 let rid = self.extract_router_id(&self.objs[o_base + a as usize])?;
                 let Obj::List(ListStorage::Obj(items)) = &self.objs[o_base + b as usize] else {
@@ -3888,6 +3913,7 @@ fn serve_connection_isolated(
     idle_timeout: Duration,
     header_timeout: Duration,
     body_timeout: Duration,
+    max_body: usize,
 ) {
     let mut permit = Some(permit);
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3900,6 +3926,7 @@ fn serve_connection_isolated(
             idle_timeout,
             header_timeout,
             body_timeout,
+            max_body,
         );
     }))
     .is_err()
@@ -3926,6 +3953,7 @@ fn serve_connection(
     idle_timeout: Duration,
     header_timeout: Duration,
     body_timeout: Duration,
+    max_body: usize,
 ) {
     use std::io::Write as _;
 
@@ -3944,8 +3972,13 @@ fn serve_connection(
         } else {
             idle_timeout
         };
-        match read_http_request_deadline(&mut reader, idle, header_timeout, body_timeout)
-        {
+        match crate::native::http::read_http_request_deadline_with_limit(
+            &mut reader,
+            idle,
+            header_timeout,
+            body_timeout,
+            max_body,
+        ) {
             Ok(raw) => {
                 req_count += 1;
                 let head_only = raw.method.eq_ignore_ascii_case("HEAD");
@@ -4539,6 +4572,7 @@ mod tests {
             default_cfg.max_conns,
             (default_cfg.workers * 128).clamp(512, 8192)
         );
+        assert_eq!(default_cfg.max_body, MAX_BODY);
         assert!(default_cfg.trusted_proxies.is_empty());
 
         let router_opts = RouterServerOptions {
@@ -4547,6 +4581,7 @@ mod tests {
             header_timeout_ms: Some(4000),
             body_timeout_ms: Some(12_000),
             max_conns_per_ip: Some(0),
+            max_body_bytes: Some(2 * 1024 * 1024),
             trusted_proxies: vec!["10.0.0.0/8".into(), "172.16.0.0/12".into()],
         };
         let router_cfg = HttpServerConfig::resolve_with_env(&router_opts, |_| None);
@@ -4556,6 +4591,7 @@ mod tests {
         assert_eq!(router_cfg.body_timeout, Duration::from_millis(12_000));
         assert_eq!(router_cfg.max_conns_per_ip, 0);
         assert_eq!(router_cfg.max_conns, 1536);
+        assert_eq!(router_cfg.max_body, 2 * 1024 * 1024);
         assert_eq!(router_cfg.trusted_proxies.len(), 2);
 
         let env_cfg = HttpServerConfig::resolve_with_env(&router_opts, |k| match k {
@@ -4565,6 +4601,7 @@ mod tests {
             "CONDUIT_HTTP_BODY_TIMEOUT_MS" => Some("45000".into()),
             "CONDUIT_HTTP_MAX_CONNS_PER_IP" => Some("16".into()),
             "CONDUIT_HTTP_MAX_CONNS" => Some("2048".into()),
+            "CONDUIT_HTTP_MAX_BODY" => Some("4194304".into()),
             "CONDUIT_HTTP_TRUSTED_PROXIES" => Some("".into()),
             _ => None,
         });
@@ -4574,7 +4611,112 @@ mod tests {
         assert_eq!(env_cfg.body_timeout, Duration::from_millis(45_000));
         assert_eq!(env_cfg.max_conns_per_ip, 16);
         assert_eq!(env_cfg.max_conns, 2048);
+        assert_eq!(env_cfg.max_body, 4 * 1024 * 1024);
         assert!(env_cfg.trusted_proxies.is_empty());
+
+        let clamped_low = HttpServerConfig::resolve_with_env(&router_opts, |k| match k {
+            "CONDUIT_HTTP_MAX_BODY" => Some("64".into()),
+            _ => None,
+        });
+        assert_eq!(clamped_low.max_body, MIN_CONFIG_BODY);
+
+        let clamped_high = HttpServerConfig::resolve_with_env(&router_opts, |k| match k {
+            "CONDUIT_HTTP_MAX_BODY" => Some("999999999".into()),
+            _ => None,
+        });
+        assert_eq!(clamped_high.max_body, MAX_CONFIG_BODY);
+    }
+
+    #[test]
+    fn http_max_body_limit_loopback_e2e() {
+        use std::io::{Read, Write};
+
+        let src = r#"
+            import * as http from "cdt.http"
+
+            export func setup_router() -> http.Router {
+                r := http.router()
+                r.workers(1)
+                r.max_body(1024)
+                r.post("/echo", (req: http.Request) -> http.Response => {
+                    return http.text(req.body)
+                })
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile max_body test router");
+        let setup_fid = module.func_id("setup_router").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(sd) = router_obj else {
+            panic!("expected Router");
+        };
+        let rid = sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+
+        let srv_stop = Arc::clone(&stop_flag);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let ok_body = "x".repeat(64);
+        let mut s_ok = TcpStream::connect(addr).unwrap();
+        s_ok.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s_ok,
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        )
+        .unwrap();
+        let mut resp_ok = String::new();
+        s_ok.read_to_string(&mut resp_ok).unwrap();
+        assert!(
+            resp_ok.starts_with("HTTP/1.1 200 OK") && resp_ok.ends_with(&format!("\r\n\r\n{ok_body}")),
+            "expected 200 with echoed body, got: {resp_ok}"
+        );
+
+        let too_big = "y".repeat(2048);
+        let mut s_big = TcpStream::connect(addr).unwrap();
+        s_big.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = write!(
+            s_big,
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            too_big.len(),
+            too_big
+        );
+        let mut resp_big = String::new();
+        let _ = s_big.read_to_string(&mut resp_big);
+        assert!(
+            resp_big.starts_with("HTTP/1.1 413 "),
+            "expected 413 Payload Too Large, got: {resp_big}"
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
     }
 
     #[test]

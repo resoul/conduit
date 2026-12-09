@@ -24,7 +24,7 @@ The `conduit` CLI provides tools for checking, compiling, executing, disassembli
 | `conduit env example` | `<file.cdt> [-o <file>]` | Generates a `.env.example` template from `config` and `@env` fields. |
 | `conduit check` | `<file.cdt>` | Performs static semantic analysis and type checking without running code. |
 | `conduit disasm` | `<file.cdt>` | Compiles the program and prints the disassembled register bytecode. |
-| `conduit bench` | `[--filter <pat>] [--strict]` | Runs the built-in VM benchmark suite and checks target performance gates. |
+| `conduit bench` | `[--filter <pat>] [--strict] [--op-pairs]` | Runs the built-in VM benchmark suite and checks target performance gates. |
 | `conduit --version` (`-V`) | None | Prints the installed Conduit version. |
 | `conduit --help` (`-h`) | None | Displays the usage instructions. |
 
@@ -61,9 +61,10 @@ conduit disasm main.cdt
 ```bash
 conduit bench --strict
 conduit bench --strict --filter collections.map_records
+conduit bench --filter compute --op-pairs
 ```
 
-Use a release build for benchmark timings. The suite reports the median and median absolute deviation in microseconds per operation. `--filter` selects workloads by name substring, and `--strict` exits with status 1 if a selected workload exceeds its target. For `collections.map_records`, one operation maps 4,096 records and the target is 140 µs.
+Use a release build for benchmark timings. The suite reports the median and median absolute deviation in microseconds per operation. `--filter` selects workloads by name substring, `--strict` exits with status 1 if a selected workload exceeds its target, and `--op-pairs` collects an un-timed profiling pass reporting the top 20 VM opcode transition pairs. For `collections.map_records`, one operation maps 4,096 records and the target is 140 µs.
 
 ### Building a Standalone Executable
 

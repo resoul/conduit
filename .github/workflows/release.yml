@@ -133,6 +133,22 @@ jobs:
       - name: List artifacts
         run: ls -l dist
 
+      - name: Sign release archives with minisign (when configured)
+        if: env.HAS_MINISIGN_KEY == 'true'
+        env:
+          HAS_MINISIGN_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > /tmp/conduit-minisign.key
+          trap 'rm -f /tmp/conduit-minisign.key' EXIT
+          for f in dist/*.tar.gz dist/*.zip; do
+            [ -f "$f" ] || continue
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s /tmp/conduit-minisign.key -m "$f"
+          done
+
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
         with:

@@ -110,7 +110,7 @@ fn sha256_compress_scalar(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "sha2")]
 unsafe fn sha256_compress_aarch64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::aarch64::*;
@@ -168,7 +168,7 @@ unsafe fn sha256_compress_aarch64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "sha,sse4.1,ssse3")]
 unsafe fn sha256_compress_x86_64(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::x86_64::*;
@@ -245,7 +245,7 @@ fn sha256_compress_kernel() -> fn(&mut [u32; 8], &[[u8; 64]]) {
     if cfg!(miri) {
         return sha256_compress_scalar;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         fn aarch64_wrap(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
             // SAFETY: sha2 feature verified at runtime.
@@ -253,7 +253,7 @@ fn sha256_compress_kernel() -> fn(&mut [u32; 8], &[[u8; 64]]) {
         }
         return aarch64_wrap;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     if std::arch::is_x86_feature_detected!("sha")
         && std::arch::is_x86_feature_detected!("ssse3")
         && std::arch::is_x86_feature_detected!("sse4.1")
@@ -1377,5 +1377,43 @@ mod tests {
             panic!("expected error kind");
         };
         assert_eq!(vkind.as_str(), "overloaded");
+    }
+
+    #[test]
+    fn sha256_hw_and_scalar_parity_across_lengths() {
+        fn sha256_scalar_ref(data: &[u8]) -> [u8; 32] {
+            let mut h = sha256_init_state();
+            let (full_blocks, rem) = data.as_chunks::<64>();
+            if !full_blocks.is_empty() {
+                sha256_compress_scalar(&mut h, full_blocks);
+            }
+            let mut tail = [0u8; 128];
+            tail[..rem.len()].copy_from_slice(rem);
+            tail[rem.len()] = 0x80;
+            let total_tail = if rem.len() < 56 { 64 } else { 128 };
+            let bit_len = (data.len() as u64).wrapping_mul(8);
+            tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+            let tail_blocks = tail[..total_tail].as_chunks::<64>().0;
+            sha256_compress_scalar(&mut h, tail_blocks);
+            let mut out = [0u8; 32];
+            for (i, word) in h.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 128, 1024] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73) ^ (i >> 3) ^ 0xA5) & 0xff) as u8)
+                .collect();
+            let expected = sha256_scalar_ref(&data);
+            assert_eq!(sha256_bytes(&data), expected, "sha256_bytes len={len}");
+
+            let mut streaming = Sha256::new();
+            let split = len / 3;
+            streaming.update(&data[..split]);
+            streaming.update(&data[split..]);
+            assert_eq!(streaming.finalize(), expected, "Sha256 streaming len={len}");
+        }
     }
 }

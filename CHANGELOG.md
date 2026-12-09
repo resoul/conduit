@@ -7,6 +7,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-09
+
+### Added
+
+* **VM Trust Boundary (`checked-vm`, Execution Fuel & `bundle_exec` Fuzzing)**:
+  * Added Cargo feature `checked-vm` (`Cargo.toml`) switching `src/vm/{exec,exec_cold,mod}.rs` from raw pointer indexing to bounds-checked slice indexing with zero `unsafe`, verified in CI (`.github/workflows/security.yml`).
+  * Added execution instruction fuel limits (`Vm::set_fuel`, `Vm::clear_fuel`, `Vm::call_with_fuel`) and opcode-pair transition profiling (`Vm::enable_op_profile`, `Vm::take_op_profile`, `vm::opcode::op_name`) via cold VM `exec_hooks` bits `4` and `8`.
+  * Added `fuzz/fuzz_targets/bundle_exec.rs` (`decode_bundle` -> `Module::validate` -> `Vm::call_with_fuel(..., 10_000)`).
+* **Supply Chain & Reproducible Lockfiles**:
+  * Updated `src/pkg.rs` to check out exact commit SHAs from `conduit.lock` on fresh git clones rather than cloning shallow default branches.
+  * Added optional `minisign` release archive signing in `.github/workflows/release.yml` and signature verification in `install.sh` (`CONDUIT_MINISIGN_PUBKEY`, `CONDUIT_REQUIRE_SIG=1`).
+* **Configurable HTTP Request Body Limit (`Router.max_body` / `CONDUIT_HTTP_MAX_BODY`)**:
+  * Added `Router.max_body(bytes: Int) -> Void` and `CONDUIT_HTTP_MAX_BODY` environment override (`env > Router.max_body > MAX_BODY = 1 MiB`, clamped `1024..=67108864` bytes) across `src/native/{http,http_reactor}.rs`, `src/vm/exec_http.rs`, `src/frontend/check_sys.rs`, and `src/ir/{mod,lower_native}.rs`.
+* **Benchmark Opcode-Pair Profiler (`conduit bench --op-pairs`)**:
+  * Added `benchmarks::run_all_with_options` and `conduit bench --op-pairs` CLI flag (`src/benchmarks/mod.rs`, `src/main.rs`) reporting top 20 VM opcode transition pairs outside timed benchmark samples.
+
+### Changed & Optimized
+
+* **P-256 64-Bit Field Arithmetic**: Converted NIST P-256 `Fe` limbs in `src/native/tls/crypto/p256.rs` from `[u32; 8]` to constant-time `[u64; 4]` with `u128` multiply-accumulate, symmetric `sq()`, and constant-time NIST Solinas reduction.
+* **Hardware SHA-256 Verification**: Gated `aarch64` (`sha2`) and `x86_64` (`sha+ssse3+sse4.1`) SHA-256 paths explicitly with `not(miri)` and added `native::crypto::tests::sha256_hw_and_scalar_parity_across_lengths`.
+
+### Fixed
+
+* **`http.rs` UTF-8 Range Header Panic**: Fixed `parse_single_byte_range` (`src/native/http.rs`) to inspect `trimmed.as_bytes()[..6]` before slicing `&trimmed[6..]`, preventing panics on multibyte UTF-8 inputs discovered by `http_parse` fuzzing.
+
+### Tests & Documentation
+
+* Added `vm::tests::fuel_limit_and_checked_vm_bundle_exec_never_panic`, `pkg::tests::locked_git_rev_extracts_commit_sha`, `vm::exec_http::tests::http_max_body_limit_loopback_e2e`, and `native::crypto::tests::sha256_hw_and_scalar_parity_across_lengths`.
+* Updated `README.md` (`cdt.jwt` supported algorithms), `docs/src/library/http.md`, `docs/src/security.md`, `docs/src/getting-started/cli.md`, and bumped version to `0.4.7`.
+
 ## [0.4.6] - 2026-12-09
 
 ### Added
@@ -28,7 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Tests & Documentation
 
 * Added comprehensive tests for CoW mutations (`vm::tests::cow_field_and_index_mutation_isolation`), methods/interfaces/bounds (`frontend::tests_generics::methods_interfaces_bounds_and_cross_module_bundle`), package manager (`pkg::tests` and `cli_pkg_new_init_add_update_and_lockfile_verification`), hooks/fixtures/table tests/mocks/coverage (`cdt_test_hooks_fixtures_table_and_stub_mocking` and `cli_test_hooks_table_mock_and_coverage`), and new fuzz helpers.
-* Updated `docs/src/language/{variables,types,functions,collections,modules}.md`, `docs/src/library/http.md`, `docs/src/getting-started/cli.md`, `docs/src/security.md`, `src/lsp_docs.rs`, `editors/textmate/conduit.tmLanguage.json`, `README.md`, `ROADMAP.md`, and bumped version to `0.4.6`.
+* Updated `docs/src/language/{variables,types,functions,collections,modules}.md`, `docs/src/library/http.md`, `docs/src/getting-started/cli.md`, `docs/src/security.md`, `src/lsp_docs.rs`, `editors/textmate/conduit.tmLanguage.json`, `README.md`, and bumped version to `0.4.6`.
 
 ## [0.4.5] - 2026-12-09
 

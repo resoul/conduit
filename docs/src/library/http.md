@@ -146,6 +146,7 @@ api.close()
 | `workers` | `r.workers(count: Int) -> Void` | Configures the HTTP server worker thread count (`1..=256`). Overridden by `CONDUIT_HTTP_WORKERS`. |
 | `timeouts` | `r.timeouts(idle_ms: Int, header_ms: Int, body_ms: Int) -> Void` | Configures keep-alive idle (`100..=300000` ms), header read (`500..=300000` ms), and body read (`500..=600000` ms) deadlines (non-positive keeps default). Overridden by `CONDUIT_HTTP_*_TIMEOUT_MS`. |
 | `max_conns_per_ip` | `r.max_conns_per_ip(limit: Int) -> Void` | Configures max concurrent connections per remote IPv4 address / IPv6 `/64` prefix (`0` disables per-IP limit). Overridden by `CONDUIT_HTTP_MAX_CONNS_PER_IP`. |
+| `max_body` | `r.max_body(bytes: Int) -> Void` | Configures maximum accepted request `Content-Length` (`1024..=67108864` bytes; default `1 MiB`; returns `413 Payload Too Large` on excess). Overridden by `CONDUIT_HTTP_MAX_BODY`. |
 | `trusted_proxies` | `r.trusted_proxies(cidrs: [String]) -> Void` | List of proxy IP/CIDR ranges (e.g. `["10.0.0.0/8", "172.16.0.0/12"]`) exempt from per-IP connection limits and trusted for `X-Forwarded-For` right-to-left resolution. Overridden by `CONDUIT_HTTP_TRUSTED_PROXIES`. |
 | `rate_limit` | `r.rate_limit(max_requests: Int, window_ms: Int) -> Router` | Attaches a sliding-window per-client IP rate limit (`X-RateLimit-*` headers; `429 Too Many Requests` + `Retry-After` on excess). IPv6 addresses are bucketed by `/64` prefix. |
 | `compress` | `r.compress(enabled?: Bool) -> Router` | Enables or disables (`true` by default) automatic `gzip` response compression for compressible text/JSON/XML/SVG responses (`>= 256` bytes) when `Accept-Encoding` allows `gzip`, adding `Vary: Accept-Encoding`. |
@@ -167,6 +168,7 @@ Server settings resolve with **`CONDUIT_HTTP_*` environment variables > `Router`
 - `CONDUIT_HTTP_BODY_TIMEOUT_MS` (`500..=600000`; default `30000`)
 - `CONDUIT_HTTP_MAX_CONNS_PER_IP` (default `max(workers / 2, 4)`; `0` disables)
 - `CONDUIT_HTTP_MAX_CONNS` (`16..=65536`; reactor global concurrent connection cap, default `clamp(workers * 128, 512, 8192)`)
+- `CONDUIT_HTTP_MAX_BODY` (`1024..=67108864` bytes; default `1048576`)
 - `CONDUIT_HTTP_TRUSTED_PROXIES` (comma-separated IPs/CIDRs; setting `""` overrides router-configured proxies to empty)
 
 When per-IP limits, reactor capacity, worker queues, or the password-hashing concurrency gate are saturated, the server sheds excess requests with `503 Service Unavailable` and `Retry-After: 1`.

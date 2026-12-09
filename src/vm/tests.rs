@@ -1237,3 +1237,57 @@ fn cross_scalar_obj_pipeline_map() {
 
 #[allow(dead_code)]
 fn _keep_record_desc(_: RecordDesc) {}
+
+#[test]
+fn fuel_limit_and_checked_vm_bundle_exec_never_panic() {
+    let src = r#"
+        export func spin() -> Int {
+            var i = 0
+            while true {
+                i += 1
+            }
+            return i
+        }
+        export func sum_loop() -> Int {
+            var s = 0
+            var i = 1
+            while i <= 10 {
+                s += i
+                i += 1
+            }
+            return s
+        }
+    "#;
+    let module = crate::frontend::compile_source(src).expect("compile fuel test");
+    let spin_fid = module.func_id("spin").unwrap();
+    let mut vm = Vm::with_permissions(crate::vm::Permissions::deny_all());
+    let err = vm
+        .call_with_fuel(&module, spin_fid, &[], &[], 200)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("fuel limit"),
+        "expected fuel limit error, got: {err}"
+    );
+
+    // Profile opcode pairs cleanly
+    let sum_fid = module.func_id("sum_loop").unwrap();
+    vm.enable_op_profile();
+    let res = vm.call(&module, sum_fid, &[], &[]).unwrap();
+    assert!(matches!(res, crate::vm::ExecResult::Scalar(55)));
+    let pairs = vm.take_op_profile().unwrap();
+    assert!(!pairs.is_empty(), "expected non-empty opcode pair counts");
+
+    // Mutated bundle fuzz simulation: decode -> validate -> execute under deny_all + fuel
+    let mut bytes = crate::ir::bundle::encode_bundle(&module, sum_fid, 0).unwrap();
+    for i in 0..bytes.len().min(64) {
+        let mut mutated = bytes.clone();
+        mutated[bytes.len() - 1 - i] ^= 0x5A;
+        if let Ok((m, fid, _)) = crate::ir::bundle::decode_bundle(&mutated)
+            && m.validate().is_ok()
+        {
+            let mut fvm = Vm::with_permissions(crate::vm::Permissions::deny_all());
+            let _ = fvm.call_with_fuel(&m, fid, &[], &[], 500);
+        }
+    }
+    bytes.clear();
+}

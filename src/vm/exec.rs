@@ -2,8 +2,12 @@ use std::sync::Arc;
 
 use crate::ir::Module;
 use crate::native::validation::{box_scalar_val, is_err_or_nil_obj, is_type_tag_match};
+#[cfg(not(feature = "checked-vm"))]
+use crate::vm::exec_cold::build_record_into_reg;
+#[cfg(feature = "checked-vm")]
+use crate::vm::exec_cold::build_record_into_reg_checked;
 use crate::vm::exec_cold::{
-    build_record_into_reg, err_div_zero, err_msg, err_overflow, finish_range_kernel,
+    err_div_zero, err_msg, err_overflow, finish_range_kernel,
     map_get_int_or_slot, map_set_int_slot, sum_int_map_range,
 };
 use crate::vm::exec_union::{format_try_error, is_try_fail_obj, unbox_scalar_val};
@@ -36,8 +40,12 @@ impl Vm {
         entry_closure_slot: usize,
     ) -> Result<ExecResult, RuntimeError> {
         let base_frame_depth = self.frame_depth;
+        if (self.exec_hooks & 8) != 0 {
+            self.host.prev_op_name = None;
+        }
         let mut func_id = entry_func_id;
         let mut func = &module.functions[func_id as usize];
+        #[cfg(not(feature = "checked-vm"))]
         let mut ops_ptr = func.ops.as_ptr();
         let mut ip: usize = 0;
         let mut s_base = entry_s_base;
@@ -48,71 +56,135 @@ impl Vm {
             s_base + func.num_scalars as usize,
             o_base + func.num_objs as usize,
         );
+        #[cfg(not(feature = "checked-vm"))]
         // SAFETY: `ensure_capacity` sized `scalars` and `objs` to cover `[s_base .. s_base + num_scalars]`
         // and `[o_base .. o_base + num_objs]`; `Module::validate` guarantees all register operands stay
         // within each function's declared frame window.
         let mut s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
+        #[cfg(not(feature = "checked-vm"))]
         // SAFETY: Same live capacity guarantee for the object register bank starting at `o_base`.
         let mut o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
+        #[cfg(not(feature = "checked-vm"))]
         let mut s_cap = self.scalars.len();
+        #[cfg(not(feature = "checked-vm"))]
         let mut o_cap = self.objs.len();
 
+        #[cfg(not(feature = "checked-vm"))]
         let int_consts = module.int_consts.as_ptr();
+        #[cfg(not(feature = "checked-vm"))]
         let float_consts = module.float_consts.as_ptr();
         let obj_consts = &module.obj_consts;
 
         macro_rules! s_get {
             ($r:expr) => {{
                 let idx = $r as usize;
-                debug_assert!(idx < func.num_scalars as usize);
-                // SAFETY: `idx < func.num_scalars` is verified by `Module::validate` and capacity by `ensure_capacity`.
-                unsafe { *s_ptr.add(idx) }
+                #[cfg(feature = "checked-vm")]
+                {
+                    assert!(idx < func.num_scalars as usize);
+                    self.scalars[s_base + idx]
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    debug_assert!(idx < func.num_scalars as usize);
+                    // SAFETY: `idx < func.num_scalars` is verified by `Module::validate` and capacity by `ensure_capacity`.
+                    unsafe { *s_ptr.add(idx) }
+                }
             }};
         }
         macro_rules! s_set {
             ($r:expr, $val:expr) => {{
                 let idx = $r as usize;
-                debug_assert!(idx < func.num_scalars as usize);
                 let val = $val;
-                // SAFETY: `idx < func.num_scalars` is verified by `Module::validate` and capacity by `ensure_capacity`.
-                unsafe { *s_ptr.add(idx) = val };
+                #[cfg(feature = "checked-vm")]
+                {
+                    assert!(idx < func.num_scalars as usize);
+                    self.scalars[s_base + idx] = val;
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    debug_assert!(idx < func.num_scalars as usize);
+                    // SAFETY: `idx < func.num_scalars` is verified by `Module::validate` and capacity by `ensure_capacity`.
+                    unsafe { *s_ptr.add(idx) = val };
+                }
             }};
         }
         macro_rules! o_ref {
             ($r:expr) => {{
                 let idx = $r as usize;
-                debug_assert!(idx < func.num_objs as usize);
-                // SAFETY: `idx < func.num_objs` is verified by `Module::validate` and capacity by `ensure_capacity`.
-                unsafe { &*o_ptr.add(idx) }
+                #[cfg(feature = "checked-vm")]
+                {
+                    assert!(idx < func.num_objs as usize);
+                    &self.objs[o_base + idx]
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    debug_assert!(idx < func.num_objs as usize);
+                    // SAFETY: `idx < func.num_objs` is verified by `Module::validate` and capacity by `ensure_capacity`.
+                    unsafe { &*o_ptr.add(idx) }
+                }
             }};
         }
         macro_rules! o_mut {
             ($r:expr) => {{
                 let idx = $r as usize;
-                debug_assert!(idx < func.num_objs as usize);
-                // SAFETY: `idx < func.num_objs` is verified by `Module::validate` and capacity by `ensure_capacity`.
-                unsafe { &mut *o_ptr.add(idx) }
+                #[cfg(feature = "checked-vm")]
+                {
+                    assert!(idx < func.num_objs as usize);
+                    &mut self.objs[o_base + idx]
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    debug_assert!(idx < func.num_objs as usize);
+                    // SAFETY: `idx < func.num_objs` is verified by `Module::validate` and capacity by `ensure_capacity`.
+                    unsafe { &mut *o_ptr.add(idx) }
+                }
             }};
         }
         macro_rules! switch_jump {
             ($slot:expr, $count:expr) => {{
                 let slot = $slot;
                 let offset = if slot < u64::from($count) { slot as usize + 1 } else { 0 };
-                // SAFETY: `Module::validate` verifies every switch entry is an in-bounds `Op::Jump`.
-                if let Op::Jump { target } = unsafe { *ops_ptr.add(ip + offset) } {
-                    ip = target as usize;
+                #[cfg(feature = "checked-vm")]
+                {
+                    if let Op::Jump { target } = func.ops[ip + offset] {
+                        ip = target as usize;
+                    }
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    // SAFETY: `Module::validate` verifies every switch entry is an in-bounds `Op::Jump`.
+                    if let Op::Jump { target } = unsafe { *ops_ptr.add(ip + offset) } {
+                        ip = target as usize;
+                    }
                 }
             }};
         }
         macro_rules! sync_frame_ptrs {
-            () => {
-                // SAFETY: Frame pointers are recomputed from live `Vec` allocations sized for the current frame.
-                s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
-                // SAFETY: Object frame pointer is recomputed from live `self.objs` allocation sized for the current frame.
-                o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
-                s_cap = self.scalars.len();
-                o_cap = self.objs.len();
-            };
+            () => {{
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    // SAFETY: Frame pointers are recomputed from live `Vec` allocations sized for the current frame.
+                    s_ptr = unsafe { self.scalars.as_mut_ptr().add(s_base) };
+                    // SAFETY: Object frame pointer is recomputed from live `self.objs` allocation sized for the current frame.
+                    o_ptr = unsafe { self.objs.as_mut_ptr().add(o_base) };
+                    s_cap = self.scalars.len();
+                    o_cap = self.objs.len();
+                }
+            }};
+        }
+        macro_rules! sync_func_ptr {
+            () => {{
+                #[cfg(feature = "checked-vm")]
+                {
+                    func = &module.functions[func_id as usize];
+                }
+                #[cfg(not(feature = "checked-vm"))]
+                {
+                    // SAFETY: `func_id` came from a validated `module.functions` entry or call hook.
+                    func = unsafe { module.functions.get_unchecked(func_id as usize) };
+                    ops_ptr = func.ops.as_ptr();
+                }
+            }};
         }
         macro_rules! return_scalar_val {
             ($val:expr) => {{
@@ -127,15 +199,17 @@ impl Vm {
                 cur_closure_slot = frame.unpack_closure_slot();
                 let caller_s_base = frame.s_base as usize;
                 if frame.func_id == func_id && func.num_objs == 0 {
+                    #[cfg(not(feature = "checked-vm"))]
                     let delta_s = s_base - caller_s_base;
                     s_base = caller_s_base;
-                    // SAFETY: Caller frame lies inside the same live `scalars` allocation.
-                    s_ptr = unsafe { s_ptr.sub(delta_s) };
+                    #[cfg(not(feature = "checked-vm"))]
+                    {
+                        // SAFETY: Caller frame lies inside the same live `scalars` allocation.
+                        s_ptr = unsafe { s_ptr.sub(delta_s) };
+                    }
                 } else {
                     func_id = frame.func_id;
-                    // SAFETY: `frame.func_id` came from a validated `module.functions` entry.
-                    func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                    ops_ptr = func.ops.as_ptr();
+                    sync_func_ptr!();
                     s_base = caller_s_base;
                     o_base = frame.o_base as usize;
                     sync_frame_ptrs!();
@@ -150,9 +224,7 @@ impl Vm {
                     return Ok(ExecResult::Obj(val));
                 };
                 func_id = frame.func_id;
-                // SAFETY: `frame.func_id` came from a validated `module.functions` entry.
-                func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                ops_ptr = func.ops.as_ptr();
+                sync_func_ptr!();
                 ip = frame.return_ip as usize;
                 s_base = frame.s_base as usize;
                 o_base = frame.o_base as usize;
@@ -164,19 +236,39 @@ impl Vm {
 
         loop {
             debug_assert!(ip < func.ops.len());
+            #[cfg(feature = "checked-vm")]
+            let op = func.ops[ip];
+            #[cfg(not(feature = "checked-vm"))]
             // SAFETY: `Module::validate` guarantees `ip` and jump targets remain inside `func.ops`.
             let op = unsafe { *ops_ptr.add(ip) };
             ip += 1;
+            if (self.exec_hooks & (4 | 8)) != 0 {
+                self.exec_dispatch_hook(&op)?;
+            }
 
             match op {
                 Op::LoadImmInt { dst, imm } => s_set!(dst, (imm as i64) as u64),
                 Op::LoadConstInt { dst, idx } => {
-                    // SAFETY: `idx` is bounds-checked against `module.int_consts` by `Module::validate`.
-                    s_set!(dst, unsafe { *int_consts.add(idx as usize) } as u64);
+                    #[cfg(feature = "checked-vm")]
+                    {
+                        s_set!(dst, module.int_consts[idx as usize] as u64);
+                    }
+                    #[cfg(not(feature = "checked-vm"))]
+                    {
+                        // SAFETY: `idx` is bounds-checked against `module.int_consts` by `Module::validate`.
+                        s_set!(dst, unsafe { *int_consts.add(idx as usize) } as u64);
+                    }
                 }
                 Op::LoadConstFloat { dst, idx } => {
-                    // SAFETY: `idx` is bounds-checked against `module.float_consts` by `Module::validate`.
-                    s_set!(dst, unsafe { *float_consts.add(idx as usize) }.to_bits());
+                    #[cfg(feature = "checked-vm")]
+                    {
+                        s_set!(dst, module.float_consts[idx as usize].to_bits());
+                    }
+                    #[cfg(not(feature = "checked-vm"))]
+                    {
+                        // SAFETY: `idx` is bounds-checked against `module.float_consts` by `Module::validate`.
+                        s_set!(dst, unsafe { *float_consts.add(idx as usize) }.to_bits());
+                    }
                 }
                 Op::LoadBool { dst, val } => s_set!(dst, val as u64),
                 Op::MoveScalar { dst, src } => s_set!(dst, s_get!(src)),
@@ -239,6 +331,9 @@ impl Vm {
                     s_set!(dst, res as u64);
                 }
                 Op::ModIntConst { dst, a, divisor, magic_idx, shift } => {
+                    #[cfg(feature = "checked-vm")]
+                    let magic = module.int_consts[usize::from(magic_idx)];
+                    #[cfg(not(feature = "checked-vm"))]
                     // SAFETY: Module validation checks the reciprocal and its constant index.
                     let magic = unsafe { *int_consts.add(usize::from(magic_idx)) };
                     let rem = crate::vm::opcode::remainder_by_constant(s_get!(a) as i64, divisor, magic, shift);
@@ -550,15 +645,22 @@ impl Vm {
                     cur_closure_slot = usize::MAX;
                     let s_needed = s_base + usize::from(func.num_scalars);
                     let o_needed = o_base + usize::from(func.num_objs);
-                    if s_needed <= s_cap && o_needed <= o_cap {
-                        // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
-                        unsafe {
-                            s_ptr = s_ptr.add(usize::from(arg_s));
-                            o_ptr = o_ptr.add(usize::from(arg_o));
-                        }
-                    } else {
+                    #[cfg(feature = "checked-vm")]
+                    {
                         self.ensure_capacity(s_needed, o_needed);
-                        sync_frame_ptrs!();
+                    }
+                    #[cfg(not(feature = "checked-vm"))]
+                    {
+                        if s_needed <= s_cap && o_needed <= o_cap {
+                            // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
+                            unsafe {
+                                s_ptr = s_ptr.add(usize::from(arg_s));
+                                o_ptr = o_ptr.add(usize::from(arg_o));
+                            }
+                        } else {
+                            self.ensure_capacity(s_needed, o_needed);
+                            sync_frame_ptrs!();
+                        }
                     }
                 }
                 Op::CallDirect {
@@ -585,9 +687,7 @@ impl Vm {
                         )?
                     {
                         func_id = nf;
-                        // SAFETY: `exec_call_direct_hooks` validates `nf < module.functions.len()`.
-                        func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                        ops_ptr = func.ops.as_ptr();
+                        sync_func_ptr!();
                         ip = 0;
                         s_base = nsb;
                         o_base = nob;
@@ -605,24 +705,29 @@ impl Vm {
                             prev_closure_slot: CallFrame::pack_closure_slot(cur_closure_slot),
                         })?;
                         func_id = callee_id as u32;
-                        // SAFETY: `callee_id` is bounds-checked against `module.functions` by `Module::validate`.
-                        func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                        ops_ptr = func.ops.as_ptr();
+                        sync_func_ptr!();
                         ip = 0;
                         s_base += arg_base_s as usize;
                         o_base += arg_base_o as usize;
                         cur_closure_slot = usize::MAX;
                         let s_needed = s_base + func.num_scalars as usize;
                         let o_needed = o_base + func.num_objs as usize;
-                        if s_needed <= s_cap && o_needed <= o_cap {
-                            // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
-                            unsafe {
-                                s_ptr = s_ptr.add(arg_base_s as usize);
-                                o_ptr = o_ptr.add(arg_base_o as usize);
-                            }
-                        } else {
+                        #[cfg(feature = "checked-vm")]
+                        {
                             self.ensure_capacity(s_needed, o_needed);
-                            sync_frame_ptrs!();
+                        }
+                        #[cfg(not(feature = "checked-vm"))]
+                        {
+                            if s_needed <= s_cap && o_needed <= o_cap {
+                                // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
+                                unsafe {
+                                    s_ptr = s_ptr.add(arg_base_s as usize);
+                                    o_ptr = o_ptr.add(arg_base_o as usize);
+                                }
+                            } else {
+                                self.ensure_capacity(s_needed, o_needed);
+                                sync_frame_ptrs!();
+                            }
                         }
                     }
                 }
@@ -647,9 +752,7 @@ impl Vm {
                         ret_reg,
                     )?;
                     func_id = nf;
-                    // SAFETY: `exec_call_callable` validates `nf < module.functions.len()`.
-                    func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                    ops_ptr = func.ops.as_ptr();
+                    sync_func_ptr!();
                     ip = 0;
                     s_base = nsb;
                     o_base = nob;
@@ -708,9 +811,7 @@ impl Vm {
                         return Ok(ExecResult::Void);
                     };
                     func_id = frame.func_id;
-                    // SAFETY: `frame.func_id` came from a validated `module.functions` entry.
-                    func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                    ops_ptr = func.ops.as_ptr();
+                    sync_func_ptr!();
                     ip = frame.return_ip as usize;
                     s_base = frame.s_base as usize;
                     o_base = frame.o_base as usize;
@@ -815,8 +916,12 @@ impl Vm {
                     match o_ref!(list_obj) {
                         Obj::List(ListStorage::Int(arc)) => {
                             if idx < arc.len() {
+                                #[cfg(feature = "checked-vm")]
+                                let elem = arc[idx] as u64;
+                                #[cfg(not(feature = "checked-vm"))]
                                 // SAFETY: `idx < arc.len()` was just checked.
-                                s_set!(elem_s, unsafe { *arc.get_unchecked(idx) } as u64);
+                                let elem = unsafe { *arc.get_unchecked(idx) } as u64;
+                                s_set!(elem_s, elem);
                                 s_set!(idx_s, (idx + 1) as u64);
                             } else {
                                 ip = exit_target as usize;
@@ -855,8 +960,12 @@ impl Vm {
                     match o_ref!(list_obj) {
                         Obj::List(ListStorage::Int(arc)) => {
                             if idx < arc.len() {
+                                #[cfg(feature = "checked-vm")]
+                                let elem = arc[idx] as u64;
+                                #[cfg(not(feature = "checked-vm"))]
                                 // SAFETY: `idx < arc.len()` was just checked.
-                                s_set!(elem_s, unsafe { *arc.get_unchecked(idx) } as u64);
+                                let elem = unsafe { *arc.get_unchecked(idx) } as u64;
+                                s_set!(elem_s, elem);
                                 s_set!(idx_s, (idx + 1) as u64);
                                 ip = target as usize;
                             }
@@ -880,11 +989,33 @@ impl Vm {
                 }
                 Op::NewRecord { dst_obj, desc_idx } => {
                     let desc = &module.records[desc_idx as usize];
+                    #[cfg(feature = "checked-vm")]
+                    build_record_into_reg_checked(
+                        &self.scalars,
+                        &mut self.objs,
+                        s_base,
+                        o_base,
+                        desc,
+                        dst_obj,
+                        false,
+                    );
+                    #[cfg(not(feature = "checked-vm"))]
                     // SAFETY: `Module::validate` verifies `desc` register indices fit within the frame window.
                     unsafe { build_record_into_reg(desc, s_ptr, o_ptr, dst_obj, false) };
                 }
                 Op::NewRecordMove { dst_obj, desc_idx } => {
                     let desc = &module.records[desc_idx as usize];
+                    #[cfg(feature = "checked-vm")]
+                    build_record_into_reg_checked(
+                        &self.scalars,
+                        &mut self.objs,
+                        s_base,
+                        o_base,
+                        desc,
+                        dst_obj,
+                        true,
+                    );
+                    #[cfg(not(feature = "checked-vm"))]
                     // SAFETY: `Module::validate` verifies `desc` register indices fit within the frame window.
                     unsafe { build_record_into_reg(desc, s_ptr, o_ptr, dst_obj, true) };
                 }
