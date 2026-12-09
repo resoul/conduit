@@ -37,7 +37,7 @@ Conduit is designed with explicit control flow, strict types, and composable sta
 | `cdt.metrics` | Prometheus text-exposition metrics registry (counters, gauges, labeled series, histograms) | [cdt.metrics](docs/src/library/metrics.md) |
 | `cdt.regex` | Linear-time Thompson NFA / PikeVM regular expression matching and replacement | [cdt.regex](docs/src/library/regex.md) |
 | `cdt.http` | HTTP/1.1 client with built-in TLS and a reusable `http.Client` connection pool, declarative routing, typed JSON validation, SSE/chunked streaming (`http.sse`, `http.stream`), `on start`/`on stop` lifecycle hooks, and `SIGINT`/`SIGTERM` graceful shutdown | [cdt.http](docs/src/library/http.md) |
-| `cdt.ws` | Zero-dependency RFC 6455 WebSockets (`ws "/path" => handler` server upgrades on the HTTP reactor + `ws://`/`wss://` `ws.connect` client) | [cdt.ws](docs/src/library/ws.md) |
+| `cdt.ws` | Zero-dependency RFC 6455 WebSockets (`ws "/path" => handler`, `ws.connect`, plus typed JSON `send_json` / `recv_json<T>` with `@validation.*`) | [cdt.ws](docs/src/library/ws.md) |
 | `cdt.db` | Zero-dependency PostgreSQL and MySQL wire-protocol drivers (`connect`, `exec`, `query<T>`, `query_one<T>`, `@db.*` models with `find_by`/`update`/`count`, transactions) and declarative `migration`s | [cdt.db](docs/src/library/db.md) |
 | `cdt.cron` | Zero-dependency declarative `schedule` blocks, 5-field UTC cron & interval scheduler (`cron.run<T>`, `cron.start<T>`) | [cdt.cron](docs/src/library/cron.md) |
 | `cdt.jwt` | Pure-Rust HS256 & HS512 JWT signing, constant-time verification (`jwt.sign`, `jwt.verify<T>`), and `exp`/`nbf`/`iat` validation | [cdt.jwt](docs/src/library/jwt.md) |

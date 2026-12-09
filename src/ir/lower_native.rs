@@ -2429,7 +2429,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.ws"
         {
-            return self.lower_ws_method(&tid.name, target, method, args);
+            return self.lower_ws_method(&tid.name, target, method, type_args, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.time"
@@ -4476,22 +4476,24 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         type_name: &str,
         target: &Expr,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Expr],
     ) -> Result<u16, String> {
         use crate::native::ws::{
-            WS_CLOSE, WS_PATH, WS_PING, WS_PROTOCOL, WS_RECV, WS_RECV_TIMEOUT, WS_SEND_BYTES,
-            WS_SEND_TEXT, WS_SET_LIMITS,
+            WS_CLOSE, WS_PATH, WS_PING, WS_PROTOCOL, WS_RECV, WS_RECV_JSON,
+            WS_RECV_JSON_TIMEOUT, WS_RECV_TIMEOUT, WS_SEND_BYTES, WS_SEND_JSON, WS_SEND_TEXT,
+            WS_SET_LIMITS,
         };
         if type_name != "WsConn" {
             return Err(format!("Unsupported cdt.ws method '{}.{}()'", type_name, method));
         }
         let conn_o = self.lower_obj(target)?;
         match method {
-            "send_text" | "send_bytes" => {
-                let aux = if method == "send_text" {
-                    WS_SEND_TEXT
-                } else {
-                    WS_SEND_BYTES
+            "send_text" | "send_bytes" | "send_json" => {
+                let aux = match method {
+                    "send_text" => WS_SEND_TEXT,
+                    "send_bytes" => WS_SEND_BYTES,
+                    _ => WS_SEND_JSON,
                 };
                 let arg_o = self.lower_obj(&args[0])?;
                 let dst_o = self.alloc_temp_o();
@@ -4501,6 +4503,59 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     a: dst_o,
                     b: conn_o,
                     c: arg_o,
+                });
+                Ok(dst_o)
+            }
+            "recv_json" => {
+                let target_ty = self.mc.resolve_type(&type_args[0])?;
+                let json_ty = crate::frontend::check_native::type_to_json_type(
+                    &target_ty,
+                    self.mc.checked,
+                )
+                .ok_or_else(|| {
+                    format!("Type '{}' is not JSON-decodable", target_ty)
+                })?;
+                let plan_idx = self.mc.add_json_decode_plan(&json_ty)?;
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_RECV_JSON,
+                    a: dst_o,
+                    b: conn_o,
+                    c: plan_idx,
+                });
+                Ok(dst_o)
+            }
+            "recv_json_timeout" => {
+                let target_ty = self.mc.resolve_type(&type_args[0])?;
+                let json_ty = crate::frontend::check_native::type_to_json_type(
+                    &target_ty,
+                    self.mc.checked,
+                )
+                .ok_or_else(|| {
+                    format!("Type '{}' is not JSON-decodable", target_ty)
+                })?;
+                let plan_idx = self.mc.add_json_decode_plan(&json_ty)?;
+                let ms_s = self.lower_scalar(&args[0])?;
+                let plan_s = self.alloc_temp_s();
+                self.load_int_into(plan_s, i64::from(plan_idx))?;
+                let desc_idx = self.mc.intern_record_desc(RecordDesc {
+                    schema_id: SCHEMA_WS_CONN,
+                    scalar_regs: Box::new([ms_s, plan_s]),
+                    obj_regs: Box::new([]),
+                })?;
+                let packed = self.alloc_temp_o();
+                self.ops.push(Op::NewRecord {
+                    dst_obj: packed,
+                    desc_idx,
+                });
+                let dst_o = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_WS_OP,
+                    aux: WS_RECV_JSON_TIMEOUT,
+                    a: dst_o,
+                    b: conn_o,
+                    c: packed,
                 });
                 Ok(dst_o)
             }

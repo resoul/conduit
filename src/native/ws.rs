@@ -34,6 +34,9 @@ pub const WS_PROTOCOL: u8 = 9;
 pub const WS_SET_LIMITS: u8 = 10;
 pub const WS_MSG_IS_TEXT: u8 = 11;
 pub const WS_MSG_IS_BINARY: u8 = 12;
+pub const WS_SEND_JSON: u8 = 13;
+pub const WS_RECV_JSON: u8 = 14;
+pub const WS_RECV_JSON_TIMEOUT: u8 = 15;
 
 pub const OP_CONT: u8 = 0x0;
 pub const OP_TEXT: u8 = 0x1;

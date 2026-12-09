@@ -470,6 +470,13 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                if name == "Nil"
+                    && !self.check(&TokenKind::Dot)
+                    && !self.check(&TokenKind::Lt)
+                    && !self.check(&TokenKind::LParen)
+                {
+                    return Ok(Pattern::new(PatternKind::Nil, tok.span));
+                }
                 let mut full_name = name;
                 while self.match_token(&TokenKind::Dot) {
                     full_name.push('.');

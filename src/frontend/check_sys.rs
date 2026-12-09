@@ -3509,11 +3509,94 @@ impl<'a> Checker<'a> {
         &mut self,
         type_name: &str,
         method: &str,
+        type_args: &[TypeExpr],
         args: &mut [Expr],
     ) -> Result<Type, String> {
         let ws_err = Type::Custom(TypeId::native("cdt.ws", "WsError"));
         let ws_msg = Type::Custom(TypeId::native("cdt.ws", "WsMessage"));
+        if !matches!(
+            (type_name, method),
+            ("WsConn", "send_json" | "recv_json" | "recv_json_timeout")
+        ) && !type_args.is_empty()
+        {
+            return Err(format!(
+                "Method '.{}()' does not accept type arguments",
+                method
+            ));
+        }
         match (type_name, method) {
+            ("WsConn", "send_json") => {
+                if type_args.len() > 1 || args.len() != 1 {
+                    return Err(
+                        "WsConn.send_json<T>(val: T) expects optional 1 type argument and 1 value argument"
+                            .to_string(),
+                    );
+                }
+                if type_args.len() == 1 {
+                    let expected = self.checked.resolve_type_mut(&type_args[0])?;
+                    self.check_expr(&mut args[0], Some(&expected))?;
+                    if !args[0].ty.is_assignable_to(&expected) {
+                        return Err(format!(
+                            "WsConn.send_json expects {}, got {}",
+                            expected, args[0].ty
+                        ));
+                    }
+                } else {
+                    self.check_expr(&mut args[0], None)?;
+                }
+                if crate::frontend::check_native::type_to_json_type(&args[0].ty, self.checked)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "WsConn.send_json: value type {} is not JSON-serializable",
+                        args[0].ty
+                    ));
+                }
+                Ok(Type::union(vec![Type::Void, ws_err]))
+            }
+            ("WsConn", "recv_json") => {
+                if type_args.len() != 1 || !args.is_empty() {
+                    return Err(
+                        "WsConn.recv_json<T>() expects 1 type argument and 0 arguments"
+                            .to_string(),
+                    );
+                }
+                let target_ty = self.checked.resolve_type_mut(&type_args[0])?;
+                if crate::frontend::check_native::type_to_json_type(&target_ty, self.checked)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "WsConn.recv_json: target type {} cannot be decoded from JSON",
+                        target_ty
+                    ));
+                }
+                Ok(Type::union(vec![target_ty, Type::Nil, ws_err]))
+            }
+            ("WsConn", "recv_json_timeout") => {
+                if type_args.len() != 1 || args.len() != 1 {
+                    return Err(
+                        "WsConn.recv_json_timeout<T>(timeout_ms: Int) expects 1 type argument and 1 Int argument"
+                            .to_string(),
+                    );
+                }
+                let target_ty = self.checked.resolve_type_mut(&type_args[0])?;
+                if crate::frontend::check_native::type_to_json_type(&target_ty, self.checked)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "WsConn.recv_json_timeout: target type {} cannot be decoded from JSON",
+                        target_ty
+                    ));
+                }
+                self.check_expr(&mut args[0], Some(&Type::Int))?;
+                if args[0].ty != Type::Int {
+                    return Err(format!(
+                        "WsConn.recv_json_timeout expects Int, got {}",
+                        args[0].ty
+                    ));
+                }
+                Ok(Type::union(vec![target_ty, Type::Nil, ws_err]))
+            }
             ("WsConn", "send_text") => {
                 if args.len() != 1 {
                     return Err("WsConn.send_text(text: String) expects 1 String argument".to_string());

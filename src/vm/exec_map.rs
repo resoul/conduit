@@ -407,7 +407,7 @@ impl Vm {
                 self.exec_metrics_op(o_base, aux, a, b, c)?;
             }
             EXT_WS_OP => {
-                self.exec_ws_op(s_base, o_base, aux, a, b, c)?;
+                self.exec_ws_op(module, s_base, o_base, s_top, o_top, aux, a, b, c)?;
             }
             EXT_TOPIC_OP => {
                 self.exec_topic_op(module, s_base, o_base, aux, a, b, c)?;

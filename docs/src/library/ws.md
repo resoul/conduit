@@ -37,7 +37,7 @@ router ChatApi {
 * `WsMessage { kind: String, text: String, data: Bytes }` (`kind` is `"text"` or `"binary"`).
   * `.is_text() -> Bool`
   * `.is_binary() -> Bool`
-* `WsError { kind: String, message: String }` — Error kinds include `"invalid_url"`, `"blocked_addr"`, `"dns_error"`, `"connect_error"`, `"tls_error"`, `"handshake_error"`, `"protocol_error"`, `"io_error"`, `"closed"`, `"crypto_error"`.
+* `WsError { kind: String, message: String }` — Error kinds include `"invalid_url"`, `"blocked_addr"`, `"dns_error"`, `"connect_error"`, `"tls_error"`, `"handshake_error"`, `"protocol_error"`, `"io_error"`, `"closed"`, `"crypto_error"`, `"encode_error"`, `"decode_error"`, `"validation_failed"`.
 
 ## Module Functions
 
@@ -51,8 +51,11 @@ router ChatApi {
 | :--- | :--- | :--- |
 | `send_text` | `conn.send_text(text: String) -> Void \| WsError` | Sends a UTF-8 text frame (automatically client-masked on `ws.connect` connections). |
 | `send_bytes` | `conn.send_bytes(data: Bytes) -> Void \| WsError` | Sends a binary frame. |
+| `send_json` | `conn.send_json<T>(val: T) -> Void \| WsError` | Serializes `val` (structs, data `enum`s, maps, lists, scalars) with `json.encode` semantics and sends a UTF-8 text frame (`WsError { kind: "encode_error" }` on failure). |
 | `recv` | `conn.recv() -> WsMessage \| Nil \| WsError` | Blocks until the next message (`WsMessage`), clean EOF (`Nil`), or protocol/I/O error (`WsError`). Control Ping/Pong and Close handshakes are handled transparently. |
 | `recv_timeout` | `conn.recv_timeout(timeout_ms: Int) -> WsMessage \| Nil \| WsError` | Same as `recv()`, returning `Nil` when no frame arrives within `timeout_ms`. |
+| `recv_json` | `conn.recv_json<T>() -> T \| Nil \| WsError` | Receives the next text frame, decodes it as `T`, and runs `@validation.*` checks without closing the socket on `"decode_error"`, `"validation_failed"`, or binary `"protocol_error"`. |
+| `recv_json_timeout` | `conn.recv_json_timeout<T>(timeout_ms: Int) -> T \| Nil \| WsError` | Timed variant of `recv_json<T>()`, returning `Nil` on timeout or clean EOF. |
 | `ping` | `conn.ping(payload?: Bytes) -> Void \| WsError` | Sends a Ping control frame (up to 125 payload bytes). |
 | `close` | `conn.close(code?: Int, reason?: String) -> Void \| WsError` | Initiates an RFC 6455 Close handshake (defaults to code `1000`, UTF-8 reason <= 123 bytes). |
 | `is_closed` | `conn.is_closed() -> Bool` | Returns `true` once the connection or peer has closed. |
@@ -72,3 +75,45 @@ router ChatApi {
 * **Structured cancellation (`CancelToken`):** Each upgraded server WebSocket session runs under a per-connection `CancelToken` (linked as a child of the router/app server token), automatically inherited by child `spawn` tasks. Calling `conn.close()`, peer disconnection, or server shutdown (`r.stop()`, `app.stop()`, `SIGINT`/`SIGTERM`) immediately cancels that subtree and wakes any blocked `time.sleep(...)` inside the connection handler or its `spawn` background tasks.
 * **Pub/Sub fan-out (`cdt.topic`):** Use `topic.open<T>(name).join(conn)` (see [`cdt.topic`](topic.md)) to broadcast messages directly to server `WsConn` outbound queues without spawning per-connection forwarder threads.
 * **Client `ws://` / `wss://` & Sandbox:** `ws.connect` enforces `--allow-net` / `Permissions::check_net`, verifies certificates with `VerifyFull` on `wss://` (CRL and OCSP revocation checks are out of scope), and supports optional `deny_private = true` SSRF filtering across resolved IPs.
+
+## Typed JSON & Validation (`send_json` / `recv_json`)
+
+Combine data `enum`s and `@validation.*` rules directly over WebSockets without closing the socket on malformed client payloads:
+
+```conduit
+import * as ws from "cdt.ws"
+import * as validation from "cdt.validation"
+
+enum ClientMsg {
+    Say(text: String @validation.not_empty @validation.max_len(200)),
+    Ping,
+}
+
+enum ServerMsg {
+    Reply(text: String),
+    Pong,
+    Error(kind: String, message: String),
+}
+
+func handle_rpc(conn: ws.WsConn) -> Void {
+    while true {
+        switch conn.recv_json<ClientMsg>() {
+            case ClientMsg(msg):
+                switch msg {
+                    case ClientMsg.Say(txt):
+                        _s := conn.send_json(ServerMsg.Reply(text: txt))
+                    case ClientMsg.Ping:
+                        _s := conn.send_json(ServerMsg.Pong)
+                }
+            case Nil:
+                return
+            case ws.WsError(e):
+                if e.kind == "decode_error" || e.kind == "validation_failed" || e.kind == "protocol_error" {
+                    _s := conn.send_json(ServerMsg.Error(kind: e.kind, message: e.message))
+                } else {
+                    return
+                }
+        }
+    }
+}
+```

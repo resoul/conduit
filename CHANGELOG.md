@@ -7,6 +7,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-09
+
+### Added
+
+* **Typed WebSocket JSON & Validation (`WsConn.send_json` / `recv_json` / `recv_json_timeout`)**:
+  * Added `conn.send_json<T>(val: T) -> Void | ws.WsError`, `conn.recv_json<T>() -> T | Nil | ws.WsError`, and `conn.recv_json_timeout<T>(timeout_ms: Int) -> T | Nil | ws.WsError` (`WS_SEND_JSON = 13`, `WS_RECV_JSON = 14`, `WS_RECV_JSON_TIMEOUT = 15` in `src/native/ws.rs`, `src/frontend/check_sys.rs`, `src/ir/lower_native.rs`, `src/ir/mod.rs`, `src/vm/exec_ws.rs`).
+  * Supports structs, tagged-union data `enum`s, maps, lists, and scalars with full `.cdtb` bundle persistence of `JsonDecodePlan` and `@validation.*` `ValidationStructPlan`.
+  * Surfaces `"encode_error"`, `"decode_error"`, `"validation_failed"`, and binary `"protocol_error"` via `ws.WsError` without tearing down the WebSocket connection so handlers can reply with typed errors and continue serving.
+* **`examples/realtime_chat/` Overhaul**:
+  * Rebuilt `examples/realtime_chat/main.cdt` on the complete `0.4.1`–`0.4.5` real-time stack (`ClientMsg` / `ServerMsg` data `enum`s with `@validation.*`, `cdt.topic` room fan-out across WS `/ws/chat/:room`, SSE `/events/:room`, and `POST /rooms/:room/broadcast`, cancelable heartbeat `spawn`, `log.error`, map literals, and `switch` expressions).
+
+### Fixed
+
+* **Capitalized `case Nil:` Switch Pattern Parsing**: Updated `Parser::parse_pattern` (`src/frontend/parser_stmt.rs`) so standalone `case Nil:` parses as `PatternKind::Nil` (matching lowercase `case nil:`) instead of a catch-all variable binding that shadowed subsequent `Error` arms in `switch` statements.
+
+### Tests & Documentation
+
+* Added `frontend::tests_native::cdt_ws_typed_json_validation_and_bundle_e2e` and `vm::exec_http::tests::http_ws_typed_json_validation_and_error_recovery_loopback_e2e`.
+* Updated `docs/src/library/ws.md`, `docs/src/getting-started/installation.md`, `README.md`, `examples/realtime_chat/README.md`, `src/lsp_docs.rs`, `ROADMAP.md`, and bumped version to `0.4.5`.
+
 ## [0.4.4] - 2026-12-09
 
 ### Added

@@ -1513,7 +1513,7 @@ impl Module {
                                 _ => return Err(format!("Invalid metrics aux {}", aux)),
                             },
                             crate::vm::opcode::EXT_WS_OP => match aux {
-                                0..=2 | 5 | 6 => {
+                                0..=2 | 5 | 6 | 13 | 15 => {
                                     check_o(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;
@@ -1535,6 +1535,16 @@ impl Module {
                                     check_o(a, &ctx)?;
                                     check_s(b, &ctx)?;
                                     check_s(c, &ctx)?;
+                                }
+                                14 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    if (c as usize) >= self.json_plans.len() {
+                                        return Err(format!(
+                                            "{}: json plan index {} out of bounds",
+                                            ctx, c
+                                        ));
+                                    }
                                 }
                                 _ => return Err(format!("Invalid ws aux {}", aux)),
                             },

@@ -5551,3 +5551,100 @@ fn cdt_topic_pubsub_types_drop_errors_and_bundle_e2e() {
         export func bad(t: Topic) -> Void {}
     "#).is_err());
 }
+
+#[test]
+fn cdt_ws_typed_json_validation_and_bundle_e2e() {
+    let src = r#"
+        import * as ws from "cdt.ws"
+        import * as json from "cdt.json"
+        import * as validation from "cdt.validation"
+
+        enum ClientMsg {
+            Say(text: String @validation.not_empty @validation.max_len(16)),
+            Ping,
+        }
+
+        struct ServerNotice {
+            room: String
+            seq: Int
+        }
+
+        export func use_ws_json(conn: ws.WsConn) -> String | ws.WsError {
+            conn.send_json(ServerNotice(room: "general", seq: 1))?
+            conn.send_json<ClientMsg>(ClientMsg.Ping)?
+            switch conn.recv_json<ClientMsg>() {
+                case ClientMsg(msg):
+                    switch msg {
+                        case ClientMsg.Say(txt):
+                            return "say:{txt}"
+                        case ClientMsg.Ping:
+                            return "ping"
+                    }
+                case Nil:
+                    return "eof"
+                case ws.WsError(e):
+                    return "{e.kind}:{e.message}"
+            }
+        }
+
+        export func use_ws_json_timeout(conn: ws.WsConn) -> String | ws.WsError {
+            switch conn.recv_json_timeout<ServerNotice>(25) {
+                case ServerNotice(n):
+                    return "{n.room}:{n.seq}"
+                case Nil:
+                    return "timeout"
+                case ws.WsError(e):
+                    return e.kind
+            }
+        }
+
+        export func sanity_decode() -> String {
+            raw := json.encode(ClientMsg.Say(text: "ok"))
+            return switch raw {
+                case String(s): s
+                case json.EncodeError(e): e.message
+            }
+        }
+    "#;
+
+    let module = compile_source(src).expect("compile typed ws json");
+    let fid = module.func_id("sanity_decode").unwrap();
+    let bundled = crate::ir::bundle::encode_bundle(&module, fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode typed ws json bundle");
+    let (decoded, dfid, _) =
+        crate::ir::bundle::decode_bundle(&bundled).expect("decode typed ws json bundle");
+    decoded.validate().unwrap();
+    assert!(!decoded.json_plans.is_empty());
+    assert!(!decoded.validation_plans.is_empty());
+    let out = Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap();
+    assert!(out.format_obj().contains("\"type\":\"Say\""));
+
+    // Negative type checks
+    assert!(compile_source(r#"
+        import * as ws from "cdt.ws"
+        export func bad(c: ws.WsConn) -> Void {
+            _r := c.recv_json()
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as ws from "cdt.ws"
+        export func bad(c: ws.WsConn) -> Void {
+            _r := c.send_json(c)
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as ws from "cdt.ws"
+        export func bad(c: ws.WsConn) -> Void {
+            _r := c.recv_json<ws.WsConn>()
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as ws from "cdt.ws"
+        export func bad(c: ws.WsConn) -> Void {
+            _r := c.recv_json_timeout<String>("nope")
+        }
+    "#).is_err());
+}

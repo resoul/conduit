@@ -7239,4 +7239,169 @@ mod tests {
         let _ = crate::native::topic::drop_topic("e2e_ws_broadcast_044");
         let _ = crate::native::topic::drop_topic("e2e_sse_broadcast_044");
     }
+
+    #[test]
+    fn http_ws_typed_json_validation_and_error_recovery_loopback_e2e() {
+        let src = r#"
+            import * as http from "cdt.http"
+            import * as ws from "cdt.ws"
+            import * as validation from "cdt.validation"
+
+            enum ClientMsg {
+                Say(text: String @validation.not_empty @validation.max_len(16)),
+                Ping,
+            }
+
+            enum ServerMsg {
+                Reply(text: String),
+                Pong,
+                Err(kind: String, message: String),
+            }
+
+            export func setup() -> http.Router {
+                r := http.router()
+                r.workers(2)
+
+                r.ws("/rpc", func(conn: ws.WsConn) -> Void {
+                    while true {
+                        switch conn.recv_json<ClientMsg>() {
+                            case ClientMsg(msg):
+                                switch msg {
+                                    case ClientMsg.Say(txt):
+                                        _s := conn.send_json(ServerMsg.Reply(text: "echo:{txt}"))
+                                    case ClientMsg.Ping:
+                                        _s := conn.send_json(ServerMsg.Pong)
+                                }
+                            case Nil:
+                                return
+                            case ws.WsError(e):
+                                if e.kind == "decode_error" || e.kind == "validation_failed" || e.kind == "protocol_error" {
+                                    _s := conn.send_json(ServerMsg.Err(kind: e.kind, message: e.message))
+                                } else {
+                                    return
+                                }
+                        }
+                    }
+                })
+
+                return r
+            }
+
+            func describe_server(m: ServerMsg) -> String {
+                switch m {
+                    case ServerMsg.Reply(t):
+                        return "reply:{t}"
+                    case ServerMsg.Pong:
+                        return "pong"
+                    case ServerMsg.Err(k, _msg):
+                        return "err:{k}"
+                }
+            }
+
+            func recv_step(c: ws.WsConn) -> String {
+                switch c.recv_json_timeout<ServerMsg>(2000) {
+                    case ServerMsg(m):
+                        return describe_server(m)
+                    case Nil:
+                        return "timeout"
+                    case ws.WsError(e):
+                        return "ws_err:{e.kind}:{e.message}"
+                }
+            }
+
+            export func run_client(port: Int) -> String {
+                c := switch ws.connect("ws://127.0.0.1:{port}/rpc") {
+                    case ws.WsConn(conn): conn
+                    case ws.WsError(e): return "connect_err:{e.kind}:{e.message}"
+                }
+
+                _s1 := c.send_json(ClientMsg.Say(text: "hello"))
+                r1 := recv_step(c)
+
+                _s_ping := c.send_json(ClientMsg.Ping)
+                r_ping := recv_step(c)
+
+                // Invalid JSON must yield decode_error without tearing down the connection
+                _s2 := c.send_text("{not_valid_json")
+                r2 := recv_step(c)
+
+                // Validation failure (@validation.not_empty) must yield validation_failed without tearing down
+                _s3 := c.send_json(ClientMsg.Say(text: ""))
+                r3 := recv_step(c)
+
+                // Binary frame must yield protocol_error without tearing down
+                _s4 := c.send_bytes(Bytes("rawbin"))
+                r4 := recv_step(c)
+
+                // Idle timeout check
+                r_to := switch c.recv_json_timeout<ServerMsg>(25) {
+                    case ServerMsg(_): "unexpected_msg"
+                    case Nil: "idle_nil"
+                    case ws.WsError(e): "unexpected_err:{e.kind}"
+                }
+
+                // Connection remains healthy after all error cases
+                _s5 := c.send_json(ClientMsg.Say(text: "still-ok"))
+                r5 := recv_step(c)
+
+                _cl := c.close(1000, "bye")
+                return "{r1}|{r_ping}|{r2}|{r3}|{r4}|{r_to}|{r5}"
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile ws typed json e2e");
+        let setup_fid = module.func_id("setup").unwrap();
+        let client_fid = module.func_id("run_client").unwrap();
+
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let client_mod = Arc::clone(&shared_mod);
+        let srv_stop = Arc::clone(&stop_flag);
+        let tracker_wait = Arc::clone(&spawn_tracker);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let mut cli_vm = Vm::new();
+        let out = cli_vm
+            .call_obj(&client_mod, client_fid, &[addr.port() as u64], &[])
+            .unwrap();
+        assert_eq!(
+            out.format_obj(),
+            "reply:echo:hello|pong|err:decode_error|err:validation_failed|err:protocol_error|idle_nil|reply:echo:still-ok"
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
+        tracker_wait.wait_idle(Duration::from_secs(2));
+        assert_eq!(tracker_wait.active_count(), 0);
+    }
 }

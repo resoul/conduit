@@ -1154,10 +1154,7 @@ impl<'a> Checker<'a> {
                 self.check_metrics_method(&tid.name, method, args)
             }
             (ModuleId::Native(ref m), _, _) if m == "cdt.ws" => {
-                if !type_args.is_empty() {
-                    return Err(format!("Method '.{}()' does not accept type arguments", method));
-                }
-                self.check_ws_method(&tid.name, method, args)
+                self.check_ws_method(&tid.name, method, type_args, args)
             }
             (ModuleId::Native(ref m), "Timestamp", "unix_seconds" | "unix_milliseconds")
                 if m == "cdt.time" =>

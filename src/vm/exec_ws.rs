@@ -1,10 +1,14 @@
+use crate::ir::Module;
+use crate::native::json_decode::decode_json_with_plan;
+use crate::native::json_encode::encode_json_obj;
 use crate::native::ws::{
     WS_CLOSE, WS_CONNECT, WS_IS_CLOSED, WS_MSG_IS_BINARY, WS_MSG_IS_TEXT, WS_PATH, WS_PING,
-    WS_PROTOCOL, WS_RECV, WS_RECV_TIMEOUT, WS_SEND_BYTES, WS_SEND_TEXT, WS_SET_LIMITS,
-    WsConnState, get_ws_conn, msg_is_binary, msg_is_text, ws_connect_checked, ws_protocol_obj,
+    WS_PROTOCOL, WS_RECV, WS_RECV_JSON, WS_RECV_JSON_TIMEOUT, WS_RECV_TIMEOUT, WS_SEND_BYTES,
+    WS_SEND_JSON, WS_SEND_TEXT, WS_SET_LIMITS, WsConnState, get_ws_conn, make_ws_error,
+    msg_is_binary, msg_is_text, ws_connect_checked, ws_protocol_obj,
 };
 use crate::vm::exec_cold::err_msg;
-use crate::vm::value::{MapKey, MapVal, Obj, SCHEMA_WS_CONN};
+use crate::vm::value::{MapKey, MapVal, Obj, SCHEMA_WS_CONN, SCHEMA_WS_MESSAGE};
 use crate::vm::{RuntimeError, Vm};
 
 impl Vm {
@@ -19,11 +23,91 @@ impl Vm {
             .ok_or_else(|| err_msg(&format!("Invalid ws.WsConn handle in {}", ctx)))
     }
 
+    fn format_ws_validation_error(violations: &[Obj]) -> String {
+        let mut parts = Vec::with_capacity(violations.len());
+        for v in violations {
+            if let Obj::Record(rec) = v
+                && rec.obj_len >= 3
+            {
+                let path = rec.get_obj(0).format_obj();
+                let msg = rec.get_obj(2).format_obj();
+                if path.is_empty() {
+                    parts.push(msg);
+                } else {
+                    parts.push(format!("{}: {}", path, msg));
+                }
+            }
+        }
+        if parts.is_empty() {
+            format!("validation failed ({} issue(s))", violations.len())
+        } else {
+            parts.join("; ")
+        }
+    }
+
+    fn exec_ws_recv_json(
+        &mut self,
+        module: &Module,
+        s_top: usize,
+        o_top: usize,
+        conn: &WsConnState,
+        timeout_ms: Option<i64>,
+        plan_idx: usize,
+    ) -> Result<Obj, RuntimeError> {
+        let Some(plan) = module.json_plans.get(plan_idx) else {
+            return Err(err_msg(&format!(
+                "JSON decode plan {} out of bounds in WsConn.recv_json",
+                plan_idx
+            )));
+        };
+        let msg_obj = match conn.recv(timeout_ms) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Ok(Obj::Empty),
+            Err(e) => return Ok(e.into_obj()),
+        };
+        let Obj::Record(msg_rec) = &msg_obj else {
+            return Err(err_msg("Expected WsMessage in WsConn.recv_json"));
+        };
+        if msg_rec.schema_id != SCHEMA_WS_MESSAGE || msg_rec.obj_len < 2 {
+            return Err(err_msg("Expected WsMessage in WsConn.recv_json"));
+        }
+        let kind = match msg_rec.get_obj(0) {
+            Obj::Str(s) => s.as_str(),
+            _ => "",
+        };
+        if kind != "text" {
+            return Ok(make_ws_error(
+                "protocol_error",
+                "expected text WebSocket frame for JSON message",
+            ));
+        }
+        let text = match msg_rec.get_obj(1) {
+            Obj::Str(s) => s.as_str(),
+            _ => "",
+        };
+        let decoded = match decode_json_with_plan(text, plan) {
+            Ok(v) => v,
+            Err(e) => return Ok(make_ws_error("decode_error", e.to_string())),
+        };
+        let mut violations = Vec::new();
+        self.validate_dyn_val(module, s_top, o_top, &decoded, "", &mut violations, 0)?;
+        if !violations.is_empty() {
+            return Ok(make_ws_error(
+                "validation_failed",
+                Self::format_ws_validation_error(&violations),
+            ));
+        }
+        Ok(decoded)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exec_ws_op(
         &mut self,
+        module: &Module,
         s_base: usize,
         o_base: usize,
+        s_top: usize,
+        o_top: usize,
         aux: u8,
         a: u16,
         b: u16,
@@ -153,6 +237,51 @@ impl Vm {
                 let flag = msg_is_binary(&self.objs[o_base + b as usize])
                     .ok_or_else(|| err_msg("Expected ws.WsMessage in WsMessage.is_binary()"))?;
                 self.scalars[s_base + a as usize] = u64::from(flag);
+            }
+            WS_SEND_JSON => {
+                let conn =
+                    self.extract_ws_conn(&self.objs[o_base + b as usize], "WsConn.send_json()")?;
+                let val = &self.objs[o_base + c as usize];
+                self.objs[o_base + a as usize] = match encode_json_obj(val, &module.struct_schemas)
+                {
+                    Ok(json_text) => match conn.send_text(&json_text) {
+                        Ok(()) => Obj::Empty,
+                        Err(e) => e.into_obj(),
+                    },
+                    Err(e) => make_ws_error("encode_error", e.to_string()),
+                };
+            }
+            WS_RECV_JSON => {
+                let conn =
+                    self.extract_ws_conn(&self.objs[o_base + b as usize], "WsConn.recv_json()")?;
+                self.objs[o_base + a as usize] =
+                    self.exec_ws_recv_json(module, s_top, o_top, &conn, None, c as usize)?;
+            }
+            WS_RECV_JSON_TIMEOUT => {
+                let conn = self.extract_ws_conn(
+                    &self.objs[o_base + b as usize],
+                    "WsConn.recv_json_timeout()",
+                )?;
+                let Obj::Record(packed) = &self.objs[o_base + c as usize] else {
+                    return Err(err_msg(
+                        "Expected packed args in WsConn.recv_json_timeout()",
+                    ));
+                };
+                if packed.scalar_len < 2 {
+                    return Err(err_msg(
+                        "Expected packed args in WsConn.recv_json_timeout()",
+                    ));
+                }
+                let timeout_ms = packed.get_scalar(0) as i64;
+                let plan_idx = packed.get_scalar(1) as usize;
+                self.objs[o_base + a as usize] = self.exec_ws_recv_json(
+                    module,
+                    s_top,
+                    o_top,
+                    &conn,
+                    Some(timeout_ms),
+                    plan_idx,
+                )?;
             }
             _ => return Err(err_msg(&format!("Unknown cdt.ws sub-op {}", aux))),
         }

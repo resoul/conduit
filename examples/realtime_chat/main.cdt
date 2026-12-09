@@ -1,16 +1,45 @@
 import * as cache from "cdt.cache"
 import * as chan from "cdt.chan"
 import * as http from "cdt.http"
-import * as json from "cdt.json"
 import * as log from "cdt.log"
 import * as metrics from "cdt.metrics"
 import * as time from "cdt.time"
+import * as topic from "cdt.topic"
+import * as validation from "cdt.validation"
 import * as ws from "cdt.ws"
 
-struct ChatEvent {
+enum ClientMsg {
+    Say(text: String @validation.not_empty @validation.max_len(500)),
+    Rename(nick: String @validation.not_empty @validation.max_len(32)),
+    Ping,
+}
+
+enum ServerMsg {
+    Joined(room: String, nick: String, online: Int),
+    Message(room: String, sender: String, text: String),
+    Notice(room: String, text: String),
+    Pong,
+    Error(kind: String, message: String),
+}
+
+struct BroadcastBody {
+    text: String @validation.not_empty @validation.max_len(500)
+    sender: String @validation.not_empty = "system"
+}
+
+struct BroadcastAck {
     room: String
-    sender: String
-    text: String
+    ws_delivered: Int
+    sse_delivered: Int
+}
+
+func room_name(req: http.Request) -> String {
+    if r := req.param("room") {
+        if r.len() > 0 {
+            return r
+        }
+    }
+    return "general"
 }
 
 func health(_req: http.Request) -> http.Response {
@@ -18,16 +47,14 @@ func health(_req: http.Request) -> http.Response {
 }
 
 func index_page(_req: http.Request) -> http.Response {
-    html := "<!doctype html><html><body><h1>Conduit Realtime Chat</h1><p>WS: /ws/chat/general | SSE: /events | Stream: /export</p></body></html>"
+    html := "<!doctype html><html><body><h1>Conduit Realtime Chat</h1><p>WS: /ws/chat/:room | SSE: /events/:room | Broadcast: POST /rooms/:room/broadcast | Export: /export</p></body></html>"
     return http.html(html)
 }
 
-func sse_feed(_req: http.Request) -> http.Response {
-    ch := chan.open<http.SseEvent>(4)
-    ch.try_send(http.SseEvent(event: "welcome", id: "1", data: "connected to chat feed", retry: 2000))
-    ch.try_send(http.SseEvent(event: "room", id: "2", data: "general: online"))
-    ch.close()
-    return http.sse(ch)
+func sse_room_feed(req: http.Request) -> http.Response {
+    room := room_name(req)
+    sse_t := topic.open<http.SseEvent>("chat:sse:{room}")
+    return http.sse(sse_t.subscribe(64))
 }
 
 func stream_history(_req: http.Request) -> http.Response {
@@ -38,60 +65,111 @@ func stream_history(_req: http.Request) -> http.Response {
     return http.stream(ch, "text/plain; charset=utf-8")
 }
 
-func ws_chat(conn: ws.WsConn, req: http.Request) -> Void {
-    room := req.param("room") ?? "general"
-    history := cache.open("chat_history", 256)
-    switch metrics.counter("chat_ws_connections_total", "Total WebSocket chat connections") {
-        case metrics.Counter(c):
-            _res := c.inc(["room": room])
-        case metrics.MetricsError(_e):
-    }
-    c_path := conn.path()
-    log.info("WS joined room={room} path={c_path}")
-    _sent := conn.send_text("joined:{room}")
+func broadcast_room(req: http.Request, body: BroadcastBody) -> BroadcastAck {
+    room := room_name(req)
+    ws_t := topic.open<ServerMsg>("chat:ws:{room}")
+    sse_t := topic.open<http.SseEvent>("chat:sse:{room}")
+
+    ws_cnt := ws_t.publish(ServerMsg.Message(room: room, sender: body.sender, text: body.text))
+    sse_cnt := sse_t.publish(http.SseEvent(
+        event: "message",
+        id: nil,
+        data: "[{room}] {body.sender}: {body.text}",
+        retry: nil,
+    ))
+    return BroadcastAck(room: room, ws_delivered: ws_cnt, sse_delivered: sse_cnt)
+}
+
+func start_heartbeat(conn: ws.WsConn) -> Void {
     spawn {
         while !conn.is_closed() {
             switch time.sleep(15000) {
                 case time.TimeError(_e):
                     return
                 case Void:
-            }
-            if !conn.is_closed() {
-                _ping := conn.ping()
-            }
-        }
-    }
-    while true {
-        switch conn.recv() {
-            case ws.WsMessage(msg):
-                if msg.is_text() {
-                    ev := ChatEvent(room: room, sender: "peer", text: msg.text)
-                    switch json.encode(ev) {
-                        case String(encoded):
-                            _cached := history.set("last:{room}", encoded, 300)
-                            _ack := conn.send_text(encoded)
-                        case json.EncodeError(je):
-                            _err := conn.send_text("encode_error:{je.message}")
+                    if !conn.is_closed() {
+                        _p := conn.ping()
                     }
-                } else {
-                    _echo := conn.send_bytes(msg.data)
-                }
-            case Nil:
-                return
-            case ws.WsError(_e):
-                return
+            }
         }
     }
 }
 
-router ChatApi "Realtime Chat (WebSocket + SSE + Streaming)" {
+func record_ws_join_metric(room: String) -> Void {
+    switch metrics.counter("chat_ws_connections_total", "Total WebSocket chat connections") {
+        case metrics.Counter(c):
+            _res := c.inc(["room": room])
+        case metrics.MetricsError(e):
+            log.error("metrics error: {e.message}")
+    }
+}
+
+func ws_chat(conn: ws.WsConn, req: http.Request) -> Void {
+    room := room_name(req)
+    history := cache.open("chat_history", 256)
+    ws_t := topic.open<ServerMsg>("chat:ws:{room}")
+    sse_t := topic.open<http.SseEvent>("chat:sse:{room}")
+
+    record_ws_join_metric(room)
+    ws_t.join(conn)
+    start_heartbeat(conn)
+
+    var nick = "guest"
+    var seq = 0
+    _joined := conn.send_json(ServerMsg.Joined(room: room, nick: nick, online: ws_t.subscribers()))
+    log.info("WS joined room={room} path={conn.path()}")
+
+    while true {
+        switch conn.recv_json<ClientMsg>() {
+            case ClientMsg(msg):
+                switch msg {
+                    case ClientMsg.Say(txt):
+                        seq += 1
+                        ev := ServerMsg.Message(room: room, sender: nick, text: txt)
+                        _cached := history.set("last:{room}", "{seq}:{nick}:{txt}", 300)
+                        _ws_sent := ws_t.publish(ev)
+                        _sse_sent := sse_t.publish(http.SseEvent(
+                            event: "message",
+                            id: "{seq}",
+                            data: "[{room}] {nick}: {txt}",
+                            retry: nil,
+                        ))
+                    case ClientMsg.Rename(next_nick):
+                        old_nick := nick
+                        nick = next_nick
+                        _sent := ws_t.publish(ServerMsg.Notice(
+                            room: room,
+                            text: "{old_nick} is now {nick}",
+                        ))
+                    case ClientMsg.Ping:
+                        _sent := conn.send_json(ServerMsg.Pong)
+                }
+            case Nil:
+                return
+            case ws.WsError(e):
+                non_fatal := switch e.kind {
+                    case "decode_error", "validation_failed", "protocol_error": true
+                    case _: false
+                }
+                if non_fatal {
+                    _err_reply := conn.send_json(ServerMsg.Error(kind: e.kind, message: e.message))
+                } else {
+                    log.error("WS closed unexpectedly on room={room}: {e.kind}: {e.message}")
+                    return
+                }
+        }
+    }
+}
+
+router ChatApi "Realtime Chat (Typed WS JSON + cdt.topic Pub/Sub + SSE)" {
     cors "*"
     metrics "/metrics"
     request_id
     get "/health" => health
     get "/" => index_page
-    get "/events" => sse_feed
+    get "/events/:room" => sse_room_feed
     get "/export" => stream_history
+    post "/rooms/:room/broadcast" => broadcast_room
     group "/ws" {
         ws "/chat/:room" => ws_chat
     }
