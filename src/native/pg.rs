@@ -263,11 +263,13 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
-            return Err("Truncated PostgreSQL message".to_string());
-        }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| "Truncated PostgreSQL message".to_string())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
         Ok(slice)
     }
     fn i16(&mut self) -> Result<i16, String> {

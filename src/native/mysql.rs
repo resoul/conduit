@@ -226,11 +226,13 @@ impl<'a> PktReader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
-            return Err("Truncated MySQL packet".to_string());
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| "Truncated MySQL packet".to_string())?;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8, String> {
@@ -274,7 +276,8 @@ impl<'a> PktReader<'a> {
         let Some(len) = self.lenenc_int()? else {
             return Ok(None);
         };
-        Ok(Some(self.take(len as usize)?))
+        let n = usize::try_from(len).map_err(|_| "Truncated MySQL packet".to_string())?;
+        Ok(Some(self.take(n)?))
     }
     fn cstr(&mut self) -> Result<String, String> {
         let rest = &self.data[self.pos..];
@@ -1245,5 +1248,9 @@ mod tests {
             fuzz_mysql_wire(&buf);
         }
         fuzz_mysql_wire(b"mysql://root:pass@localhost:3306/app?ssl-mode=verify_identity");
+        fuzz_mysql_wire(&[
+            254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 45,
+        ]);
     }
 }

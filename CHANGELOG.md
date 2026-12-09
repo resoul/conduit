@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 
 * **`http.rs` UTF-8 Range Header Panic**: Fixed `parse_single_byte_range` (`src/native/http.rs`) to inspect `trimmed.as_bytes()[..6]` before slicing `&trimmed[6..]`, preventing panics on multibyte UTF-8 inputs discovered by `http_parse` fuzzing.
+* **Wire Reader Overflow (`mysql.rs` / `pg.rs`)**: Switched offset bounds checks in `PktReader::take` / `PktReader::lenenc_bytes` (`src/native/mysql.rs`) and `Reader::take` (`src/native/pg.rs`) to `checked_add`, preventing integer overflow panics on truncated `0xfe` length-encoded integers discovered by `db_redis_wire` fuzzing.
 
 ### Tests & Documentation
 
