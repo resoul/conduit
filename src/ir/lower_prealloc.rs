@@ -56,7 +56,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.collect_loop_consts_expr(value);
                 self.prealloc_pattern(pattern, &value.ty);
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 self.collect_loop_consts_expr(target);
                 self.collect_loop_consts_expr(value);
             }

@@ -2641,6 +2641,67 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(Some(dst_obj))
             }
+            (Type::List(elem), "set") => {
+                let list_obj = if let ExprKind::Ident(name) = &target.kind
+                    && let Some((slot, _)) = self.lookup_local(name)
+                {
+                    slot.reg
+                } else {
+                    self.lower_obj(target)?
+                };
+                let idx_s = self.lower_scalar(&args[0])?;
+                let val_reg = if elem.is_scalar() {
+                    self.lower_scalar(&args[1])?
+                } else {
+                    self.lower_obj(&args[1])?
+                };
+                let len_s = self.alloc_temp_s();
+                self.ops.push(Op::ListLen { dst_s: len_s, list_obj });
+                let zero_s = self.alloc_temp_s();
+                self.ops.push(Op::LoadImmInt { dst: zero_s, imm: 0 });
+                let neg_s = self.alloc_temp_s();
+                self.ops.push(Op::LtInt { dst: neg_s, a: idx_s, b: zero_s });
+                let oob_high_s = self.alloc_temp_s();
+                self.ops.push(Op::GeInt { dst: oob_high_s, a: idx_s, b: len_s });
+                let bad_neg_pc = self.ops.len();
+                self.ops.push(Op::JumpIfTrue { cond: neg_s, target: 0 });
+                let bad_high_pc = self.ops.len();
+                self.ops.push(Op::JumpIfTrue { cond: oob_high_s, target: 0 });
+
+                let set_aux = if elem.is_int() || elem.is_bool() {
+                    2
+                } else if elem.is_float() {
+                    3
+                } else {
+                    4
+                };
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_COW_SET,
+                    aux: set_aux,
+                    a: list_obj,
+                    b: idx_s,
+                    c: val_reg,
+                });
+                let dst_obj = self.alloc_temp_o();
+                let empty_idx = self.mc.intern_empty()?;
+                self.ops.push(Op::LoadConstObj { dst_obj, idx: empty_idx });
+                let done_pc = self.ops.len();
+                self.ops.push(Op::Jump { target: 0 });
+
+                let oob_pc = self.ops.len() as u32;
+                crate::ir::lower_loops::patch_jump(&mut self.ops[bad_neg_pc], oob_pc);
+                crate::ir::lower_loops::patch_jump(&mut self.ops[bad_high_pc], oob_pc);
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_COW_SET,
+                    aux: 8,
+                    a: dst_obj,
+                    b: idx_s,
+                    c: len_s,
+                });
+                let end_pc = self.ops.len() as u32;
+                crate::ir::lower_loops::patch_jump(&mut self.ops[done_pc], end_pc);
+                Ok(Some(dst_obj))
+            }
             (Type::List(elem), "first" | "last") => {
                 let list_obj = self.lower_obj(target)?;
                 let dst_obj = self.alloc_temp_o();

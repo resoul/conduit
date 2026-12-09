@@ -7,6 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-09
+
+### Added
+
+* **Copy-on-Write (`var`) Field & Index Mutations**:
+  * Allowed field mutations (`p.x = val`), list/map index mutations (`xs[i] = val`, `m[k] = val`), nested lvalue chains (`st.grid[r][c] += 1`), and compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) on `var` bindings via `EXT_COW_SET = 58`, preserving immutable value-snapshot CoW isolation for aliases and copies (`src/frontend/{ast,parser_stmt,check,check_call,reachability,linker}.rs`, `src/ir/{lower,lower_call,mod}.rs`, `src/vm/{opcode,exec_map}.rs`).
+  * Added `list.set(index: Int, val: T) -> Void | IndexError`.
+* **User Methods, Interfaces & Generic Bounds**:
+  * Added behavioral `interface` declarations, inherent and trait `impl [Iface for] Type { ... }` blocks, `Self` substitution, static methods (`Point.origin()`), instance methods (`p.scaled(2)`), generic implementations (`impl<T> Box<T>`), and `<T: A + B>` interface bounds checked at monomorphization across module boundaries and `.cdtb` bundles (`src/frontend/{monomorph_reg,monomorph,check,check_call}.rs`, `src/lsp.rs`).
+* **Package Manager (`conduit.toml`, `conduit.lock`)**:
+  * Added zero-dependency `src/pkg.rs` with `conduit init`, `conduit new`, `conduit add`, and `conduit update`, supporting `path` and `git` dependencies, SHA-256 directory tree verification via `conduit.lock`, `safe_join` containment, and bare/subpath package imports.
+* **Testing Framework Upgrades (`conduit test`)**:
+  * Added contextual lifecycle hooks (`before_each`, `after_each` guaranteed to run on failure), reusable `fixture` factories injected into `test "name"(fix) { ... }`, table-driven `test "name" for pat in expr { ... }`, test-only mocking (`stub`, `unstub`, `mock_calls` via `EXT_TEST_MOCK = 59` with cold `Vm.exec_hooks`), and `conduit test --coverage` per-file/total line and function coverage reporting.
+* **Security Boundaries & Fuzzing**:
+  * Removed the last production `unwrap()` in network code (`src/native/ws.rs`).
+  * Added 4 new `cargo-fuzz` targets (`http_parse`, `db_redis_wire`, `jwt_url_csv`, `frontend_compiler`) and expanded `Miri` CI checks in `.github/workflows/security.yml`.
+  * Added `docs/src/security.md` and documented `record spread` and plaintext HTTP/1.1 + reverse proxy TLS/HTTP2 termination.
+
+### Tests & Documentation
+
+* Added comprehensive tests for CoW mutations (`vm::tests::cow_field_and_index_mutation_isolation`), methods/interfaces/bounds (`frontend::tests_generics::methods_interfaces_bounds_and_cross_module_bundle`), package manager (`pkg::tests` and `cli_pkg_new_init_add_update_and_lockfile_verification`), hooks/fixtures/table tests/mocks/coverage (`cdt_test_hooks_fixtures_table_and_stub_mocking` and `cli_test_hooks_table_mock_and_coverage`), and new fuzz helpers.
+* Updated `docs/src/language/{variables,types,functions,collections,modules}.md`, `docs/src/library/http.md`, `docs/src/getting-started/cli.md`, `docs/src/security.md`, `src/lsp_docs.rs`, `editors/textmate/conduit.tmLanguage.json`, `README.md`, `ROADMAP.md`, and bumped version to `0.4.6`.
+
 ## [0.4.5] - 2026-12-09
 
 ### Added

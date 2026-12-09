@@ -1355,9 +1355,15 @@ fn int_equality_test(condition: &Expr) -> Option<(&str, i16)> {
 }
 
 fn is_plus_one_assign(stmt: &Stmt, var_name: &str) -> bool {
-    let StmtKind::Assign { target, value } = &stmt.kind else { return false };
+    let StmtKind::Assign { target, op, value } = &stmt.kind else { return false };
     let ExprKind::Ident(tname) = &target.kind else { return false };
     if tname != var_name {
+        return false;
+    }
+    if *op == Some(BinaryOp::Add) {
+        return matches!(value.kind, ExprKind::Int(1));
+    }
+    if op.is_some() {
         return false;
     }
     let ExprKind::Binary { op: BinaryOp::Add, left, right } = &value.kind else { return false };
@@ -1365,11 +1371,22 @@ fn is_plus_one_assign(stmt: &Stmt, var_name: &str) -> bool {
         || (matches!(&right.kind, ExprKind::Ident(n) if n == var_name) && matches!(left.kind, ExprKind::Int(1)))
 }
 
+fn lvalue_root_name(expr: &Expr) -> Option<&str> {
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(n) => return Some(n.as_str()),
+            ExprKind::Member { target, .. } | ExprKind::Index { target, .. } => cur = target,
+            _ => return None,
+        }
+    }
+}
+
 fn block_assigns_var(stmts: &[Stmt], var_name: &str) -> bool {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Assign { target, .. } => {
-                if matches!(&target.kind, ExprKind::Ident(n) if n == var_name) {
+                if lvalue_root_name(target) == Some(var_name) {
                     return true;
                 }
             }
@@ -1512,7 +1529,7 @@ fn collect_free_stmt(stmt: &Stmt, bound: &mut Vec<HashSet<String>>, out: &mut Ha
             collect_free_expr(value, bound, out);
             bind_free_pat(pattern, bound);
         }
-        StmtKind::Assign { target, value } => {
+        StmtKind::Assign { target, op: _, value } => {
             collect_free_expr(target, bound, out);
             collect_free_expr(value, bound, out);
         }

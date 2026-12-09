@@ -10,4 +10,5 @@ pub mod lsp;
 pub mod lsp_docs;
 pub mod native;
 pub mod openapi;
+pub mod pkg;
 pub mod vm;

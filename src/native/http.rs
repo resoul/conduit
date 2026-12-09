@@ -548,7 +548,7 @@ pub(crate) fn format_http_date(unix_secs: u64) -> String {
     format!("{wday}, {day:02} {mon} {year:04} {hh:02}:{mm:02}:{ss:02} GMT")
 }
 
-pub(crate) fn parse_http_date(raw: &str) -> Option<u64> {
+pub fn parse_http_date(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     let (_, rest) = trimmed.split_once(',')?;
     let mut parts = rest.split_whitespace();
@@ -620,13 +620,13 @@ pub(crate) fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ByteRangeResult {
+pub enum ByteRangeResult {
     Ignore,
     Satisfiable { start: u64, end: u64 },
     Unsatisfiable,
 }
 
-pub(crate) fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRangeResult {
+pub fn parse_single_byte_range(header: &str, total_len: u64) -> ByteRangeResult {
     let trimmed = header.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
         return ByteRangeResult::Ignore;
@@ -3280,6 +3280,13 @@ fn parse_http_response_raw<R: BufRead>(
 
 const MAX_REDIRECTS: usize = 10;
 
+pub fn fuzz_http_response(data: &[u8]) {
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(data));
+    let _ = parse_http_response_raw(&mut reader, "GET", false);
+    let mut head_reader = std::io::BufReader::new(std::io::Cursor::new(data));
+    let _ = parse_http_response_raw(&mut head_reader, "HEAD", false);
+}
+
 fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
     let loc = location.trim();
     if loc.starts_with("http://") || loc.starts_with("https://") {
@@ -5156,5 +5163,16 @@ mod tests {
         assert!(head_str.contains("Cache-Control: no-cache\r\n"));
         assert!(head_str.contains("Set-Cookie: sid=abc; Path=/\r\n"));
         assert!(head_str.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn fuzz_http_wire_helpers_never_panic() {
+        fuzz_http_response(b"");
+        fuzz_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        fuzz_http_response(b"HTTP/1.0 \xff\r\nContent-Length: 99999999999999\r\n\r\n");
+        let _ = parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT");
+        let _ = parse_http_date("garbage");
+        let _ = parse_single_byte_range("bytes=0-10", 100);
+        let _ = parse_single_byte_range("bytes=-999999999999999999999", 0);
     }
 }

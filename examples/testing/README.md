@@ -11,13 +11,15 @@ Dedicated guide showing how to structure and write Conduit tests (`*_test.cdt`) 
   - In-memory HTTP router testing with `r.dispatch(http.Request(...))` (`422` validation, `req.form()`, `resp.cookie()`)
   - Isolated filesystem & `.env` tests (`fs.create_temp_dir` + `defer fs.remove(dir)`, `fs.glob`, `env.load_dotenv`)
   - Concurrency & lifecycle tests (`cdt.chan`, `spawn`, `worker`, `app.start` / `svc.stop()`)
+  - Language `0.4.6` features (`var` CoW field/index mutations & `list.set`, `interface` / `impl` / `<T: Bound>`) and upgraded `conduit test` tooling (`fixture`, table-driven `test ... for`, test-only `stub` / `mock_calls` / `unstub`, and `--coverage`)
 
 ## Commands
 
-Run all tests in this example:
+Run all tests in this example (with optional coverage report):
 
 ```bash
 conduit test examples/testing
+conduit test examples/testing --coverage
 ```
 
 Filter tests by name or stop on first failure:

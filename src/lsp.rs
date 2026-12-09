@@ -237,9 +237,23 @@ fn find_decl_span_in_source(source: &str, sym: &str) -> Option<(usize, usize)> {
         let matched = match &item.kind {
             ItemKind::Func { name, .. }
             | ItemKind::Struct { name, .. }
+            | ItemKind::Interface { name, .. }
             | ItemKind::TypeAlias { name, .. }
             | ItemKind::Const { name, .. }
             | ItemKind::Enum { name, .. } => name == sym,
+            ItemKind::Impl { methods, .. } => {
+                for m in methods {
+                    if let ItemKind::Func { name, .. } = &m.kind
+                        && name == sym
+                    {
+                        return Some((
+                            m.span.line.saturating_sub(1),
+                            m.span.col.saturating_sub(1),
+                        ));
+                    }
+                }
+                false
+            }
             _ => false,
         };
         if matched {
@@ -387,9 +401,43 @@ fn handle_document_symbol(msg: &str, id: &str, documents: &HashMap<String, Strin
     };
     let mut syms = Vec::new();
     for item in &prog.items {
+        if let ItemKind::Impl {
+            interface_name,
+            target_type,
+            methods,
+            ..
+        } = &item.kind
+        {
+            let prefix = match interface_name {
+                Some(iface) => format!("{} for {}", iface, target_type),
+                None => format!("{}", target_type),
+            };
+            for m in methods {
+                if let ItemKind::Func { name, .. } = &m.kind {
+                    let label = format!("{}.{}", prefix, name);
+                    let line = m.span.line.saturating_sub(1);
+                    let col = m.span.col.saturating_sub(1);
+                    let end_col = col + name.len();
+                    syms.push(format!(
+                        r#"{{"name":"{}","kind":6,"range":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}},"selectionRange":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}}}}"#,
+                        escape_json(&label),
+                        line,
+                        col,
+                        line,
+                        end_col,
+                        line,
+                        col,
+                        line,
+                        end_col
+                    ));
+                }
+            }
+            continue;
+        }
         let (name, kind) = match &item.kind {
             ItemKind::Func { name, .. } => (name.as_str(), 12u8),
             ItemKind::Struct { name, .. } => (name.as_str(), 23u8),
+            ItemKind::Interface { name, .. } => (name.as_str(), 11u8),
             ItemKind::TypeAlias { name, .. } => (name.as_str(), 5u8),
             ItemKind::Const { name, .. } => (name.as_str(), 14u8),
             ItemKind::Enum { name, .. } => (name.as_str(), 10u8),
@@ -530,6 +578,8 @@ fn handle_hover(
     } else if let Some((prog, checked)) = cache.get(&uri) {
         find_func_hover(&word, prog, checked, doc)
             .or_else(|| find_struct_hover(&word, checked))
+            .or_else(|| find_interface_hover(&word, checked))
+            .or_else(|| find_method_hover(&word, &qualified, checked))
             .or_else(|| find_const_hover(&word, prog, checked, doc))
             .or_else(|| find_enum_hover(&word, prog, checked, doc))
             .or_else(|| lookup_builtin_hover(&word).map(str::to_string))
@@ -558,10 +608,36 @@ fn handle_completion(
     let uri = extract_uri(msg).unwrap_or_default();
     let doc = documents.get(&uri).map(|s| s.as_str()).unwrap_or("");
 
-    if let Some(alias) = get_dot_prefix_alias(doc, line, character)
-        && let Some(items) = module_completions(&alias)
-    {
-        return format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id, items);
+    if let Some(alias) = get_dot_prefix_alias(doc, line, character) {
+        if let Some(items) = module_completions(&alias) {
+            return format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id, items);
+        }
+        if let Some((_, checked)) = cache.get(&uri) {
+            let mut dot_items = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for ((tkey, mname), meta) in &checked.type_methods {
+                let is_type_match = tkey == &alias;
+                if (is_type_match || !checked.struct_by_name.contains_key(&alias))
+                    && seen.insert(mname.clone())
+                    && (meta.has_self || is_type_match)
+                {
+                    dot_items.push(format!(
+                        r#"{{"label":"{}","kind":2,"detail":"{}.{}"}}"#,
+                        escape_json(mname),
+                        escape_json(tkey),
+                        escape_json(mname)
+                    ));
+                }
+            }
+            if !dot_items.is_empty() {
+                dot_items.sort();
+                return format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":[{}]}}"#,
+                    id,
+                    dot_items.join(",")
+                );
+            }
+        }
     }
 
     let mut items: Vec<String> = GLOBAL_KEYWORDS_COMPLETION
@@ -656,9 +732,101 @@ fn handle_completion(
                 ));
             }
         }
+        for iname in checked.interfaces.keys() {
+            if !iname.contains("__") {
+                items.push(format!(
+                    r#"{{"label":"{}","kind":8,"detail":"interface {}"}}"#,
+                    escape_json(iname),
+                    escape_json(iname)
+                ));
+            }
+        }
     }
 
     format!(r#"{{"jsonrpc":"2.0","id":{},"result":[{}]}}"#, id, items.join(","))
+}
+
+fn find_interface_hover(word: &str, checked: &CheckedProgram) -> Option<String> {
+    let methods = checked.interfaces.get(word).or_else(|| {
+        let suffix = format!("__{}", word);
+        checked
+            .interfaces
+            .iter()
+            .find(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, v)| v)
+    })?;
+    let mut lines = Vec::with_capacity(methods.len());
+    for m in methods {
+        let params: Vec<String> = m
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, te)| {
+                if i == 0 && m.has_self {
+                    "self".to_string()
+                } else {
+                    format!("arg{}: {}", i, te)
+                }
+            })
+            .collect();
+        let ret = m
+            .return_type
+            .as_ref()
+            .map(|rt| format!(" -> {}", rt))
+            .unwrap_or_default();
+        lines.push(format!("    func {}({}){}", m.name, params.join(", "), ret));
+    }
+    if lines.is_empty() {
+        Some(format!("```conduit\ninterface {} {{}}\n```", word))
+    } else {
+        Some(format!(
+            "```conduit\ninterface {} {{\n{}\n}}\n```",
+            word,
+            lines.join("\n")
+        ))
+    }
+}
+
+fn find_method_hover(
+    word: &str,
+    qualified: &str,
+    checked: &CheckedProgram,
+) -> Option<String> {
+    let prefix = qualified.split('.').next().unwrap_or("");
+    let matched = checked
+        .type_methods
+        .iter()
+        .find(|((tkey, mname), _)| mname == word && tkey == prefix)
+        .or_else(|| {
+            checked
+                .type_methods
+                .iter()
+                .find(|((_, mname), _)| mname == word)
+        })?;
+    let ((tkey, mname), meta) = matched;
+    if let Some(&fid) = checked.func_by_name.get(&meta.fn_name) {
+        let sig = &checked.funcs[fid as usize];
+        let params: Vec<String> = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == 0 && meta.has_self {
+                    "self".to_string()
+                } else {
+                    format!("p{}: {}", i, t)
+                }
+            })
+            .collect();
+        return Some(format!(
+            "```conduit\nfunc {}.{}({}) -> {}\n```",
+            tkey,
+            mname,
+            params.join(", "),
+            sig.return_type
+        ));
+    }
+    Some(format!("```conduit\nfunc {}.{}()\n```", tkey, mname))
 }
 
 fn find_const_hover(

@@ -110,6 +110,50 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_mock_target(&mut self, api_name: &str, expr: &mut Expr) -> Result<(), String> {
+        let ExprKind::Ident(target_name) = &expr.kind else {
+            return Err(format!(
+                "{}() target must be a user function identifier",
+                api_name
+            ));
+        };
+        let target_name = target_name.clone();
+        if self.is_local(&target_name)
+            || !self.checked.func_by_name.contains_key(&target_name)
+        {
+            return Err(format!(
+                "{}() target '{}' must be a non-generic user-defined function",
+                api_name, target_name
+            ));
+        }
+        self.check_expr(expr, None)?;
+        Ok(())
+    }
+
+    fn lookup_instance_method(
+        &self,
+        target_ty: &Type,
+        method: &str,
+    ) -> Option<(crate::frontend::check::MethodMeta, Vec<Type>)> {
+        let (exact_key, base_opt) = crate::frontend::monomorph::type_key_for_concrete(
+            self.checked,
+            target_ty,
+        );
+        if let Some(meta) = self
+            .checked
+            .type_methods
+            .get(&(exact_key, method.to_string()))
+        {
+            return Some((meta.clone(), Vec::new()));
+        }
+        if let Some((base, targs)) = base_opt
+            && let Some(meta) = self.checked.type_methods.get(&(base, method.to_string()))
+        {
+            return Some((meta.clone(), targs));
+        }
+        None
+    }
+
     pub(crate) fn check_call(
         &mut self,
         callee: &mut Expr,
@@ -125,23 +169,148 @@ impl<'a> Checker<'a> {
                     return self.check_map_from(type_args, args, named_args);
                 }
                 if let Some(dvars) = self.checked.data_enums.get(mod_alias).cloned() {
-                    if !type_args.is_empty() {
-                        return Err(format!(
-                            "Enum variant '{}.{}' does not accept type arguments",
-                            mod_alias, field
-                        ));
+                    if let Some(var) = dvars.iter().find(|v| &v.name == field) {
+                        if !type_args.is_empty() {
+                            return Err(format!(
+                                "Enum variant '{}.{}' does not accept type arguments",
+                                mod_alias, field
+                            ));
+                        }
+                        let _ = self.check_struct_ctor(&var.struct_name, args, named_args)?;
+                        return Ok(Type::DataEnum(mod_alias.clone()));
                     }
-                    let var = dvars.iter().find(|v| &v.name == field).ok_or_else(|| {
-                        format!("Enum '{}' has no variant '{}'", mod_alias, field)
-                    })?;
-                    let _ = self.check_struct_ctor(&var.struct_name, args, named_args)?;
-                    return Ok(Type::DataEnum(mod_alias.clone()));
+                    if !self
+                        .checked
+                        .type_methods
+                        .contains_key(&(mod_alias.clone(), field.clone()))
+                    {
+                        return Err(format!("Enum '{}' has no variant '{}'", mod_alias, field));
+                    }
                 }
                 if let Some(&mod_name) = self.checked.native_aliases.get(mod_alias) {
                     return self.check_native_module_call(mod_name, field, type_args, args, named_args);
                 }
+                if let Some(meta) = self
+                    .checked
+                    .type_methods
+                    .get(&(mod_alias.clone(), field.clone()))
+                    .cloned()
+                {
+                    if meta.has_self {
+                        return Err(format!(
+                            "Method '{}.{}' requires a receiver value",
+                            mod_alias, field
+                        ));
+                    }
+                    *callee = Expr {
+                        kind: ExprKind::Ident(meta.fn_name),
+                        span: callee.span,
+                        ty: Type::Any,
+                    };
+                    return self.check_call(callee, type_args, args, named_args);
+                }
+                let is_known_ty = self.checked.struct_by_name.contains_key(mod_alias)
+                    || self.checked.generic_structs.contains_key(mod_alias)
+                    || self.checked.enums.contains_key(mod_alias)
+                    || self.checked.data_enums.contains_key(mod_alias)
+                    || matches!(
+                        mod_alias.as_str(),
+                        "Int" | "Float" | "Bool" | "String" | "Bytes" | "Void"
+                    );
+                if is_known_ty {
+                    return Err(format!(
+                        "Type '{}' has no static method '{}'",
+                        mod_alias, field
+                    ));
+                }
             }
             self.check_expr(target, None)?;
+            if let Some((meta, prebound)) = self.lookup_instance_method(&target.ty, field) {
+                let method_name = field.clone();
+                if !meta.has_self {
+                    return Err(format!(
+                        "Method '{}' on '{}' has no 'self' parameter; call it as a static method",
+                        method_name, target.ty
+                    ));
+                }
+                let target_expr = match std::mem::replace(
+                    &mut callee.kind,
+                    ExprKind::Ident(meta.fn_name.clone()),
+                ) {
+                    ExprKind::Member { target, .. } => *target,
+                    _ => unreachable!(),
+                };
+                args.insert(0, target_expr);
+                if self.checked.generic_funcs.contains_key(&meta.fn_name) {
+                    return crate::frontend::monomorph::check_generic_func_call_with_prebound(
+                        self,
+                        callee,
+                        &meta.fn_name,
+                        &prebound,
+                        type_args,
+                        args,
+                        named_args,
+                        true,
+                    );
+                }
+                if !type_args.is_empty() {
+                    return Err("Method does not accept type arguments".to_string());
+                }
+                if !named_args.is_empty() {
+                    return Err(format!(
+                        "Method '{}' does not accept named arguments",
+                        method_name
+                    ));
+                }
+                let fid = *self
+                    .checked
+                    .func_by_name
+                    .get(&meta.fn_name)
+                    .ok_or_else(|| format!("Unknown method function '{}'", meta.fn_name))?;
+                let sig = self.checked.funcs[fid as usize].clone();
+                if args.len() < sig.params.len() {
+                    let provided = args.len();
+                    for (i, def) in sig.defaults.iter().enumerate().skip(provided) {
+                        if let Some(def_expr) = def {
+                            args.push(def_expr.clone());
+                        } else {
+                            return Err(format!(
+                                "Expected {} arguments (missing parameter {}), got {}",
+                                sig.params.len().saturating_sub(1),
+                                i,
+                                provided.saturating_sub(1)
+                            ));
+                        }
+                    }
+                }
+                if args.len() != sig.params.len() {
+                    return Err(format!(
+                        "Expected {} arguments, got {}",
+                        sig.params.len().saturating_sub(1),
+                        args.len().saturating_sub(1)
+                    ));
+                }
+                if !args[0].ty.is_assignable_to(&sig.params[0]) {
+                    return Err(format!(
+                        "Method receiver type mismatch: expected {}, got {}",
+                        sig.params[0], args[0].ty
+                    ));
+                }
+                for (arg, param_ty) in args[1..].iter_mut().zip(sig.params[1..].iter()) {
+                    self.check_expr(arg, Some(param_ty))?;
+                    if !arg.ty.is_assignable_to(param_ty) {
+                        return Err(format!(
+                            "Argument type mismatch: expected {}, got {}",
+                            param_ty, arg.ty
+                        ));
+                    }
+                }
+                callee.ty = Type::Function {
+                    params: sig.params,
+                    return_type: Box::new(sig.return_type.clone()),
+                };
+                return Ok(sig.return_type);
+            }
             return self.check_method_call(target, field, type_args, args, named_args);
         }
 
@@ -207,6 +376,49 @@ impl<'a> Checker<'a> {
                         return Err(format!("fail() message must be String, got {}", args[0].ty));
                     }
                     return Ok(Type::Void);
+                }
+                "stub" => {
+                    if !self.in_test {
+                        return Err("stub() can only be used inside test, fixture, before_each, or after_each blocks".to_string());
+                    }
+                    if !type_args.is_empty() || !named_args.is_empty() || args.len() != 2 {
+                        return Err(
+                            "stub() expects 2 positional arguments: (target_fn, replacement)"
+                                .to_string(),
+                        );
+                    }
+                    self.check_mock_target("stub", &mut args[0])?;
+                    let target_ty = args[0].ty.clone();
+                    self.check_expr(&mut args[1], Some(&target_ty))?;
+                    if !args[1].ty.is_assignable_to(&target_ty) {
+                        return Err(format!(
+                            "stub() replacement type mismatch: expected {}, got {}",
+                            target_ty, args[1].ty
+                        ));
+                    }
+                    return Ok(Type::Void);
+                }
+                "unstub" => {
+                    if !self.in_test {
+                        return Err("unstub() can only be used inside test, fixture, before_each, or after_each blocks".to_string());
+                    }
+                    if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                        return Err("unstub() expects 1 positional argument: (target_fn)".to_string());
+                    }
+                    self.check_mock_target("unstub", &mut args[0])?;
+                    return Ok(Type::Void);
+                }
+                "mock_calls" => {
+                    if !self.in_test {
+                        return Err("mock_calls() can only be used inside test, fixture, before_each, or after_each blocks".to_string());
+                    }
+                    if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                        return Err(
+                            "mock_calls() expects 1 positional argument: (target_fn)".to_string(),
+                        );
+                    }
+                    self.check_mock_target("mock_calls", &mut args[0])?;
+                    return Ok(Type::Int);
                 }
                 "assert_eq" | "assert_ne" => {
                     if !type_args.is_empty()
@@ -606,6 +818,26 @@ impl<'a> Checker<'a> {
                 }
                 Ok(Type::String)
             }
+            (Type::List(elem), "set") => {
+                if args.len() != 2 {
+                    return Err(".set(index, val) expects 2 arguments".to_string());
+                }
+                self.check_expr(&mut args[0], Some(&Type::Int))?;
+                if args[0].ty != Type::Int {
+                    return Err(format!(".set index must be Int, got {}", args[0].ty));
+                }
+                self.check_expr(&mut args[1], Some(elem))?;
+                if !args[1].ty.is_assignable_to(elem) {
+                    return Err(format!(".set expected {}, got {}", elem, args[1].ty));
+                }
+                Ok(Type::union(vec![
+                    Type::Void,
+                    Type::Custom(TypeId {
+                        module: ModuleId::Builtin,
+                        name: "IndexError".to_string(),
+                    }),
+                ]))
+            }
             (Type::String, "upper" | "lower" | "trim") => {
                 if !args.is_empty() {
                     return Err(format!(".{}() takes 0 arguments", method));
@@ -995,6 +1227,84 @@ impl<'a> Checker<'a> {
         Ok(Type::Custom(TypeId::program(name)))
     }
 
+    pub(crate) fn check_binary_types(
+        op: BinaryOp,
+        left_ty: &Type,
+        right_ty: &Type,
+    ) -> Result<Type, String> {
+        match op {
+            BinaryOp::Add => {
+                if left_ty == right_ty
+                    && (left_ty.is_int() || left_ty.is_float() || *left_ty == Type::String)
+                {
+                    Ok(left_ty.clone())
+                } else {
+                    Err(format!("Invalid '+' operands: {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                if left_ty == right_ty
+                    && (left_ty.is_int() || (left_ty.is_float() && op != BinaryOp::Mod))
+                {
+                    Ok(left_ty.clone())
+                } else {
+                    Err(format!(
+                        "Invalid arithmetic {:?} operands: {} and {}",
+                        op, left_ty, right_ty
+                    ))
+                }
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
+            | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
+                if *left_ty == Type::Int && *right_ty == Type::Int {
+                    Ok(Type::Int)
+                } else {
+                    Err(format!("Bitwise op requires Int, got {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                if left_ty.is_assignable_to(right_ty) || right_ty.is_assignable_to(left_ty) {
+                    Ok(Type::Bool)
+                } else {
+                    Err(format!("Cannot compare {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                if left_ty == right_ty && (left_ty.is_int() || left_ty.is_float()) {
+                    Ok(Type::Bool)
+                } else {
+                    Err(format!("Cannot order-compare {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                if left_ty.is_bool() && right_ty.is_bool() {
+                    Ok(Type::Bool)
+                } else {
+                    Err(format!("Logical op requires Bool, got {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::Range => {
+                if left_ty.is_int() && right_ty.is_int() {
+                    Ok(Type::List(Box::new(Type::Int)))
+                } else {
+                    Err(format!("Range '..' requires Int, got {} and {}", left_ty, right_ty))
+                }
+            }
+            BinaryOp::Coalesce => match left_ty {
+                Type::Optional(inner) => {
+                    if !right_ty.is_assignable_to(inner) {
+                        return Err(format!(
+                            "Coalesce fallback {} does not match {}",
+                            right_ty, inner
+                        ));
+                    }
+                    Ok((**inner).clone())
+                }
+                other => Ok(other.clone()),
+            },
+        }
+    }
+
     pub(crate) fn check_binary(
         &mut self,
         op: BinaryOp,
@@ -1003,76 +1313,6 @@ impl<'a> Checker<'a> {
     ) -> Result<Type, String> {
         self.check_expr(left, None)?;
         self.check_expr(right, Some(&left.ty))?;
-        match op {
-            BinaryOp::Add => {
-                if left.ty == right.ty
-                    && (left.ty.is_int() || left.ty.is_float() || left.ty == Type::String)
-                {
-                    Ok(left.ty.clone())
-                } else {
-                    Err(format!("Invalid '+' operands: {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                if left.ty == right.ty
-                    && (left.ty.is_int() || (left.ty.is_float() && op != BinaryOp::Mod))
-                {
-                    Ok(left.ty.clone())
-                } else {
-                    Err(format!(
-                        "Invalid arithmetic {:?} operands: {} and {}",
-                        op, left.ty, right.ty
-                    ))
-                }
-            }
-            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
-            | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => {
-                if left.ty == Type::Int && right.ty == Type::Int {
-                    Ok(Type::Int)
-                } else {
-                    Err(format!("Bitwise op requires Int, got {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::Eq | BinaryOp::NotEq => {
-                if left.ty.is_assignable_to(&right.ty) || right.ty.is_assignable_to(&left.ty) {
-                    Ok(Type::Bool)
-                } else {
-                    Err(format!("Cannot compare {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                if left.ty == right.ty && (left.ty.is_int() || left.ty.is_float()) {
-                    Ok(Type::Bool)
-                } else {
-                    Err(format!("Cannot order-compare {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::And | BinaryOp::Or => {
-                if left.ty.is_bool() && right.ty.is_bool() {
-                    Ok(Type::Bool)
-                } else {
-                    Err(format!("Logical op requires Bool, got {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::Range => {
-                if left.ty.is_int() && right.ty.is_int() {
-                    Ok(Type::List(Box::new(Type::Int)))
-                } else {
-                    Err(format!("Range '..' requires Int, got {} and {}", left.ty, right.ty))
-                }
-            }
-            BinaryOp::Coalesce => match &left.ty {
-                Type::Optional(inner) => {
-                    if !right.ty.is_assignable_to(inner) {
-                        return Err(format!(
-                            "Coalesce fallback {} does not match {}",
-                            right.ty, inner
-                        ));
-                    }
-                    Ok((**inner).clone())
-                }
-                other => Ok(other.clone()),
-            },
-        }
+        Self::check_binary_types(op, &left.ty, &right.ty)
     }
 }

@@ -246,3 +246,81 @@ test "typed in-process pub/sub topic fan-out, slow-consumer eviction, and type s
     assert(topic.drop("example_orders_topic"))
     assert(fast.is_closed())
 }
+
+interface Describable {
+    func describe(self) -> String
+}
+
+struct LedgerEntry {
+    label: String
+    amount: Int
+}
+
+impl LedgerEntry {
+    func make(label: String, amount: Int) -> LedgerEntry {
+        return Self(label: label, amount: amount)
+    }
+}
+
+impl Describable for LedgerEntry {
+    func describe(self) -> String {
+        return "{self.label}:{self.amount}"
+    }
+}
+
+func render_entry<T: Describable>(x: T) -> String {
+    return x.describe()
+}
+
+func shipping_fee() -> Int {
+    return 500
+}
+
+func total_with_shipping(subtotal: Int) -> Int {
+    return subtotal + shipping_fee()
+}
+
+fixture base_amount() -> Int {
+    return 1000
+}
+
+test "CoW var field and index mutations with list.set" {
+    var entry = LedgerEntry.make("item", 100)
+    snap := entry
+    entry.amount += 25
+    assert_eq(entry.amount, 125)
+    assert_eq(snap.amount, 100)
+
+    var nums = [1, 2, 3]
+    nums_snap := nums
+    nums[1] = 20
+    nums[0] += 9
+    switch nums.set(2, 30) {
+        case IndexError(e): fail(e.message)
+        case _: assert(true)
+    }
+    assert_eq(nums[0] ?? 0, 10)
+    assert_eq(nums[1] ?? 0, 20)
+    assert_eq(nums[2] ?? 0, 30)
+    assert_eq(nums_snap[0] ?? 0, 1)
+    assert_eq(nums_snap[1] ?? 0, 2)
+    assert_eq(nums_snap[2] ?? 0, 3)
+}
+
+test "interfaces, user methods, and generic bounds" {
+    tax := LedgerEntry.make("tax", 42)
+    assert_eq(render_entry(tax), "tax:42")
+}
+
+test "table-driven discounts with fixture"(base_amount) for (pct, expected) in [(0, 1000), (15, 850), (100, 0)] {
+    assert_eq(apply_discount(base_amount, pct), expected)
+}
+
+test "test-only stub, mock_calls, and unstub" {
+    stub(shipping_fee, () => 0)
+    assert_eq(total_with_shipping(1000), 1000)
+    assert_eq(mock_calls(shipping_fee), 1)
+    unstub(shipping_fee)
+    assert_eq(total_with_shipping(1000), 1500)
+    assert_eq(mock_calls(shipping_fee), 0)
+}

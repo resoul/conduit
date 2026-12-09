@@ -449,7 +449,7 @@ pub(crate) fn subst_block(block: &mut Block, subst: &HashMap<String, TypeExpr>) 
                     subst_expr(e, subst);
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 subst_expr(target, subst);
                 subst_expr(value, subst);
             }
@@ -518,6 +518,13 @@ fn subst_pattern_type_name(name: &str, subst: &HashMap<String, TypeExpr>) -> Str
 
 fn subst_expr(expr: &mut Expr, subst: &HashMap<String, TypeExpr>) {
     match &mut expr.kind {
+        ExprKind::Ident(n) if n == "Self" => {
+            if let Some(TypeExpr::Named(rep) | TypeExpr::Generic { name: rep, .. }) =
+                subst.get("Self")
+            {
+                *n = rep.clone();
+            }
+        }
         ExprKind::Binary { left, right, .. } => {
             subst_expr(left, subst);
             subst_expr(right, subst);

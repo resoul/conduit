@@ -171,14 +171,38 @@ pub fn shake_unreachable_funcs(
                     queue.push_back(target);
                 }
             }
-        } else if let ItemKind::Test { body, .. } = &item.kind {
+        } else if let ItemKind::Test {
+            for_binding, body, ..
+        } = &item.kind
+        {
             let mut scopes = Vec::new();
             let mut refs = Vec::new();
+            if let Some((pat, iter_expr)) = for_binding {
+                collect_expr_refs(iter_expr, checked, &struct_fields, &mut scopes, &mut refs);
+                let mut loop_scope = HashSet::new();
+                crate::frontend::linker::bind_pat_names(pat, &mut loop_scope);
+                scopes.push(loop_scope);
+            }
             collect_block_refs(body, checked, &struct_fields, &mut scopes, &mut refs);
             for target in refs {
                 if reachable.insert(target.clone()) {
                     queue.push_back(target);
                 }
+            }
+        }
+    }
+    if program
+        .items
+        .iter()
+        .any(|it| matches!(it.kind, ItemKind::Test { .. }))
+    {
+        for hook_name in checked
+            .test_before_each_fns
+            .iter()
+            .chain(checked.test_after_each_fns.iter())
+        {
+            if reachable.insert(hook_name.clone()) {
+                queue.push_back(hook_name.clone());
             }
         }
     }
@@ -246,7 +270,7 @@ fn collect_block_refs(
                     top.insert(name.clone());
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 collect_expr_refs(target, checked, struct_fields, scopes, out);
                 collect_expr_refs(value, checked, struct_fields, scopes, out);
             }
@@ -549,7 +573,57 @@ pub(crate) fn expand_program_aliases(
             | ItemKind::Import { .. }
             | ItemKind::ExportList { .. }
             | ItemKind::Migration { .. } => {}
-            ItemKind::Test { body, .. } => expand_block_aliases(body, aliases)?,
+            ItemKind::Interface { methods, .. } => {
+                for m in methods {
+                    for p in &mut m.params {
+                        expand_type_expr(&mut p.ty, aliases, 0)?;
+                    }
+                    if let Some(rt) = &mut m.return_type {
+                        expand_type_expr(rt, aliases, 0)?;
+                    }
+                }
+            }
+            ItemKind::Impl {
+                target_type,
+                methods,
+                ..
+            } => {
+                expand_type_expr(target_type, aliases, 0)?;
+                for m in methods {
+                    if let ItemKind::Func {
+                        params,
+                        return_type,
+                        body,
+                        ..
+                    } = &mut m.kind
+                    {
+                        for p in params {
+                            expand_type_expr(&mut p.ty, aliases, 0)?;
+                        }
+                        if let Some(rt) = return_type {
+                            expand_type_expr(rt, aliases, 0)?;
+                        }
+                        expand_block_aliases(body, aliases)?;
+                    }
+                }
+            }
+            ItemKind::Test {
+                for_binding, body, ..
+            } => {
+                if let Some((_, iter_expr)) = for_binding {
+                    expand_expr_aliases(iter_expr, aliases)?;
+                }
+                expand_block_aliases(body, aliases)?;
+            }
+            ItemKind::BeforeEach { body } | ItemKind::AfterEach { body } => {
+                expand_block_aliases(body, aliases)?;
+            }
+            ItemKind::Fixture {
+                return_type, body, ..
+            } => {
+                expand_type_expr(return_type, aliases, 0)?;
+                expand_block_aliases(body, aliases)?;
+            }
             ItemKind::Job(j) => {
                 if let Some(rt) = &mut j.return_type {
                     expand_type_expr(rt, aliases, 0)?;
@@ -629,7 +703,7 @@ fn expand_block_aliases(
                     expand_expr_aliases(e, aliases)?;
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 expand_expr_aliases(target, aliases)?;
                 expand_expr_aliases(value, aliases)?;
             }

@@ -53,5 +53,6 @@
 - [Migrating to 0.4.0](guides/migrating-0.4.md)
 
 # Internals
+- [Security & Trust Boundaries](security.md)
 - [Architecture & Pipeline](internals/architecture.md)
 

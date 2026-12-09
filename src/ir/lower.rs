@@ -1,19 +1,34 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::frontend::ast::*;
 use crate::frontend::check::CheckedProgram;
-use crate::frontend::types::Type;
+use crate::frontend::types::{ModuleId, Type};
 use crate::ir::lower_loops::patch_jump;
+use crate::ir::lower_native::elem_tag_for;
 use crate::ir::{ClosureProto, FunctionProto, Module, PipelinePlan, RecordDesc};
 use crate::native::{JsonDecodePlan, JsonType};
-use crate::vm::opcode::Op;
-use crate::vm::value::Obj;
+use crate::vm::opcode::{EXT_COW_SET, EXT_MAP_INDEX, EXT_MAP_SET, EXT_TEST_MOCK, Op};
+use crate::vm::value::{Obj, SCHEMA_KEY_ERROR};
 
 /// Compile a type-checked AST program into an IR `Module`.
 pub fn compile_program(program: &Program, checked: &CheckedProgram) -> Result<Module, String> {
+    compile_program_with_coverage(program, checked, false, None)
+}
+
+/// Compile a type-checked AST program into an IR `Module`, optionally instrumenting statement/function coverage.
+pub fn compile_program_with_coverage(
+    program: &Program,
+    checked: &CheckedProgram,
+    coverage: bool,
+    root_source_name: Option<&str>,
+) -> Result<Module, String> {
     let mut mc = ModuleCompiler::new(checked);
+    mc.coverage_enabled = coverage;
+    mc.root_source_name = root_source_name.map(str::to_string);
     mc.compile_all(program)?;
-    inline_scalar_leaves(&mut mc.module.functions);
+    if !coverage && mc.module.tests.is_empty() {
+        inline_scalar_leaves(&mut mc.module.functions);
+    }
     Ok(mc.module)
 }
 
@@ -348,6 +363,11 @@ pub(crate) struct ModuleCompiler<'a> {
     desc_cache: HashMap<(u32, Vec<u16>, Vec<u16>), u32>,
     closure_counter: usize,
     pub(crate) email_fn_id: Option<u32>,
+    pub(crate) coverage_enabled: bool,
+    pub(crate) root_source_name: Option<String>,
+    pub(crate) current_cov_file: Option<u16>,
+    coverage_file_map: HashMap<String, u16>,
+    coverage_line_set: HashSet<(u16, u32)>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -383,6 +403,27 @@ impl<'a> ModuleCompiler<'a> {
             desc_cache: HashMap::new(),
             closure_counter: 0,
             email_fn_id: None,
+            coverage_enabled: false,
+            root_source_name: None,
+            current_cov_file: None,
+            coverage_file_map: HashMap::new(),
+            coverage_line_set: HashSet::new(),
+        }
+    }
+
+    fn intern_coverage_file(&mut self, path: &str) -> u16 {
+        if let Some(&idx) = self.coverage_file_map.get(path) {
+            return idx;
+        }
+        let idx = self.module.coverage_files.len().min(u16::MAX as usize) as u16;
+        self.module.coverage_files.push(path.to_string());
+        self.coverage_file_map.insert(path.to_string(), idx);
+        idx
+    }
+
+    pub(crate) fn record_coverage_line(&mut self, file_idx: u16, line: u32) {
+        if self.coverage_line_set.insert((file_idx, line)) {
+            self.module.coverage_lines.push((file_idx, line));
         }
     }
 
@@ -394,6 +435,24 @@ impl<'a> ModuleCompiler<'a> {
             } = &item.kind
             {
                 let sig = self.checked.funcs[fn_idx].clone();
+                let is_synthetic_test_helper = name.starts_with("__cdt_before_each_")
+                    || name.starts_with("__cdt_after_each_")
+                    || name.starts_with("__cdt_fixture_");
+                self.current_cov_file = if self.coverage_enabled && !is_synthetic_test_helper {
+                    let src_name = item
+                        .source_file
+                        .as_deref()
+                        .or(self.root_source_name.as_deref())
+                        .unwrap_or("<main>")
+                        .to_string();
+                    let fidx = self.intern_coverage_file(&src_name);
+                    self.module
+                        .coverage_funcs
+                        .push((fn_idx as u32, fidx, name.clone()));
+                    Some(fidx)
+                } else {
+                    None
+                };
                 let proto = self.lower_function(
                     name,
                     Some(fn_idx as u32),
@@ -404,6 +463,7 @@ impl<'a> ModuleCompiler<'a> {
                     &[],
                     &[],
                 )?;
+                self.current_cov_file = None;
                 self.module.functions[fn_idx] = proto;
                 fn_idx += 1;
             }
@@ -465,7 +525,7 @@ impl<'a> ModuleCompiler<'a> {
         self.module.migrations.sort_by_key(|m| m.version);
         let mut test_idx = 0usize;
         for item in &program.items {
-            if let ItemKind::Test { name, body } = &item.kind {
+            if let ItemKind::Test { name, body, .. } = &item.kind {
                 let test_proto = self.lower_function(
                     &format!("__cdt_test_{}", test_idx),
                     None,
@@ -548,6 +608,18 @@ impl<'a> ModuleCompiler<'a> {
             });
         }
         self.module.populate_lifecycle_hooks();
+        self.module.test_before_each = self
+            .checked
+            .test_before_each_fns
+            .iter()
+            .filter_map(|n| self.checked.func_by_name.get(n).copied())
+            .collect();
+        self.module.test_after_each = self
+            .checked
+            .test_after_each_fns
+            .iter()
+            .filter_map(|n| self.checked.func_by_name.get(n).copied())
+            .collect();
         Ok(())
     }
 
@@ -1100,6 +1172,19 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
     pub(crate) fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         self.reset_temps();
+        if let Some(fidx) = self.mc.current_cov_file
+            && stmt.span.line > 0
+        {
+            let line = stmt.span.line as u32;
+            self.mc.record_coverage_line(fidx, line);
+            self.ops.push(Op::ExtOp {
+                kind: EXT_TEST_MOCK,
+                aux: 3,
+                a: fidx,
+                b: (line >> 16) as u16,
+                c: (line & 0xFFFF) as u16,
+            });
+        }
         let skey = stmt as *const Stmt as usize;
         match &stmt.kind {
             StmtKind::Define { name, value } => {
@@ -1130,17 +1215,42 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 };
                 self.lower_pattern_bind(pattern, &value.ty, reg, is_scalar)?;
             }
-            StmtKind::Assign { target, value } => {
-                let ExprKind::Ident(name) = &target.kind else {
-                    return Err("Only variable assignment is supported in Stage M4".to_string());
-                };
-                let (slot, _) = self
-                    .lookup_local(name)
-                    .ok_or_else(|| format!("Undefined variable '{}' in assign", name))?;
-                if slot.is_scalar && self.try_lower_inplace_scalar_assign(name, slot.reg, value)? {
-                    return Ok(());
+            StmtKind::Assign { target, op, value } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    let (slot, _) = self
+                        .lookup_local(name)
+                        .ok_or_else(|| format!("Undefined variable '{}' in assign", name))?;
+                    if let Some(bin_op) = *op {
+                        let mut syn_ty = target.ty.clone();
+                        if syn_ty == Type::Any {
+                            syn_ty = value.ty.clone();
+                        }
+                        let syn = Expr {
+                            kind: ExprKind::Binary {
+                                op: bin_op,
+                                left: Box::new(target.clone()),
+                                right: Box::new(value.clone()),
+                            },
+                            span: stmt.span,
+                            ty: syn_ty,
+                        };
+                        if slot.is_scalar
+                            && self.try_lower_inplace_scalar_assign(name, slot.reg, &syn)?
+                        {
+                            return Ok(());
+                        }
+                        self.lower_into_slot(&syn, slot)?;
+                    } else {
+                        if slot.is_scalar
+                            && self.try_lower_inplace_scalar_assign(name, slot.reg, value)?
+                        {
+                            return Ok(());
+                        }
+                        self.lower_into_slot(value, slot)?;
+                    }
+                } else {
+                    self.lower_cow_assign(target, *op, value)?;
                 }
-                self.lower_into_slot(value, slot)?;
             }
             StmtKind::Return(opt) => {
                 if self.has_defer {
@@ -1375,6 +1485,323 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             StmtKind::Expr(e) => self.lower_expr_discard(e)?,
         }
+        Ok(())
+    }
+
+    fn lower_map_read_trap(
+        &mut self,
+        map_o: u16,
+        k_ty: &Type,
+        v_ty: &Type,
+        key_reg: u16,
+    ) -> Result<u16, String> {
+        let res_o = self.alloc_temp_o();
+        let aux = (elem_tag_for(k_ty) << 4) | elem_tag_for(v_ty);
+        self.ops.push(Op::ExtOp {
+            kind: EXT_MAP_INDEX,
+            aux,
+            a: res_o,
+            b: map_o,
+            c: key_reg,
+        });
+        let is_err = self.alloc_temp_s();
+        self.ops.push(Op::IsTypeObj {
+            dst_s: is_err,
+            src_obj: res_o,
+            expected_tag: SCHEMA_KEY_ERROR,
+        });
+        let ok_pc = self.ops.len();
+        self.ops.push(Op::JumpIfFalse { cond: is_err, target: 0 });
+        self.ops.push(Op::ExtOp {
+            kind: EXT_COW_SET,
+            aux: 9,
+            a: res_o,
+            b: 0,
+            c: 0,
+        });
+        self.patch_here(ok_pc);
+        if v_ty.is_scalar() {
+            let dst_s = self.alloc_temp_s();
+            self.ops.push(Op::UnboxScalar { dst_s, src_obj: res_o });
+            Ok(dst_s)
+        } else {
+            Ok(res_o)
+        }
+    }
+
+    fn lower_cow_assign(
+        &mut self,
+        target: &Expr,
+        op: Option<BinaryOp>,
+        value: &Expr,
+    ) -> Result<(), String> {
+        enum Step {
+            Field {
+                slot_idx: u16,
+                is_scalar: bool,
+                ty: Type,
+            },
+            ListElem {
+                idx_s: u16,
+                elem_ty: Type,
+            },
+            MapElem {
+                key_reg: u16,
+                key_ty: Type,
+                val_ty: Type,
+            },
+        }
+
+        let mut nodes = Vec::new();
+        let mut cur = target;
+        let root_name = loop {
+            match &cur.kind {
+                ExprKind::Ident(n) => break n.clone(),
+                ExprKind::Member { target: inner, .. }
+                | ExprKind::Index { target: inner, .. } => {
+                    nodes.push(cur);
+                    cur = inner;
+                }
+                _ => return Err("Unsupported assignment target".to_string()),
+            }
+        };
+        nodes.reverse();
+
+        let (root_slot, root_ty) = self
+            .lookup_local(&root_name)
+            .ok_or_else(|| format!("Undefined variable '{}' in assign", root_name))?;
+        if root_slot.is_scalar {
+            return Err("Cannot mutate field/element of scalar variable".to_string());
+        }
+
+        let mut container_regs = vec![root_slot.reg];
+        let mut steps = Vec::with_capacity(nodes.len());
+        let mut cur_ty = root_ty;
+
+        for (i, node) in nodes.iter().enumerate() {
+            let cur_o = *container_regs.last().unwrap();
+            let is_last = i + 1 == nodes.len();
+            match &node.kind {
+                ExprKind::Member { field, .. } => {
+                    let Type::Custom(tid) = &cur_ty else {
+                        return Err(format!("Expected struct type in field assign, got {}", cur_ty));
+                    };
+                    if tid.module != ModuleId::Program {
+                        return Err(format!("Cannot mutate field of non-program type {}", tid));
+                    }
+                    let sid = self.mc.checked.struct_by_name[&tid.name];
+                    let rf = self.mc.checked.structs[sid]
+                        .field(field)
+                        .ok_or_else(|| format!("Unknown field '{}'", field))?
+                        .clone();
+                    if !is_last {
+                        let next_o = self.alloc_temp_o();
+                        self.ops.push(Op::GetFieldObj {
+                            dst_obj: next_o,
+                            rec_obj: cur_o,
+                            field_idx: rf.slot_idx,
+                        });
+                        container_regs.push(next_o);
+                    }
+                    cur_ty = rf.ty.clone();
+                    steps.push(Step::Field {
+                        slot_idx: rf.slot_idx,
+                        is_scalar: rf.is_scalar,
+                        ty: rf.ty,
+                    });
+                }
+                ExprKind::Index { index, .. } => match &cur_ty {
+                    Type::List(elem_ty) => {
+                        let elem_ty = (**elem_ty).clone();
+                        let idx_s = self.lower_scalar(index)?;
+                        if !is_last {
+                            let next_o = self.alloc_temp_o();
+                            self.ops.push(Op::ExtOp {
+                                kind: EXT_COW_SET,
+                                aux: 7,
+                                a: next_o,
+                                b: cur_o,
+                                c: idx_s,
+                            });
+                            container_regs.push(next_o);
+                        }
+                        cur_ty = elem_ty.clone();
+                        steps.push(Step::ListElem { idx_s, elem_ty });
+                    }
+                    Type::Map(k_ty, v_ty) => {
+                        let k_ty = (**k_ty).clone();
+                        let v_ty = (**v_ty).clone();
+                        let key_reg = if k_ty.is_scalar() {
+                            self.lower_scalar(index)?
+                        } else {
+                            self.lower_obj(index)?
+                        };
+                        if !is_last {
+                            let next_o = self.lower_map_read_trap(cur_o, &k_ty, &v_ty, key_reg)?;
+                            container_regs.push(next_o);
+                        }
+                        cur_ty = v_ty.clone();
+                        steps.push(Step::MapElem {
+                            key_reg,
+                            key_ty: k_ty,
+                            val_ty: v_ty,
+                        });
+                    }
+                    other => {
+                        return Err(format!("Unsupported index target type {}", other));
+                    }
+                },
+                _ => unreachable!(),
+            }
+        }
+
+        let leaf_container = *container_regs.last().unwrap();
+        let leaf_step = steps.last().unwrap();
+        let leaf_ty = match leaf_step {
+            Step::Field { ty, .. } => ty.clone(),
+            Step::ListElem { elem_ty, .. } => elem_ty.clone(),
+            Step::MapElem { val_ty, .. } => val_ty.clone(),
+        };
+
+        let mut val_reg = if let Some(bin_op) = op {
+            let cur_val_reg = match leaf_step {
+                Step::Field { slot_idx, is_scalar, .. } => {
+                    if *is_scalar {
+                        let dst_s = self.alloc_temp_s();
+                        self.ops.push(Op::GetFieldScalar {
+                            dst_s,
+                            rec_obj: leaf_container,
+                            field_idx: *slot_idx,
+                        });
+                        dst_s
+                    } else {
+                        let dst_obj = self.alloc_temp_o();
+                        self.ops.push(Op::GetFieldObj {
+                            dst_obj,
+                            rec_obj: leaf_container,
+                            field_idx: *slot_idx,
+                        });
+                        dst_obj
+                    }
+                }
+                Step::ListElem { idx_s, elem_ty } => {
+                    let aux = if elem_ty.is_int() || elem_ty.is_bool() {
+                        5
+                    } else if elem_ty.is_float() {
+                        6
+                    } else {
+                        7
+                    };
+                    let dst = if elem_ty.is_scalar() {
+                        self.alloc_temp_s()
+                    } else {
+                        self.alloc_temp_o()
+                    };
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_COW_SET,
+                        aux,
+                        a: dst,
+                        b: leaf_container,
+                        c: *idx_s,
+                    });
+                    dst
+                }
+                Step::MapElem { key_reg, key_ty, val_ty } => {
+                    self.lower_map_read_trap(leaf_container, key_ty, val_ty, *key_reg)?
+                }
+            };
+
+            if leaf_ty.is_scalar() {
+                let rhs_s = self.lower_scalar(value)?;
+                let dst = self.alloc_temp_s();
+                let op_instr = match (leaf_ty.is_int(), bin_op) {
+                    (true, BinaryOp::Add) => Op::AddInt { dst, a: cur_val_reg, b: rhs_s },
+                    (true, BinaryOp::Sub) => Op::SubInt { dst, a: cur_val_reg, b: rhs_s },
+                    (true, BinaryOp::Mul) => Op::MulInt { dst, a: cur_val_reg, b: rhs_s },
+                    (true, BinaryOp::Div) => Op::DivInt { dst, a: cur_val_reg, b: rhs_s },
+                    (true, BinaryOp::Mod) => Op::ModInt { dst, a: cur_val_reg, b: rhs_s },
+                    (false, BinaryOp::Add) => Op::AddFloat { dst, a: cur_val_reg, b: rhs_s },
+                    (false, BinaryOp::Sub) => Op::SubFloat { dst, a: cur_val_reg, b: rhs_s },
+                    (false, BinaryOp::Mul) => Op::MulFloat { dst, a: cur_val_reg, b: rhs_s },
+                    (false, BinaryOp::Div) => Op::DivFloat { dst, a: cur_val_reg, b: rhs_s },
+                    _ => return Err(format!("Unsupported compound op {:?} on {}", bin_op, leaf_ty)),
+                };
+                self.ops.push(op_instr);
+                dst
+            } else if leaf_ty == Type::String && bin_op == BinaryOp::Add {
+                let rhs_o = self.lower_obj(value)?;
+                let dst_obj = self.alloc_temp_o();
+                self.ops.push(Op::StrConcat {
+                    dst_obj,
+                    a_obj: cur_val_reg,
+                    b_obj: rhs_o,
+                });
+                dst_obj
+            } else {
+                return Err(format!("Unsupported compound op {:?} on {}", bin_op, leaf_ty));
+            }
+        } else if leaf_ty.is_scalar() {
+            self.lower_scalar(value)?
+        } else {
+            self.lower_obj(value)?
+        };
+
+        for j in (0..steps.len()).rev() {
+            let cont_o = container_regs[j];
+            match &steps[j] {
+                Step::Field { slot_idx, is_scalar, .. } => {
+                    let is_sc = *is_scalar && j + 1 == steps.len();
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_COW_SET,
+                        aux: u8::from(!is_sc),
+                        a: cont_o,
+                        b: *slot_idx,
+                        c: val_reg,
+                    });
+                }
+                Step::ListElem { idx_s, elem_ty } => {
+                    let aux = if j + 1 < steps.len() || !elem_ty.is_scalar() {
+                        4
+                    } else if elem_ty.is_int() || elem_ty.is_bool() {
+                        2
+                    } else {
+                        3
+                    };
+                    self.ops.push(Op::ExtOp {
+                        kind: EXT_COW_SET,
+                        aux,
+                        a: cont_o,
+                        b: *idx_s,
+                        c: val_reg,
+                    });
+                }
+                Step::MapElem { key_reg, key_ty, val_ty } => {
+                    if *key_ty == Type::Int && *val_ty == Type::Int && j + 1 == steps.len() {
+                        self.ops.push(Op::MapSetIntInt {
+                            map_obj: cont_o,
+                            key_s: *key_reg,
+                            val_s: val_reg,
+                        });
+                    } else {
+                        let v_tag = if j + 1 < steps.len() {
+                            0
+                        } else {
+                            elem_tag_for(val_ty)
+                        };
+                        let aux = (elem_tag_for(key_ty) << 4) | v_tag;
+                        self.ops.push(Op::ExtOp {
+                            kind: EXT_MAP_SET,
+                            aux,
+                            a: cont_o,
+                            b: *key_reg,
+                            c: val_reg,
+                        });
+                    }
+                }
+            }
+            val_reg = cont_o;
+        }
+
         Ok(())
     }
 }

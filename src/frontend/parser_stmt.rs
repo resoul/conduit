@@ -57,7 +57,14 @@ impl Parser {
                 let span = expr.span;
                 if self.match_token(&TokenKind::Assign) {
                     let value = self.parse_expr()?;
-                    Ok(Stmt::new(StmtKind::Assign { target: expr, value }, span))
+                    Ok(Stmt::new(
+                        StmtKind::Assign {
+                            target: expr,
+                            op: None,
+                            value,
+                        },
+                        span,
+                    ))
                 } else if let Some(op) = match self.peek().kind {
                     TokenKind::PlusEq => Some(BinaryOp::Add),
                     TokenKind::MinusEq => Some(BinaryOp::Sub),
@@ -68,15 +75,14 @@ impl Parser {
                 } {
                     self.bump();
                     let rhs = self.parse_expr()?;
-                    let value = Expr::new(
-                        ExprKind::Binary {
-                            op,
-                            left: Box::new(expr.clone()),
-                            right: Box::new(rhs),
+                    Ok(Stmt::new(
+                        StmtKind::Assign {
+                            target: expr,
+                            op: Some(op),
+                            value: rhs,
                         },
                         span,
-                    );
-                    Ok(Stmt::new(StmtKind::Assign { target: expr, value }, span))
+                    ))
                 } else {
                     Ok(Stmt::new(StmtKind::Expr(expr), span))
                 }
@@ -260,7 +266,7 @@ impl Parser {
         ))
     }
 
-    fn validate_for_pattern(pat: &Pattern) -> Result<(), ParserError> {
+    pub(super) fn validate_for_pattern(pat: &Pattern) -> Result<(), ParserError> {
         match &pat.kind {
             PatternKind::Ident(name) if !name.contains('.') => Ok(()),
             PatternKind::Wildcard => Ok(()),
@@ -404,7 +410,7 @@ impl Parser {
         }
     }
 
-    fn parse_pattern(&mut self) -> Result<Pattern, ParserError> {
+    pub(super) fn parse_pattern(&mut self) -> Result<Pattern, ParserError> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::KwNil => {

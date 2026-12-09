@@ -1085,3 +1085,239 @@ test "ws spawn tasks wake immediately on client close and app stop" {{
 
     let _ = fs::remove_dir_all(&dir_path);
 }
+
+#[test]
+fn cli_pkg_new_init_add_update_and_lockfile_verification() {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("conduit_pkg_e2e_{}_{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. conduit init in a library directory
+    let lib_dir = root.join("mathlib");
+    fs::create_dir_all(lib_dir.join("src")).unwrap();
+    fs::write(
+        lib_dir.join("src/lib.cdt"),
+        "export func square(x: Int) -> Int {\n    return x * x\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_dir.join("src/extra.cdt"),
+        "export func cube(x: Int) -> Int {\n    return x * x * x\n}\n",
+    )
+    .unwrap();
+    let init_out = Command::new(conduit_bin())
+        .args(["init", lib_dir.to_str().unwrap(), "--name", "mathlib"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(lib_dir.join("conduit.toml").is_file());
+    assert!(lib_dir.join("conduit.lock").is_file());
+
+    // 2. conduit new myapp
+    let new_out = Command::new(conduit_bin())
+        .current_dir(&root)
+        .args(["new", "myapp"])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    let app_dir = root.join("myapp");
+    assert!(app_dir.join("conduit.toml").is_file());
+    assert!(app_dir.join("src/main.cdt").is_file());
+    assert!(app_dir.join("tests/main_test.cdt").is_file());
+
+    // Run scaffolded tests first
+    let test_init = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["test"])
+        .output()
+        .unwrap();
+    assert!(
+        test_init.status.success(),
+        "scaffold test failed: {}",
+        String::from_utf8_lossy(&test_init.stdout)
+    );
+
+    // 3. conduit add mathlib --path ../mathlib
+    let add_out = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["add", "mathlib", "--path", "../mathlib"])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    // Use both bare package entry ("mathlib") and subpath ("mathlib/extra")
+    fs::write(
+        app_dir.join("src/main.cdt"),
+        "import { square } from \"mathlib\"\nimport { cube } from \"mathlib/extra\"\nexport func main() -> Void {\n    s := square(4)\n    c := cube(3)\n    print(\"{s}:{c}\")\n}\n",
+    )
+    .unwrap();
+
+    let run_out = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["run", "src/main.cdt"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "16:27");
+
+    // 4. Modify dependency -> lockfile detects drift until `conduit update`
+    fs::write(
+        lib_dir.join("src/lib.cdt"),
+        "export func square(x: Int) -> Int {\n    return x * x + 1\n}\n",
+    )
+    .unwrap();
+    let check_fail = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["check", "src/main.cdt"])
+        .output()
+        .unwrap();
+    assert!(!check_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&check_fail.stderr).contains("checksum mismatch"),
+        "expected lockfile checksum mismatch, got: {}",
+        String::from_utf8_lossy(&check_fail.stderr)
+    );
+
+    let upd_out = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["update"])
+        .output()
+        .unwrap();
+    assert!(
+        upd_out.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+
+    let run_out2 = Command::new(conduit_bin())
+        .current_dir(&app_dir)
+        .args(["run", "src/main.cdt"])
+        .output()
+        .unwrap();
+    assert!(run_out2.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out2.stdout).trim(), "17:27");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_test_hooks_table_mock_and_coverage() {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("conduit_cov_e2e_{}_{}", std::process::id(), n));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let marker_file = dir.join("hooks.log");
+    let pass_cdt = dir.join("math_test.cdt");
+    fs::write(
+        &pass_cdt,
+        format!(
+            r#"
+import * as fs from "cdt.fs"
+
+func helper_rate() -> Int {{
+    return 10
+}}
+
+func covered_calc(x: Int) -> Int {{
+    y := x + helper_rate()
+    return y
+}}
+
+func unused_branch(x: Int) -> Int {{
+    a := x * 2
+    b := a + 1
+    return b
+}}
+
+fixture seed_val() -> Int {{
+    return 5
+}}
+
+before_each {{
+    stub(helper_rate, () => 20)
+    _b := fs.append_text("{marker}", "B\n")
+}}
+
+after_each {{
+    unstub(helper_rate)
+    _a := fs.append_text("{marker}", "A\n")
+}}
+
+test "table calc"(seed_val) for (input, expected) in [(1, 26), (3, 28)] {{
+    assert_eq(covered_calc(seed_val + input), expected)
+}}
+
+test "calls tracked" {{
+    assert_eq(covered_calc(0), 20)
+    assert_eq(mock_calls(helper_rate), 1)
+}}
+"#,
+            marker = marker_file.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(conduit_bin())
+        .args(["test", pass_cdt.to_str().unwrap(), "--coverage", "--allow-write"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("2 passed; 0 failed"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Coverage summary:"), "stdout:\n{stdout}");
+    assert!(stdout.contains("TOTAL  lines:"), "stdout:\n{stdout}");
+    // helper_rate stubbed + unused_branch not called, so covered_calc is hit (funcs >= 1, < total)
+    assert!(stdout.contains("funcs: 1/3"), "stdout:\n{stdout}");
+
+    let log_content = fs::read_to_string(&marker_file).unwrap();
+    assert_eq!(log_content, "B\nA\nB\nA\n");
+
+    // Verify after_each runs even when a test assertion fails
+    let fail_marker = dir.join("fail_after.log");
+    let fail_cdt = dir.join("fail_hook_test.cdt");
+    fs::write(
+        &fail_cdt,
+        format!(
+            r#"
+import * as fs from "cdt.fs"
+
+after_each {{
+    _c := fs.append_text("{marker}", "CLEANED\n")
+}}
+
+test "intentional failure" {{
+    assert_eq(1, 2)
+}}
+"#,
+            marker = fail_marker.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let fail_out = Command::new(conduit_bin())
+        .args(["test", fail_cdt.to_str().unwrap(), "--allow-write"])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert_eq!(fs::read_to_string(&fail_marker).unwrap(), "CLEANED\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}

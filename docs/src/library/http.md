@@ -171,6 +171,13 @@ Server settings resolve with **`CONDUIT_HTTP_*` environment variables > `Router`
 
 When per-IP limits, reactor capacity, worker queues, or the password-hashing concurrency gate are saturated, the server sheds excess requests with `503 Service Unavailable` and `Retry-After: 1`.
 
+### Deployment, TLS & HTTP/2 (Reverse Proxy)
+
+The built-in `http` server speaks **plaintext HTTP/1.1** (and RFC 6455 WebSocket upgrades) and is designed to run behind a reverse proxy such as **Caddy**, **nginx**, or **Envoy** in production:
+- Terminate **TLS** and **HTTP/2** (or HTTP/3) at the reverse proxy and forward plaintext HTTP/1.1 / WS connections to Conduit on loopback or a private network.
+- Configure `r.trusted_proxies(["127.0.0.1/32", "10.0.0.0/8"])` (or `CONDUIT_HTTP_TRUSTED_PROXIES`) so rate limiting and `access_log` resolve `remote_ip` right-to-left from `X-Forwarded-For` only for trusted proxy hops.
+- Client-side `http.get` / `http.Client` and `ws.connect` support `https://` and `wss://` directly via Conduit's built-in TLS 1.2/1.3 client. See [Security & Trust Boundaries](../security.md).
+
 ## `Request` Helper Methods
 
 | Method | Signature | Description |

@@ -35,7 +35,18 @@ Mutable `var` bindings support compound assignment operators:
 
 * Numeric `Int` and `Float`: `+=`, `-=`, `*=`, `/=`, `%=` (`Int` and `Float` remain strictly typed—no implicit mixing).
 * `String`: `+=` appends another `String`.
-* Bindings declared with `:=`, `const`, function/closure parameters, struct fields, and index expressions cannot be mutated.
+* Bindings declared with `:=`, `const`, and function/closure parameters are immutable.
+* Fields and collection elements on a `var` binding (`p.x = 1`, `p.x += 2`, `xs[0] = 9`, `m["k"] = "v"`, including nested chains like `grid[r][c] += 1`) mutate with **copy-on-write (CoW)** semantics: any copied value preserves its prior snapshot.
+
+```conduit
+struct Point { x: Int, y: Int }
+
+var p := Point(x: 1, y: 2)
+snapshot := p
+p.x = 10
+p.y += 5
+// p is Point(10, 7); snapshot remains Point(1, 2)
+```
 
 ### Summary of Reassignment Rules
 

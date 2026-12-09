@@ -196,6 +196,17 @@ impl Parser {
             });
         }
         let mut item = match &tok.kind {
+            TokenKind::Ident(kw) if kw == "interface" => self.parse_interface_item(is_exported),
+            TokenKind::Ident(kw) if kw == "impl" => {
+                if is_exported {
+                    return Err(ParserError {
+                        message: "'export' cannot be applied to 'impl' (export the target type or interface instead)"
+                            .to_string(),
+                        span: export_span.unwrap_or(tok.span),
+                    });
+                }
+                self.parse_impl_item()
+            }
             TokenKind::KwFunc => self.parse_func_item(is_exported, is_validator),
             TokenKind::KwStruct => self.parse_struct_item(is_exported),
             TokenKind::KwType => self.parse_type_alias_item(is_exported),
@@ -215,6 +226,15 @@ impl Parser {
                 self.parse_lifecycle_item(is_exported, export_span)
             }
             TokenKind::Ident(kw) if kw == "test" => self.parse_test_item(is_exported, export_span),
+            TokenKind::Ident(kw) if kw == "before_each" => {
+                self.parse_hook_item(is_exported, export_span, true)
+            }
+            TokenKind::Ident(kw) if kw == "after_each" => {
+                self.parse_hook_item(is_exported, export_span, false)
+            }
+            TokenKind::Ident(kw) if kw == "fixture" => {
+                self.parse_fixture_item(is_exported, export_span)
+            }
             TokenKind::KwImport => {
                 if is_exported {
                     return Err(ParserError {
@@ -386,9 +406,86 @@ impl Parser {
                 });
             }
         };
+        let mut fixtures = Vec::new();
+        if self.match_token(&TokenKind::LParen) {
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let (fname, _) = self.expect_ident()?;
+                fixtures.push(fname);
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        let for_binding = if self.match_token(&TokenKind::KwFor) {
+            let pattern = self.parse_pattern()?;
+            Self::validate_for_pattern(&pattern)?;
+            self.expect(&TokenKind::KwIn)?;
+            let iterable = self.parse_expr()?;
+            Some((pattern, iterable))
+        } else {
+            None
+        };
         let body = self.parse_block()?;
         Ok(Item::new_exported(
-            ItemKind::Test { name, body },
+            ItemKind::Test {
+                name,
+                fixtures,
+                for_binding,
+                body,
+            },
+            start_span,
+            false,
+        ))
+    }
+
+    fn parse_hook_item(
+        &mut self,
+        is_exported: bool,
+        export_span: Option<Span>,
+        is_before: bool,
+    ) -> Result<Item, ParserError> {
+        let start_span = self.bump().span;
+        if is_exported {
+            return Err(ParserError {
+                message: "'export' cannot be applied to test hooks".to_string(),
+                span: export_span.unwrap_or(start_span),
+            });
+        }
+        let body = self.parse_block()?;
+        let kind = if is_before {
+            ItemKind::BeforeEach { body }
+        } else {
+            ItemKind::AfterEach { body }
+        };
+        Ok(Item::new_exported(kind, start_span, false))
+    }
+
+    fn parse_fixture_item(
+        &mut self,
+        is_exported: bool,
+        export_span: Option<Span>,
+    ) -> Result<Item, ParserError> {
+        let start_span = self.bump().span;
+        if is_exported {
+            return Err(ParserError {
+                message: "'export' cannot be applied to 'fixture'".to_string(),
+                span: export_span.unwrap_or(start_span),
+            });
+        }
+        let (name, _) = self.expect_ident()?;
+        if self.match_token(&TokenKind::LParen) {
+            self.expect(&TokenKind::RParen)?;
+        }
+        self.expect(&TokenKind::Arrow)?;
+        let return_type = self.parse_type_expr()?;
+        let body = self.parse_block()?;
+        Ok(Item::new_exported(
+            ItemKind::Fixture {
+                name,
+                return_type,
+                body,
+            },
             start_span,
             false,
         ))
@@ -538,9 +635,32 @@ impl Parser {
     }
 
     pub(super) fn parse_param_list(&mut self) -> Result<Vec<Param>, ParserError> {
+        let (_, params) = self.parse_param_list_with_self(false)?;
+        Ok(params)
+    }
+
+    pub(super) fn parse_param_list_with_self(
+        &mut self,
+        allow_self: bool,
+    ) -> Result<(bool, Vec<Param>), ParserError> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
         let mut seen_default = false;
+        let mut has_self = false;
+        if allow_self
+            && matches!(&self.peek().kind, TokenKind::Ident(s) if s == "self")
+            && self.peek_ahead(1).kind != TokenKind::Colon
+        {
+            let self_span = self.bump().span;
+            has_self = true;
+            params.push(Param {
+                name: "self".to_string(),
+                ty: TypeExpr::Named("Self".to_string()),
+                default: None,
+                span: self_span,
+            });
+            let _ = self.match_token(&TokenKind::Comma);
+        }
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
             let (name, span) = self.expect_ident()?;
             self.expect(&TokenKind::Colon)?;
@@ -566,7 +686,7 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(params)
+        Ok((has_self, params))
     }
 
     pub(super) fn parse_params_and_return_type(
@@ -581,9 +701,11 @@ impl Parser {
         Ok((params, return_type))
     }
 
-    pub(super) fn parse_type_params(&mut self) -> Result<Vec<String>, ParserError> {
+    pub(super) fn parse_type_params(
+        &mut self,
+    ) -> Result<(Vec<String>, TypeBounds), ParserError> {
         if !self.match_token(&TokenKind::Lt) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if self.check(&TokenKind::Gt) {
             return Err(ParserError {
@@ -592,6 +714,7 @@ impl Parser {
             });
         }
         let mut params = Vec::new();
+        let mut all_bounds = Vec::new();
         let mut seen = HashSet::new();
         while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
             let (param_name, param_span) = self.expect_ident()?;
@@ -600,6 +723,19 @@ impl Parser {
                     message: format!("Duplicate type parameter '{}'", param_name),
                     span: param_span,
                 });
+            }
+            if self.match_token(&TokenKind::Colon) {
+                let mut bounds = Vec::new();
+                loop {
+                    let (b, _) = self.expect_ident()?;
+                    if !bounds.contains(&b) {
+                        bounds.push(b);
+                    }
+                    if !self.match_token(&TokenKind::Plus) {
+                        break;
+                    }
+                }
+                all_bounds.push((param_name.clone(), bounds));
             }
             params.push(param_name);
             if !self.match_token(&TokenKind::Comma) {
@@ -613,7 +749,7 @@ impl Parser {
             });
         }
         self.expect(&TokenKind::Gt)?;
-        Ok(params)
+        Ok((params, all_bounds))
     }
 
     fn parse_func_item(
@@ -623,13 +759,14 @@ impl Parser {
     ) -> Result<Item, ParserError> {
         let start_span = self.expect(&TokenKind::KwFunc)?.span;
         let (name, _) = self.expect_ident()?;
-        let type_params = self.parse_type_params()?;
+        let (type_params, type_bounds) = self.parse_type_params()?;
         let (params, return_type) = self.parse_params_and_return_type()?;
         let body = self.parse_block()?;
         Ok(Item::new_exported(
             ItemKind::Func {
                 name,
                 type_params,
+                type_bounds,
                 params,
                 return_type,
                 body,
@@ -640,10 +777,103 @@ impl Parser {
         ))
     }
 
+    fn parse_interface_item(&mut self, is_exported: bool) -> Result<Item, ParserError> {
+        let start_span = self.bump().span; // consume 'interface'
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let m_span = self.expect(&TokenKind::KwFunc)?.span;
+            let (mname, _) = self.expect_ident()?;
+            let (has_self, params) = self.parse_param_list_with_self(true)?;
+            if params.iter().any(|p| p.default.is_some()) {
+                return Err(ParserError {
+                    message: format!("Interface method '{}.{}' cannot specify default parameter values", name, mname),
+                    span: m_span,
+                });
+            }
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            methods.push(InterfaceMethodSig {
+                name: mname,
+                has_self,
+                params,
+                return_type,
+                span: m_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Item::new_exported(
+            ItemKind::Interface { name, methods },
+            start_span,
+            is_exported,
+        ))
+    }
+
+    fn parse_impl_item(&mut self) -> Result<Item, ParserError> {
+        let start_span = self.bump().span; // consume 'impl'
+        let (type_params, type_bounds) = self.parse_type_params()?;
+        let first_ty = self.parse_type_expr()?;
+        let (interface_name, target_type) = if self.match_token(&TokenKind::KwFor) {
+            let TypeExpr::Named(iface) = first_ty else {
+                return Err(ParserError {
+                    message: "Expected interface name before 'for' in impl block".to_string(),
+                    span: start_span,
+                });
+            };
+            let target = self.parse_type_expr()?;
+            (Some(iface), target)
+        } else {
+            (None, first_ty)
+        };
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let m_span = self.expect(&TokenKind::KwFunc)?.span;
+            let (mname, _) = self.expect_ident()?;
+            let (m_tparams, m_tbounds) = self.parse_type_params()?;
+            let (_, params) = self.parse_param_list_with_self(true)?;
+            let return_type = if self.match_token(&TokenKind::Arrow) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            methods.push(Item::new_exported(
+                ItemKind::Func {
+                    name: mname,
+                    type_params: m_tparams,
+                    type_bounds: m_tbounds,
+                    params,
+                    return_type,
+                    body,
+                    is_validator: false,
+                },
+                m_span,
+                false,
+            ));
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Item::new_exported(
+            ItemKind::Impl {
+                type_params,
+                type_bounds,
+                interface_name,
+                target_type,
+                methods,
+            },
+            start_span,
+            false,
+        ))
+    }
+
     fn parse_struct_item(&mut self, is_exported: bool) -> Result<Item, ParserError> {
         let start_span = self.expect(&TokenKind::KwStruct)?.span;
         let (name, _) = self.expect_ident()?;
-        let type_params = self.parse_type_params()?;
+        let (type_params, type_bounds) = self.parse_type_params()?;
 
         self.expect(&TokenKind::LBrace)?;
         let fields = self.parse_field_list(&TokenKind::RBrace)?;
@@ -652,6 +882,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params,
+                type_bounds,
                 fields,
             },
             start_span,
@@ -678,6 +909,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields,
             },
             start_span,

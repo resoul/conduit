@@ -172,6 +172,20 @@ print(pt.x) // 10
 print(pt.y) // 20
 ```
 
+### Record Spread (`Type(..base, field: val)`)
+
+Create an updated copy of a struct by spreading an existing instance with `..base` as the first named argument and overriding specific fields:
+
+```conduit
+p1 := Point(x: 10, y: 20)
+p2 := Point(..p1, x: 99) // Point(x: 99, y: 20)
+```
+
+Rules for record spread:
+- `..base` must appear first inside the named-argument constructor list (`Type(..base, field: val)`).
+- `base` must have the exact same struct type as `Type` (no positional arguments may be mixed with record spread).
+- Every field omitted after `..base` keeps its value from `base`.
+
 ### Generic Struct Types (`struct Name<T, ...>`)
 
 Structs can declare non-empty, unique type parameters to parameterize their fields across arbitrary concrete types (including nested generic containers):
@@ -255,6 +269,70 @@ func describe(ev: Event) -> String {
 - **Construction**: Unit variants use `Event.Ping`; payload variants accept named or positional arguments and apply field defaults: `Event.Message(user: "alice", text: "hi")`.
 - **Destructuring in `switch`**: Match with positional bindings (`Event.Message(u, t)`), named bindings (`Event.Message(text: t)`), wildcard discard (`Event.Message(_)`), or exhaustive matching across all variants.
 - **JSON & OpenAPI**: `json.encode` / `json.decode` serialize data enums using `"type"` as the discriminator field (e.g. `{"type":"Ping"}` or `{"type":"Message","user":"alice","text":"hi","room":1}`), so variant fields cannot be named `"type"`. `conduit openapi` automatically emits `oneOf` with `discriminator.propertyName = "type"`.
+
+---
+
+## Methods & Interfaces (`impl`, `interface`, `Self`)
+
+User-defined `struct`s, `enum`s, and built-in types can attach associated functions, `self` instance methods, and shared `interface` contracts:
+
+```conduit
+interface Printable {
+    func format(self) -> String
+}
+
+interface Combinable {
+    func combine(self, other: Self) -> Self
+}
+
+struct Vec2 {
+    x: Int
+    y: Int
+}
+
+impl Vec2 {
+    func zero() -> Vec2 {
+        return Self(x: 0, y: 0)
+    }
+
+    func scaled(self, factor: Int) -> Self {
+        return Vec2(x: self.x * factor, y: self.y * factor)
+    }
+}
+
+impl Printable for Vec2 {
+    func format(self) -> String {
+        return "({self.x}, {self.y})"
+    }
+}
+
+impl Combinable for Vec2 {
+    func combine(self, other: Self) -> Self {
+        return Vec2(x: self.x + other.x, y: self.y + other.y)
+    }
+}
+```
+
+Generic structs support parameterized and conditional implementations:
+
+```conduit
+struct Box<T> { val: T }
+
+impl<T> Box<T> {
+    func map<U>(self, f: (T) -> U) -> Box<U> {
+        return Box(val: f(self.val))
+    }
+}
+
+impl<T: Printable> Printable for Box<T> {
+    func format(self) -> String {
+        inner := self.val.format()
+        return "Box({inner})"
+    }
+}
+```
+
+Export an `interface` or target type with `export` to use its implementations from importing modules.
 
 ---
 

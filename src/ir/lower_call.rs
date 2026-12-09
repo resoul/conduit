@@ -159,6 +159,29 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     });
                     return Ok(());
                 }
+                "stub" => {
+                    let target_o = self.lower_obj(&args[0])?;
+                    let rep_o = self.lower_obj(&args[1])?;
+                    self.ops.push(Op::ExtOp {
+                        kind: crate::vm::opcode::EXT_TEST_MOCK,
+                        aux: 0,
+                        a: 0,
+                        b: target_o,
+                        c: rep_o,
+                    });
+                    return Ok(());
+                }
+                "unstub" => {
+                    let target_o = self.lower_obj(&args[0])?;
+                    self.ops.push(Op::ExtOp {
+                        kind: crate::vm::opcode::EXT_TEST_MOCK,
+                        aux: 1,
+                        a: 0,
+                        b: target_o,
+                        c: 0,
+                    });
+                    return Ok(());
+                }
                 "assert_eq" | "assert_ne" => {
                     let line = expr.span.line.min(u16::MAX as usize) as u16;
                     let is_ne = name == "assert_ne";
@@ -320,6 +343,21 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && fn_name == "mock_calls"
+        {
+            let target_o = self.lower_obj(&args[0])?;
+            let dst_s = self.alloc_temp_s();
+            self.ops.push(Op::ExtOp {
+                kind: crate::vm::opcode::EXT_TEST_MOCK,
+                aux: 2,
+                a: dst_s,
+                b: target_o,
+                c: 0,
+            });
+            return Ok(dst_s);
+        }
+        if let ExprKind::Ident(fn_name) = &callee.kind
+            && self.lookup_local(fn_name).is_none()
             && fn_name == "reduce"
         {
             return self.lower_reduce_call(&args[0], &args[1], &args[2], &expr.ty);
@@ -337,6 +375,21 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && (fn_name == "map" || fn_name == "filter")
         {
             return self.lower_pipeline_call(expr);
+        }
+        if let ExprKind::Ident(fn_name) = &callee.kind
+            && self.lookup_local(fn_name).is_none()
+            && fn_name == "mock_calls"
+        {
+            let target_o = self.lower_obj(&args[0])?;
+            let dst_s = self.alloc_temp_s();
+            self.ops.push(Op::ExtOp {
+                kind: crate::vm::opcode::EXT_TEST_MOCK,
+                aux: 2,
+                a: dst_s,
+                b: target_o,
+                c: 0,
+            });
+            return Ok(dst_s);
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
@@ -454,6 +507,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     let val_obj = self.lower_obj(&args[0])?;
                     self.ops.push(Op::ListAppendObj { list_obj, val_obj });
                 }
+                Ok(())
+            }
+            (Type::List(_), "set") => {
+                let _ = self.lower_builtin_obj_method(target, "set", args)?;
                 Ok(())
             }
             (Type::Map(k, v), "set") => {

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -6,12 +7,120 @@ use std::time::Instant;
 
 use conduit::frontend;
 use conduit::frontend::ast::ItemKind;
-use conduit::vm::Vm;
+use conduit::ir::Module;
+use conduit::vm::{CoverageCollector, Vm};
+
+#[derive(Default)]
+struct FileCovStats {
+    total_lines: BTreeSet<u32>,
+    hit_lines: BTreeSet<u32>,
+    total_funcs: BTreeSet<String>,
+    hit_funcs: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct CoverageReport {
+    files: BTreeMap<String, FileCovStats>,
+}
+
+impl CoverageReport {
+    fn register_module(&mut self, module: &Module) {
+        for &(fidx, line) in &module.coverage_lines {
+            if let Some(fname) = module.coverage_files.get(fidx as usize) {
+                self.files
+                    .entry(fname.clone())
+                    .or_default()
+                    .total_lines
+                    .insert(line);
+            }
+        }
+        for (_, fidx, func_name) in &module.coverage_funcs {
+            if let Some(fname) = module.coverage_files.get(*fidx as usize) {
+                self.files
+                    .entry(fname.clone())
+                    .or_default()
+                    .total_funcs
+                    .insert(func_name.clone());
+            }
+        }
+    }
+
+    fn merge(&mut self, module: &Module, col: CoverageCollector) {
+        self.register_module(module);
+        for (fidx, line) in col.hit_lines {
+            if let Some(fname) = module.coverage_files.get(fidx as usize) {
+                self.files
+                    .entry(fname.clone())
+                    .or_default()
+                    .hit_lines
+                    .insert(line);
+            }
+        }
+        for (fid, fidx, func_name) in &module.coverage_funcs {
+            if col.hit_funcs.contains(fid)
+                && let Some(fname) = module.coverage_files.get(*fidx as usize)
+            {
+                self.files
+                    .entry(fname.clone())
+                    .or_default()
+                    .hit_funcs
+                    .insert(func_name.clone());
+            }
+        }
+    }
+
+    fn print_summary(&self) {
+        println!("\nCoverage summary:");
+        let mut tot_lines = 0usize;
+        let mut hit_lines = 0usize;
+        let mut tot_funcs = 0usize;
+        let mut hit_funcs = 0usize;
+        for (file, st) in &self.files {
+            let tl = st.total_lines.len();
+            let hl = st.hit_lines.len();
+            let tf = st.total_funcs.len();
+            let hf = st.hit_funcs.len();
+            tot_lines += tl;
+            hit_lines += hl;
+            tot_funcs += tf;
+            hit_funcs += hf;
+            let lp = if tl == 0 {
+                100.0
+            } else {
+                (hl as f64 / tl as f64) * 100.0
+            };
+            let fp = if tf == 0 {
+                100.0
+            } else {
+                (hf as f64 / tf as f64) * 100.0
+            };
+            println!(
+                "  {}  lines: {}/{} ({:.1}%)  funcs: {}/{} ({:.1}%)",
+                file, hl, tl, lp, hf, tf, fp
+            );
+        }
+        let tlp = if tot_lines == 0 {
+            100.0
+        } else {
+            (hit_lines as f64 / tot_lines as f64) * 100.0
+        };
+        let tfp = if tot_funcs == 0 {
+            100.0
+        } else {
+            (hit_funcs as f64 / tot_funcs as f64) * 100.0
+        };
+        println!(
+            "  TOTAL  lines: {}/{} ({:.1}%)  funcs: {}/{} ({:.1}%)",
+            hit_lines, tot_lines, tlp, hit_funcs, tot_funcs, tfp
+        );
+    }
+}
 
 pub fn run_test_cmd(args: &[String]) {
     let mut target: Option<String> = None;
     let mut filter: Option<String> = None;
     let mut fail_fast = false;
+    let mut coverage = false;
     let mut perms_builder = conduit::vm::PermissionsBuilder::new();
 
     let mut i = 0;
@@ -27,6 +136,7 @@ pub fn run_test_cmd(args: &[String]) {
                 }
             }
             "--fail-fast" => fail_fast = true,
+            "--coverage" => coverage = true,
             arg => match perms_builder.apply_flag(arg) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -34,7 +144,7 @@ pub fn run_test_cmd(args: &[String]) {
                         target = Some(arg.to_string());
                     } else {
                         eprintln!(
-                            "Usage: conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] (unexpected '{}')",
+                            "Usage: conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage] (unexpected '{}')",
                             arg
                         );
                         process::exit(2);
@@ -70,10 +180,11 @@ pub fn run_test_cmd(args: &[String]) {
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut filtered_out = 0usize;
+    let mut cov_report = CoverageReport::default();
 
     'files: for file in &files {
         println!("running {}", file.display());
-        let module = match frontend::compile_file(file) {
+        let module = match frontend::compile_file_with_coverage(file, coverage) {
             Ok(m) => m,
             Err(e) => {
                 println!("  FAIL  {} (compile error)", file.display());
@@ -92,6 +203,9 @@ pub fn run_test_cmd(args: &[String]) {
                 continue;
             }
         };
+        if coverage {
+            cov_report.register_module(&module);
+        }
 
         for spec in &module.tests {
             if let Some(pat) = filter.as_deref()
@@ -102,16 +216,49 @@ pub fn run_test_cmd(args: &[String]) {
             }
             let t0 = Instant::now();
             let mut vm = Vm::with_permissions(perms.clone());
-            let res = vm.call(&module, spec.func_id, &[], &[]);
+            if coverage {
+                vm.enable_coverage();
+            }
+            let mut before_err: Option<String> = None;
+            for &bh_fid in &module.test_before_each {
+                if let Err(e) = vm.call(&module, bh_fid, &[], &[]) {
+                    before_err = Some(format!("before_each hook error: {}", e));
+                    break;
+                }
+            }
+            let test_res = if let Some(be) = before_err {
+                Err(be)
+            } else {
+                vm.call(&module, spec.func_id, &[], &[])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let mut after_err: Option<String> = None;
+            for &ah_fid in &module.test_after_each {
+                if let Err(e) = vm.call(&module, ah_fid, &[], &[])
+                    && after_err.is_none()
+                {
+                    after_err = Some(format!("after_each hook error: {}", e));
+                }
+            }
+            if let Some(col) = vm.take_coverage() {
+                cov_report.merge(&module, col);
+            }
+            let final_res = match (test_res, after_err) {
+                (Ok(()), None) => Ok(()),
+                (Ok(()), Some(ae)) => Err(ae),
+                (Err(te), None) => Err(te),
+                (Err(te), Some(ae)) => Err(format!("{}\n{}", te, ae)),
+            };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            match res {
-                Ok(_) => {
+            match final_res {
+                Ok(()) => {
                     println!("  PASS  {} ({:.2} ms)", spec.name, ms);
                     passed += 1;
                 }
                 Err(e) => {
                     println!("  FAIL  {} ({:.2} ms)", spec.name, ms);
-                    for line in e.to_string().lines() {
+                    for line in e.lines() {
                         println!("        {}", line);
                     }
                     failed += 1;
@@ -129,6 +276,9 @@ pub fn run_test_cmd(args: &[String]) {
         "\ntest result: {}. {} passed; {} failed; {} filtered out ({:.2} ms)",
         status, passed, failed, filtered_out, total_ms
     );
+    if coverage {
+        cov_report.print_summary();
+    }
     if failed > 0 {
         process::exit(1);
     }

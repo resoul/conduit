@@ -1109,6 +1109,106 @@ fn list_sum_min_max_methods() {
 }
 
 #[test]
+fn cow_field_and_index_mutation_isolation() {
+    use crate::frontend::check_source;
+    use crate::ir::bundle::{decode_bundle, encode_bundle, RET_OBJ};
+
+    let src = r#"
+        struct Point {
+            x: Int
+            y: Int
+            label: String
+        }
+
+        struct State {
+            pt: Point
+            grid: [[Int]]
+            scores: Map<String, Int>
+        }
+
+        export func run_cow() -> String {
+            var p1 = Point(x: 1, y: 2, label: "a")
+            p2 := p1
+            p1.x = 10
+            p1.y += 8
+            p1.label += "b"
+
+            var nums = [10, 20, 30]
+            snap_nums := nums
+            nums[1] = 99
+            nums[2] += 5
+
+            var flts = [1.5, 2.5]
+            flts[0] *= 2.0
+
+            var st = State(
+                pt: Point(x: 3, y: 4, label: "s"),
+                grid: [[1, 2], [3, 4]],
+                scores: ["alice": 5],
+            )
+            snap_st := st
+            st.pt.x += 7
+            st.grid[1][0] = 42
+            st.grid[1][1] += 6
+            st.scores["bob"] = 12
+            st.scores["alice"] += 15
+
+            var direct_set = [7, 8, 9]
+            direct_set.set(1, 88)?
+            var oob_caught = false
+            switch direct_set.set(99, 1) {
+                case IndexError(_e):
+                    oob_caught = true
+                case _:
+            }
+
+            n_snap := snap_nums[1]?
+            n1 := nums[1]?
+            n2 := nums[2]?
+            f0 := flts[0]?
+            g_snap := snap_st.grid[1]?[0]?
+            g10 := st.grid[1]?[0]?
+            g11 := st.grid[1]?[1]?
+            a_snap := snap_st.scores["alice"]?
+            a_now := st.scores["alice"]?
+            b_now := st.scores["bob"]?
+            d1 := direct_set[1]?
+
+            return "{p2.x}:{p1.x}:{p1.y}:{p1.label}|"
+                + "{n_snap}:{n1}:{n2}|"
+                + "{f0}|"
+                + "{snap_st.pt.x}:{st.pt.x}:{g_snap}:{g10}:{g11}|"
+                + "{a_snap}:{a_now}:{b_now}|"
+                + "{d1}:{oob_caught}"
+        }
+
+        export func run_oob() -> Int {
+            var xs = [1, 2]
+            xs[5] = 10
+            return 0
+        }
+    "#;
+    let module = crate::frontend::compile_source(src).expect("compile cow");
+    let fid = module.func_id("run_cow").unwrap();
+    let bundle = encode_bundle(&module, fid, RET_OBJ).unwrap();
+    let (decoded, dfid, _) = decode_bundle(&bundle).unwrap();
+    let res = Vm::new().call_obj(&decoded, dfid, &[], &[]).unwrap();
+    assert_eq!(
+        res,
+        Obj::str("1:10:10:ab|20:99:35|3|3:10:3:42:10|5:20:12|88:true")
+    );
+
+    let oob_fid = decoded.func_id("run_oob").unwrap();
+    let oob_err = Vm::new().call_scalar(&decoded, oob_fid, &[], &[]).unwrap_err();
+    assert!(oob_err.message.contains("IndexError"), "got: {}", oob_err.message);
+
+    assert!(check_source("struct P { x: Int }\nfunc f() { p := P(1,)\n p.x = 2 }").is_err());
+    assert!(check_source("struct P { x: Int }\nfunc f() { p := P(x: 1)\n p.x = 2 }").is_err());
+    assert!(check_source("func f() { xs := [1, 2]\n xs[0] = 9 }").is_err());
+    assert!(check_source("func f() { var xs = [1, 2]\n xs[\"a\"] = 9 }").is_err());
+}
+
+#[test]
 fn cross_scalar_obj_pipeline_map() {
     let src = r#"
         struct Item {

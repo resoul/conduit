@@ -1848,7 +1848,12 @@ pub fn ws_connect_with_tls_config(
             Err(e) => return Ok(make_ws_error("io_error", e.to_string())),
         }
     }
-    let end = head_end.unwrap();
+    let Some(end) = head_end else {
+        return Ok(make_ws_error(
+            "handshake_error",
+            "incomplete WebSocket handshake response",
+        ));
+    };
     let head_str = match std::str::from_utf8(&head_buf[..end - 4]) {
         Ok(s) => s,
         Err(_) => {

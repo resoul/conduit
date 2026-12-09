@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::frontend::ast::*;
-use crate::frontend::check::{CheckedProgram, DataEnumVariant, type_to_json_type};
-use crate::frontend::monomorph::{GenericFuncTemplate, GenericStructTemplate};
-use crate::frontend::monomorph_subst::resolve_type_expr_with_scope;
+use crate::frontend::check::{
+    CheckedProgram, DataEnumVariant, MethodMeta, ResolvedInterfaceMethod, type_to_json_type,
+};
+use crate::frontend::monomorph::{GenericFuncTemplate, GenericStructTemplate, type_key_for_concrete};
+use crate::frontend::monomorph_subst::{
+    resolve_type_expr_with_scope, subst_block, subst_type_expr,
+};
 use crate::frontend::reachability::expand_program_aliases;
 use crate::frontend::types::{FuncSig, ResolvedField, ResolvedStruct, Type};
 use crate::native::{StructFieldDef, StructSchema};
@@ -27,7 +31,7 @@ pub(crate) fn register_program_types(
     let mut aliases: HashMap<String, TypeExpr> = HashMap::new();
     for item in &program.items {
         match &item.kind {
-            ItemKind::Struct { name, type_params, fields } => {
+            ItemKind::Struct { name, type_params, type_bounds, fields } => {
                 if let Some(doc) = &item.doc {
                     checked.struct_abouts.insert(name.clone(), doc.clone());
                 }
@@ -41,6 +45,7 @@ pub(crate) fn register_program_types(
                                 GenericStructTemplate {
                                     name: name.clone(),
                                     type_params: type_params.clone(),
+                                    type_bounds: type_bounds.clone(),
                                     fields: fields.clone(),
                                 },
                             )
@@ -122,6 +127,30 @@ pub(crate) fn register_program_types(
                     checked.data_enums.insert(name.clone(), dvars);
                 }
             }
+            ItemKind::Interface { name, methods } => {
+                if checked.interfaces.contains_key(name) {
+                    return Err(format!("Duplicate interface '{}'", name));
+                }
+                let mut seen_methods = HashSet::new();
+                let mut resolved_methods = Vec::with_capacity(methods.len());
+                for m in methods {
+                    if !seen_methods.insert(m.name.clone()) {
+                        return Err(format!(
+                            "Duplicate method '{}' in interface '{}'",
+                            m.name, name
+                        ));
+                    }
+                    resolved_methods.push(ResolvedInterfaceMethod {
+                        name: m.name.clone(),
+                        has_self: m.has_self,
+                        params: m.params.iter().map(|p| p.ty.clone()).collect(),
+                        return_type: m.return_type.clone(),
+                        span: m.span,
+                    });
+                }
+                checked.interface_spans.insert(name.clone(), item.span);
+                checked.interfaces.insert(name.clone(), resolved_methods);
+            }
             _ => {}
         }
     }
@@ -138,13 +167,26 @@ pub(crate) fn register_program_types(
         struct_defs.clear();
         for item in &program.items {
             match &item.kind {
-                ItemKind::Struct { name, type_params, fields } => {
+                ItemKind::Struct { name, type_params, fields, .. } => {
                     if type_params.is_empty() {
                         let id = checked.struct_by_name[name];
                         struct_defs.push((id, name.clone(), fields.clone()));
                     } else if let Some(tmpl) = checked.generic_structs.get_mut(name) {
                         tmpl.fields = fields.clone();
                     }
+                }
+                ItemKind::Interface { name, methods } => {
+                    let resolved_methods = methods
+                        .iter()
+                        .map(|m| ResolvedInterfaceMethod {
+                            name: m.name.clone(),
+                            has_self: m.has_self,
+                            params: m.params.iter().map(|p| p.ty.clone()).collect(),
+                            return_type: m.return_type.clone(),
+                            span: m.span,
+                        })
+                        .collect();
+                    checked.interfaces.insert(name.clone(), resolved_methods);
                 }
                 ItemKind::Error { name, fields } => {
                     let id = checked.struct_by_name[name];
@@ -343,25 +385,30 @@ pub(crate) fn register_program_types(
         checked.struct_schemas[*id] = schema;
     }
 
-    let tmpl_list: Vec<(Vec<String>, Vec<FieldDef>)> = checked
+    let tmpl_list: Vec<(Vec<String>, TypeBounds, Vec<FieldDef>)> = checked
         .generic_structs
         .values()
-        .map(|t| (t.type_params.clone(), t.fields.clone()))
+        .map(|t| (t.type_params.clone(), t.type_bounds.clone(), t.fields.clone()))
         .collect();
-    for (tps, fields) in tmpl_list {
+    for (tps, tbs, fields) in tmpl_list {
+        validate_type_bounds(&tps, &tbs, checked)?;
         let tp_set: HashSet<String> = tps.into_iter().collect();
         for f in fields {
             resolve_type_expr_with_scope(&f.ty, checked, &tp_set)?;
         }
     }
 
+    desugar_impl_items(program, checked)?;
+    desugar_test_hooks_and_fixtures(program, checked)?;
+
     for item in &program.items {
-        if let ItemKind::Func { name, type_params, params, return_type, .. } = &item.kind {
+        if let ItemKind::Func { name, type_params, type_bounds, params, return_type, .. } = &item.kind {
             if checked.native_direct_fns.contains_key(name) {
                 return Err(format!("Function '{}' conflicts with imported identifier", name));
             }
             if !type_params.is_empty() {
                 check_unique_type_params(type_params)?;
+                validate_type_bounds(type_params, type_bounds, checked)?;
                 let tp_set: HashSet<String> = type_params.iter().cloned().collect();
                 let mut p_tys = Vec::with_capacity(params.len());
                 for p in params {
@@ -378,6 +425,7 @@ pub(crate) fn register_program_types(
                             name.clone(),
                             GenericFuncTemplate {
                                 type_params: type_params.clone(),
+                                type_bounds: type_bounds.clone(),
                                 params: p_tys,
                                 return_type: ret_ty,
                                 item: item.clone(),
@@ -467,6 +515,395 @@ pub(crate) fn register_program_types(
             });
         }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_type_bounds(
+    type_params: &[String],
+    type_bounds: &[(String, Vec<String>)],
+    checked: &CheckedProgram,
+) -> Result<(), String> {
+    let tp_set: HashSet<&str> = type_params.iter().map(String::as_str).collect();
+    for (tp, bounds) in type_bounds {
+        if !tp_set.contains(tp.as_str()) {
+            return Err(format!("Unknown bounded type parameter '{}'", tp));
+        }
+        for iface in bounds {
+            if !checked.interfaces.contains_key(iface) {
+                return Err(format!(
+                    "Unknown interface '{}' in bound for type parameter '{}'",
+                    iface, tp
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_method_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn resolve_impl_target_key(
+    type_params: &[String],
+    target_type: &TypeExpr,
+    checked: &mut CheckedProgram,
+) -> Result<String, String> {
+    match target_type {
+        TypeExpr::Named(n) => {
+            if checked.generic_structs.contains_key(n) {
+                return Err(format!(
+                    "Cannot implement methods for generic type '{}' without type parameters",
+                    n
+                ));
+            }
+            if matches!(
+                n.as_str(),
+                "Int" | "Float" | "Bool" | "String" | "Bytes" | "Void"
+            ) || checked.struct_by_name.contains_key(n)
+                || checked.enums.contains_key(n)
+                || checked.data_enums.contains_key(n)
+            {
+                Ok(n.clone())
+            } else {
+                Err(format!("Unknown target type '{}' in impl block", n))
+            }
+        }
+        TypeExpr::Generic { name, type_args: args } => {
+            if checked.generic_structs.contains_key(name)
+                && type_params.len() == args.len()
+                && args
+                    .iter()
+                    .zip(type_params.iter())
+                    .all(|(a, tp)| matches!(a, TypeExpr::Named(s) if s == tp))
+            {
+                return Ok(name.clone());
+            }
+            let ty = checked.resolve_type_mut(target_type)?;
+            Ok(type_key_for_concrete(checked, &ty).0)
+        }
+        _ => {
+            let ty = checked.resolve_type_mut(target_type)?;
+            Ok(type_key_for_concrete(checked, &ty).0)
+        }
+    }
+}
+
+fn desugar_impl_items(
+    program: &mut Program,
+    checked: &mut CheckedProgram,
+) -> Result<(), String> {
+    let mut desugared_methods = Vec::new();
+    for item in &program.items {
+        let ItemKind::Impl {
+            type_params,
+            type_bounds,
+            interface_name,
+            target_type,
+            methods,
+        } = &item.kind
+        else {
+            continue;
+        };
+
+        if !type_params.is_empty() {
+            check_unique_type_params(type_params)?;
+        }
+        validate_type_bounds(type_params, type_bounds, checked)?;
+        let type_key = resolve_impl_target_key(type_params, target_type, checked)?;
+
+        let self_subst: HashMap<String, TypeExpr> =
+            HashMap::from([("Self".to_string(), target_type.clone())]);
+        let impl_tp_set: HashSet<String> = type_params.iter().cloned().collect();
+
+        if let Some(iface_name) = interface_name {
+            let Some(iface_methods) = checked.interfaces.get(iface_name).cloned() else {
+                return Err(format!(
+                    "Unknown interface '{}' in impl for '{}'",
+                    iface_name, type_key
+                ));
+            };
+            if checked
+                .interface_impls
+                .insert(
+                    (iface_name.clone(), type_key.clone()),
+                    (type_params.clone(), type_bounds.clone()),
+                )
+                .is_some()
+            {
+                return Err(format!(
+                    "Interface '{}' is already implemented for '{}'",
+                    iface_name, type_key
+                ));
+            }
+            let mut impl_method_map: HashMap<&str, &Item> = HashMap::new();
+            for m_item in methods {
+                if let ItemKind::Func { name, .. } = &m_item.kind
+                    && impl_method_map.insert(name.as_str(), m_item).is_some()
+                {
+                    return Err(format!(
+                        "Duplicate method '{}' in impl '{}' for '{}'",
+                        name, iface_name, type_key
+                    ));
+                }
+            }
+            for im in &iface_methods {
+                let Some(m_item) = impl_method_map.remove(im.name.as_str()) else {
+                    return Err(format!(
+                        "Missing method '{}' required by interface '{}' in impl for '{}'",
+                        im.name, iface_name, type_key
+                    ));
+                };
+                let ItemKind::Func {
+                    params: impl_params,
+                    return_type: impl_ret,
+                    type_params: m_tparams,
+                    ..
+                } = &m_item.kind
+                else {
+                    continue;
+                };
+                if !m_tparams.is_empty() {
+                    return Err(format!(
+                        "Interface implementation method '{}.{}' cannot declare extra type parameters",
+                        type_key, im.name
+                    ));
+                }
+                let impl_has_self =
+                    matches!(impl_params.first(), Some(p) if p.name == "self");
+                if impl_has_self != im.has_self {
+                    return Err(format!(
+                        "Method '{}.{}' self receiver mismatch with interface '{}'",
+                        type_key, im.name, iface_name
+                    ));
+                }
+                if impl_params.len() != im.params.len() {
+                    return Err(format!(
+                        "Method '{}.{}' parameter count mismatch with interface '{}': expected {}, got {}",
+                        type_key,
+                        im.name,
+                        iface_name,
+                        im.params.len(),
+                        impl_params.len()
+                    ));
+                }
+                for (expected_te, got_p) in im.params.iter().zip(impl_params.iter()) {
+                    let mut exp = expected_te.clone();
+                    subst_type_expr(&mut exp, &self_subst);
+                    let mut got = got_p.ty.clone();
+                    subst_type_expr(&mut got, &self_subst);
+                    let exp_ty = resolve_type_expr_with_scope(&exp, checked, &impl_tp_set)?;
+                    let got_ty = resolve_type_expr_with_scope(&got, checked, &impl_tp_set)?;
+                    if exp_ty != got_ty {
+                        return Err(format!(
+                            "Method '{}.{}' parameter '{}' type mismatch for interface '{}': expected {}, got {}",
+                            type_key, im.name, got_p.name, iface_name, exp_ty, got_ty
+                        ));
+                    }
+                }
+                let exp_rt_ty = match &im.return_type {
+                    Some(rt) => {
+                        let mut te = rt.clone();
+                        subst_type_expr(&mut te, &self_subst);
+                        resolve_type_expr_with_scope(&te, checked, &impl_tp_set)?
+                    }
+                    None => Type::Void,
+                };
+                let got_rt_ty = match impl_ret {
+                    Some(rt) => {
+                        let mut te = rt.clone();
+                        subst_type_expr(&mut te, &self_subst);
+                        resolve_type_expr_with_scope(&te, checked, &impl_tp_set)?
+                    }
+                    None => Type::Void,
+                };
+                if exp_rt_ty != got_rt_ty {
+                    return Err(format!(
+                        "Method '{}.{}' return type mismatch for interface '{}': expected {}, got {}",
+                        type_key, im.name, iface_name, exp_rt_ty, got_rt_ty
+                    ));
+                }
+            }
+            if let Some((extra_name, _)) = impl_method_map.into_iter().next() {
+                return Err(format!(
+                    "Method '{}' is not part of interface '{}'",
+                    extra_name, iface_name
+                ));
+            }
+        }
+
+        let sanitized = sanitize_method_key(&type_key);
+        for m_item in methods {
+            let ItemKind::Func {
+                name: mname,
+                type_params: m_tparams,
+                type_bounds: m_tbounds,
+                params: m_params,
+                return_type: m_ret,
+                body: m_body,
+                ..
+            } = &m_item.kind
+            else {
+                continue;
+            };
+            let mut combined_tp = type_params.clone();
+            combined_tp.extend(m_tparams.iter().cloned());
+            if !combined_tp.is_empty() {
+                check_unique_type_params(&combined_tp)?;
+            }
+            let mut combined_tb = type_bounds.clone();
+            combined_tb.extend(m_tbounds.iter().cloned());
+            validate_type_bounds(&combined_tp, &combined_tb, checked)?;
+
+            let has_self = matches!(m_params.first(), Some(p) if p.name == "self");
+            let mut new_params = m_params.clone();
+            for p in &mut new_params {
+                subst_type_expr(&mut p.ty, &self_subst);
+            }
+            let mut new_ret = m_ret.clone();
+            if let Some(rt) = &mut new_ret {
+                subst_type_expr(rt, &self_subst);
+            }
+            let mut new_body = m_body.clone();
+            subst_block(&mut new_body, &self_subst);
+
+            let fn_name = format!("__method_{}__{}", sanitized, mname);
+            if checked
+                .type_methods
+                .insert(
+                    (type_key.clone(), mname.clone()),
+                    MethodMeta {
+                        fn_name: fn_name.clone(),
+                        has_self,
+                        impl_type_params: type_params.clone(),
+                        span: m_item.span,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("Duplicate method '{}.{}'", type_key, mname));
+            }
+
+            desugared_methods.push(Item {
+                kind: ItemKind::Func {
+                    name: fn_name,
+                    type_params: combined_tp,
+                    type_bounds: combined_tb,
+                    params: new_params,
+                    return_type: new_ret,
+                    body: new_body,
+                    is_validator: false,
+                },
+                span: m_item.span,
+                is_exported: false,
+                is_imported: m_item.is_imported,
+                doc: m_item.doc.clone(),
+                annotations: Vec::new(),
+                source_file: m_item.source_file.clone(),
+            });
+        }
+    }
+    program.items.extend(desugared_methods);
+    Ok(())
+}
+
+fn desugar_test_hooks_and_fixtures(
+    program: &mut Program,
+    checked: &mut CheckedProgram,
+) -> Result<(), String> {
+    let mut desugared = Vec::new();
+    let mut before_idx = 0usize;
+    let mut after_idx = 0usize;
+    for item in &program.items {
+        match &item.kind {
+            ItemKind::BeforeEach { body } => {
+                let fn_name = format!("__cdt_before_each_{}", before_idx);
+                before_idx += 1;
+                checked.test_before_each_fns.push(fn_name.clone());
+                desugared.push(Item {
+                    kind: ItemKind::Func {
+                        name: fn_name,
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        params: Vec::new(),
+                        return_type: None,
+                        body: body.clone(),
+                        is_validator: false,
+                    },
+                    span: item.span,
+                    is_exported: false,
+                    is_imported: false,
+                    doc: None,
+                    annotations: Vec::new(),
+                    source_file: item.source_file.clone(),
+                });
+            }
+            ItemKind::AfterEach { body } => {
+                let fn_name = format!("__cdt_after_each_{}", after_idx);
+                after_idx += 1;
+                checked.test_after_each_fns.push(fn_name.clone());
+                desugared.push(Item {
+                    kind: ItemKind::Func {
+                        name: fn_name,
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        params: Vec::new(),
+                        return_type: None,
+                        body: body.clone(),
+                        is_validator: false,
+                    },
+                    span: item.span,
+                    is_exported: false,
+                    is_imported: false,
+                    doc: None,
+                    annotations: Vec::new(),
+                    source_file: item.source_file.clone(),
+                });
+            }
+            ItemKind::Fixture {
+                name,
+                return_type,
+                body,
+            } => {
+                let fn_name = format!("__cdt_fixture_{}", name);
+                let ret_ty = checked.resolve_type_mut(return_type)?;
+                if checked
+                    .fixtures
+                    .insert(name.clone(), (fn_name.clone(), ret_ty))
+                    .is_some()
+                {
+                    return Err(format!("Duplicate fixture '{}'", name));
+                }
+                desugared.push(Item {
+                    kind: ItemKind::Func {
+                        name: fn_name,
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        params: Vec::new(),
+                        return_type: Some(return_type.clone()),
+                        body: body.clone(),
+                        is_validator: false,
+                    },
+                    span: item.span,
+                    is_exported: false,
+                    is_imported: false,
+                    doc: None,
+                    annotations: Vec::new(),
+                    source_file: item.source_file.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    program.items.extend(desugared);
     Ok(())
 }
 

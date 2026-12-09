@@ -256,7 +256,27 @@ impl<'a> Linter<'a> {
                     }
                     self.lint_func(params, body);
                 }
-                ItemKind::Test { body, .. } => {
+                ItemKind::Impl { methods, .. } => {
+                    for m in methods {
+                        if let ItemKind::Func { params, body, .. } = &m.kind {
+                            self.lint_func(params, body);
+                        }
+                    }
+                }
+                ItemKind::Test {
+                    for_binding, body, ..
+                } => {
+                    if let Some((_, iter_expr)) = for_binding {
+                        let mut env = ScopeEnv::new();
+                        self.lint_expr(iter_expr, &mut env);
+                        env.pop_scope();
+                    }
+                    self.lint_func(&[], body);
+                }
+                ItemKind::BeforeEach { body } | ItemKind::AfterEach { body } => {
+                    self.lint_func(&[], body);
+                }
+                ItemKind::Fixture { body, .. } => {
                     self.lint_func(&[], body);
                 }
                 ItemKind::Job(job) => {
@@ -366,20 +386,40 @@ impl<'a> Linter<'a> {
                 self.lint_expr(value, env);
                 env.declare_pattern(pattern, stmt.span, self.checked);
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op, value } => {
+                let mut cur = target;
+                let mut root_name: Option<&str> = None;
+                loop {
+                    match &cur.kind {
+                        ExprKind::Ident(name) => {
+                            root_name = Some(name.as_str());
+                            env.mark_written(name);
+                            break;
+                        }
+                        ExprKind::Member { target: inner, .. } => cur = inner,
+                        ExprKind::Index { target: inner, index } => {
+                            self.lint_expr(index, env);
+                            cur = inner;
+                        }
+                        _ => {
+                            self.lint_expr(cur, env);
+                            break;
+                        }
+                    }
+                }
                 if let ExprKind::Ident(name) = &target.kind {
-                    env.mark_written(name);
-                    if let ExprKind::Binary {
-                        op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
-                        left,
-                        right: _,
-                    } = &value.kind
+                    if op.is_none()
+                        && let ExprKind::Binary {
+                            op: bin_op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod),
+                            left,
+                            right: _,
+                        } = &value.kind
                         && let ExprKind::Ident(lhs_name) = &left.kind
                         && lhs_name == name
                         && target.span != left.span
                         && target.span.line > 0
                     {
-                        let compound = match op {
+                        let compound = match bin_op {
                             BinaryOp::Add => "+=",
                             BinaryOp::Sub => "-=",
                             BinaryOp::Mul => "*=",
@@ -395,8 +435,6 @@ impl<'a> Linter<'a> {
                             Some(format!("Replace with '{name} {compound} ...'")),
                         );
                     }
-                    // When lowering compound assignment (`x += y`), parser clones `x` with identical span;
-                    // do not count that self-reference in `left` as an independent read.
                     if let ExprKind::Binary { left, right, .. } = &value.kind
                         && left.span == target.span
                     {
@@ -405,7 +443,11 @@ impl<'a> Linter<'a> {
                         self.lint_expr(value, env);
                     }
                 } else {
-                    self.lint_expr(target, env);
+                    if op.is_some()
+                        && let Some(root) = root_name
+                    {
+                        env.mark_read(root);
+                    }
                     self.lint_expr(value, env);
                 }
             }
@@ -842,6 +884,36 @@ impl<'a> Linter<'a> {
                     }
                 }
             }
+            ItemKind::Interface { methods, .. } => {
+                for m in methods {
+                    for p in &m.params {
+                        collect_type_expr_roots(&p.ty, used);
+                    }
+                    if let Some(rt) = &m.return_type {
+                        collect_type_expr_roots(rt, used);
+                    }
+                }
+            }
+            ItemKind::Impl {
+                type_bounds,
+                interface_name,
+                target_type,
+                methods,
+                ..
+            } => {
+                for (_, bounds) in type_bounds {
+                    for b in bounds {
+                        used.insert(b.clone());
+                    }
+                }
+                if let Some(iface) = interface_name {
+                    used.insert(iface.clone());
+                }
+                collect_type_expr_roots(target_type, used);
+                for m in methods {
+                    self.scan_raw_item(m, used);
+                }
+            }
             ItemKind::TypeAlias { target, .. } => collect_type_expr_roots(target, used),
             ItemKind::Const { ty, value, .. } => {
                 if let Some(t) = ty {
@@ -865,7 +937,23 @@ impl<'a> Linter<'a> {
                 self.scan_raw_block(up, used);
                 self.scan_raw_block(down, used);
             }
-            ItemKind::Test { body, .. } => self.scan_raw_block(body, used),
+            ItemKind::Test {
+                for_binding, body, ..
+            } => {
+                if let Some((_, iter_expr)) = for_binding {
+                    self.scan_raw_expr(iter_expr, used);
+                }
+                self.scan_raw_block(body, used);
+            }
+            ItemKind::BeforeEach { body } | ItemKind::AfterEach { body } => {
+                self.scan_raw_block(body, used);
+            }
+            ItemKind::Fixture {
+                return_type, body, ..
+            } => {
+                collect_type_expr_roots(return_type, used);
+                self.scan_raw_block(body, used);
+            }
             ItemKind::Job(job) => {
                 if let Some(rt) = &job.return_type {
                     collect_type_expr_roots(rt, used);
@@ -927,7 +1015,7 @@ impl<'a> Linter<'a> {
                     self.scan_raw_expr(e, used);
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 self.scan_raw_expr(target, used);
                 self.scan_raw_expr(value, used);
             }

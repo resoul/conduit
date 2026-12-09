@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::frontend::ast::*;
+use crate::frontend::lexer::Span;
 pub use crate::frontend::check_native::{resolve_type_expr, type_to_json_type};
 use crate::frontend::check_native::{
     is_error_type, native_member_field, register_native_imports, validator_email_fn_ty,
@@ -93,6 +94,23 @@ pub struct DataEnumVariant {
     pub schema_id: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedInterfaceMethod {
+    pub name: String,
+    pub has_self: bool,
+    pub params: Vec<TypeExpr>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodMeta {
+    pub fn_name: String,
+    pub has_self: bool,
+    pub impl_type_params: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Debug)]
 pub struct CheckedProgram {
     pub structs: Vec<ResolvedStruct>,
@@ -123,6 +141,13 @@ pub struct CheckedProgram {
     pub consts: HashMap<String, (Type, ConstVal)>,
     pub enums: HashMap<String, Vec<String>>,
     pub data_enums: HashMap<String, Vec<DataEnumVariant>>,
+    pub interfaces: HashMap<String, Vec<ResolvedInterfaceMethod>>,
+    pub interface_spans: HashMap<String, Span>,
+    pub type_methods: HashMap<(String, String), MethodMeta>,
+    pub interface_impls: HashMap<(String, String), (Vec<String>, TypeBounds)>,
+    pub test_before_each_fns: Vec<String>,
+    pub test_after_each_fns: Vec<String>,
+    pub fixtures: HashMap<String, (String, Type)>,
 }
 
 impl CheckedProgram {
@@ -205,6 +230,13 @@ pub fn check_program_with_roots(
         consts: HashMap::new(),
         enums: HashMap::new(),
         data_enums: HashMap::new(),
+        interfaces: HashMap::new(),
+        interface_spans: HashMap::new(),
+        type_methods: HashMap::new(),
+        interface_impls: HashMap::new(),
+        test_before_each_fns: Vec::new(),
+        test_after_each_fns: Vec::new(),
+        fixtures: HashMap::new(),
     };
 
     register_native_imports(program, &mut checked)?;
@@ -218,62 +250,11 @@ pub fn check_program_with_roots(
 
     let mut idx = 0usize;
     while idx < program.items.len() {
-        let is_concrete_fn = matches!(
+        if matches!(
             &program.items[idx].kind,
             ItemKind::Func { type_params, .. } if type_params.is_empty()
-        );
-        if is_concrete_fn {
-            let source_file = program.items[idx].source_file.clone();
-            let item_span = program.items[idx].span;
-            let ItemKind::Func {
-                name,
-                params,
-                body,
-                ..
-            } = &mut program.items[idx].kind
-            else {
-                unreachable!();
-            };
-            let fid = checked.func_by_name[name];
-            let sig = checked.funcs[fid as usize].clone();
-            if crate::ir::is_lifecycle_hook_name(name)
-                && !crate::frontend::check_sys::is_cron_handler_return(&sig.return_type, &checked)
-            {
-                all_errors.push(format_check_err(
-                    item_span,
-                    source_file.as_deref(),
-                    format!(
-                        "on start / on stop hook must return Void or Void | Error, got {}",
-                        sig.return_type
-                    ),
-                ));
-            }
-            if let Some(wname) = crate::ir::worker_step_display_name(name)
-                && !crate::frontend::check_sys::is_cron_handler_return(&sig.return_type, &checked)
-            {
-                all_errors.push(format_check_err(
-                    item_span,
-                    source_file.as_deref(),
-                    format!(
-                        "worker '{}' must have return type Void or Void | Error, got {}",
-                        wname, sig.return_type
-                    ),
-                ));
-            }
-            let mut tc = Checker {
-                checked: &mut checked,
-                scopes: vec![HashMap::new()],
-                current_return: sig.return_type.clone(),
-                loop_depth: 0,
-                in_defer: false,
-                errors: Vec::new(),
-                source_file,
-            };
-            for (param, ty) in params.iter().zip(sig.params.iter()) {
-                tc.bind(param.name.clone(), ty.clone());
-            }
-            let _ = tc.check_block(body);
-            all_errors.extend(tc.errors);
+        ) {
+            check_concrete_func_at(program, idx, &mut checked, &mut all_errors);
             if !checked.pending_mono_items.is_empty() {
                 let extra = std::mem::take(&mut checked.pending_mono_items);
                 program.items.extend(extra);
@@ -309,6 +290,7 @@ pub fn check_program_with_roots(
                     current_return: mig_ret_ty.clone(),
                     loop_depth: 0,
                     in_defer: false,
+                    in_test: false,
                     errors: Vec::new(),
                     source_file: source_file.clone(),
                 };
@@ -322,12 +304,70 @@ pub fn check_program_with_roots(
     for item in &mut program.items {
         let source_file = item.source_file.clone();
         let item_span = item.span;
-        if let ItemKind::Test { name, body } = &mut item.kind {
+        if let ItemKind::Test {
+            name,
+            fixtures,
+            for_binding,
+            body,
+        } = &mut item.kind
+        {
             if !seen_test_names.insert(name.clone()) {
                 all_errors.push(format_check_err(
                     item_span,
                     source_file.as_deref(),
                     format!("Duplicate test name '{}'", name),
+                ));
+            }
+            let mut injected = Vec::new();
+            for fname in std::mem::take(fixtures) {
+                if let Some((fn_name, _)) = checked.fixtures.get(&fname) {
+                    let call_expr = Expr::new(
+                        ExprKind::Call {
+                            callee: Box::new(Expr::new(
+                                ExprKind::Ident(fn_name.clone()),
+                                item_span,
+                            )),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                            named_args: Vec::new(),
+                        },
+                        item_span,
+                    );
+                    injected.push(Stmt::new(
+                        StmtKind::Define {
+                            name: fname,
+                            value: call_expr,
+                        },
+                        item_span,
+                    ));
+                } else {
+                    all_errors.push(format_check_err(
+                        item_span,
+                        source_file.as_deref(),
+                        format!("Unknown fixture '{}' in test '{}'", fname, name),
+                    ));
+                }
+            }
+            if !injected.is_empty() {
+                let old_stmts = std::mem::take(&mut body.stmts);
+                injected.extend(old_stmts);
+                body.stmts = injected;
+            }
+            if let Some((pattern, iterable)) = for_binding.take() {
+                let inner_body = std::mem::replace(
+                    body,
+                    Block {
+                        stmts: Vec::new(),
+                        span: item_span,
+                    },
+                );
+                body.stmts.push(Stmt::new(
+                    StmtKind::ForIn {
+                        pattern,
+                        iterable,
+                        body: inner_body,
+                    },
+                    item_span,
                 ));
             }
             let mut tc = Checker {
@@ -336,6 +376,7 @@ pub fn check_program_with_roots(
                 current_return: Type::Void,
                 loop_depth: 0,
                 in_defer: false,
+                in_test: true,
                 errors: Vec::new(),
                 source_file,
             };
@@ -343,14 +384,16 @@ pub fn check_program_with_roots(
             all_errors.extend(tc.errors);
         }
     }
-    if !checked.pending_mono_items.is_empty() {
-        let extra = std::mem::take(&mut checked.pending_mono_items);
-        program.items.extend(extra);
-    }
+    drain_and_check_pending_mono(program, &mut checked, &mut all_errors);
     program.items.retain(|item| match &item.kind {
         ItemKind::Struct { type_params, .. } | ItemKind::Func { type_params, .. } => {
             type_params.is_empty()
         }
+        ItemKind::Interface { .. }
+        | ItemKind::Impl { .. }
+        | ItemKind::BeforeEach { .. }
+        | ItemKind::AfterEach { .. }
+        | ItemKind::Fixture { .. } => false,
         _ => true,
     });
 
@@ -461,6 +504,94 @@ pub fn check_program_with_roots(
     Ok(checked)
 }
 
+fn check_concrete_func_at(
+    program: &mut Program,
+    idx: usize,
+    checked: &mut CheckedProgram,
+    all_errors: &mut Vec<String>,
+) {
+    let source_file = program.items[idx].source_file.clone();
+    let item_span = program.items[idx].span;
+    let ItemKind::Func {
+        name,
+        params,
+        body,
+        ..
+    } = &mut program.items[idx].kind
+    else {
+        return;
+    };
+    let fid = checked.func_by_name[name];
+    let sig = checked.funcs[fid as usize].clone();
+    if crate::ir::is_lifecycle_hook_name(name)
+        && !crate::frontend::check_sys::is_cron_handler_return(&sig.return_type, checked)
+    {
+        all_errors.push(format_check_err(
+            item_span,
+            source_file.as_deref(),
+            format!(
+                "on start / on stop hook must return Void or Void | Error, got {}",
+                sig.return_type
+            ),
+        ));
+    }
+    if let Some(wname) = crate::ir::worker_step_display_name(name)
+        && !crate::frontend::check_sys::is_cron_handler_return(&sig.return_type, checked)
+    {
+        all_errors.push(format_check_err(
+            item_span,
+            source_file.as_deref(),
+            format!(
+                "worker '{}' must have return type Void or Void | Error, got {}",
+                wname, sig.return_type
+            ),
+        ));
+    }
+    let in_test = name.starts_with("__cdt_before_each_")
+        || name.starts_with("__cdt_after_each_")
+        || name.starts_with("__cdt_fixture_");
+    let mut tc = Checker {
+        checked,
+        scopes: vec![HashMap::new()],
+        current_return: sig.return_type.clone(),
+        loop_depth: 0,
+        in_defer: false,
+        in_test,
+        errors: Vec::new(),
+        source_file,
+    };
+    for (param, ty) in params.iter().zip(sig.params.iter()) {
+        tc.bind(param.name.clone(), ty.clone());
+    }
+    let _ = tc.check_block(body);
+    all_errors.extend(tc.errors);
+}
+
+fn drain_and_check_pending_mono(
+    program: &mut Program,
+    checked: &mut CheckedProgram,
+    all_errors: &mut Vec<String>,
+) {
+    let mut idx = program.items.len();
+    if !checked.pending_mono_items.is_empty() {
+        let extra = std::mem::take(&mut checked.pending_mono_items);
+        program.items.extend(extra);
+    }
+    while idx < program.items.len() {
+        if matches!(
+            &program.items[idx].kind,
+            ItemKind::Func { type_params, .. } if type_params.is_empty()
+        ) {
+            check_concrete_func_at(program, idx, checked, all_errors);
+            if !checked.pending_mono_items.is_empty() {
+                let extra = std::mem::take(&mut checked.pending_mono_items);
+                program.items.extend(extra);
+            }
+        }
+        idx += 1;
+    }
+}
+
 fn check_param_defaults(
     name: &str,
     params: &mut [Param],
@@ -478,6 +609,7 @@ fn check_param_defaults(
                 current_return: Type::Void,
                 loop_depth: 0,
                 in_defer: false,
+                in_test: false,
                 errors: Vec::new(),
                 source_file: source_file.clone(),
             };
@@ -520,6 +652,7 @@ fn check_default_exprs(
                             current_return: Type::Void,
                             loop_depth: 0,
                             in_defer: false,
+                            in_test: false,
                             errors: Vec::new(),
                             source_file: source_file.clone(),
                         };
@@ -566,6 +699,7 @@ fn check_default_exprs(
                                     current_return: Type::Void,
                                     loop_depth: 0,
                                     in_defer: false,
+                                    in_test: false,
                                     errors: Vec::new(),
                                     source_file: source_file.clone(),
                                 };
@@ -649,6 +783,7 @@ fn check_and_desugar_jobs(
         item.kind = ItemKind::Func {
             name: job.name,
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             params: Vec::new(),
             return_type: job.return_type,
             body: job.body,
@@ -744,6 +879,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) current_return: Type,
     pub(crate) loop_depth: usize,
     pub(crate) in_defer: bool,
+    pub(crate) in_test: bool,
     pub(crate) errors: Vec<String>,
     pub(crate) source_file: Option<String>,
 }
@@ -825,6 +961,114 @@ impl<'a> Checker<'a> {
             | PatternKind::BoolLit(_)
             | PatternKind::IntRange { .. } => {}
         }
+    }
+
+    pub(crate) fn check_lvalue(&mut self, expr: &mut Expr, nested: bool) -> Result<Type, String> {
+        let span = expr.span;
+        let ty = match &mut expr.kind {
+            ExprKind::Ident(name) => {
+                if self.lookup(name).is_none() && self.checked.consts.contains_key(name) {
+                    return Err(with_span(
+                        span,
+                        format!("Cannot assign to constant '{}'", name),
+                    ));
+                }
+                let Some(ty) = self.lookup(name) else {
+                    return Err(with_span(
+                        span,
+                        format!("Undefined identifier '{}'", name),
+                    ));
+                };
+                if self.lookup_mutability(name) == Some(false) {
+                    let msg = if nested {
+                        format!(
+                            "Cannot mutate field or element of immutable variable '{}' (declare with 'var' to mutate)",
+                            name
+                        )
+                    } else {
+                        format!(
+                            "Cannot assign to immutable variable '{}' (declare with 'var' to allow reassignment)",
+                            name
+                        )
+                    };
+                    return Err(with_span(span, msg));
+                }
+                if nested && self.lookup_mutability(name).is_none() {
+                    return Err(with_span(
+                        span,
+                        format!("Cannot mutate top-level symbol '{}'", name),
+                    ));
+                }
+                ty
+            }
+            ExprKind::Member { target, field } => {
+                let target_ty = self.check_lvalue(target, true)?;
+                match &target_ty {
+                    Type::Custom(tid) if tid.module == ModuleId::Program => {
+                        let sid = self.checked.struct_by_name.get(&tid.name).ok_or_else(|| {
+                            with_span(span, format!("Unknown struct '{}' on field '.{}'", tid, field))
+                        })?;
+                        let st = &self.checked.structs[*sid];
+                        st.field(field)
+                            .map(|f| f.ty.clone())
+                            .ok_or_else(|| {
+                                with_span(span, format!("Type '{}' has no field '{}'", tid, field))
+                            })?
+                    }
+                    other => {
+                        return Err(with_span(
+                            span,
+                            format!("Cannot mutate field '.{}' on {}", field, other),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Index { target, index } => {
+                let target_ty = self.check_lvalue(target, true)?;
+                match &target_ty {
+                    Type::List(elem) => {
+                        self.check_expr(index, Some(&Type::Int))?;
+                        if index.ty != Type::Int {
+                            return Err(with_span(
+                                span,
+                                format!("List index must be Int, got {}", index.ty),
+                            ));
+                        }
+                        (**elem).clone()
+                    }
+                    Type::Map(k, v) => {
+                        self.check_expr(index, Some(k))?;
+                        if !index.ty.is_assignable_to(k) {
+                            return Err(with_span(
+                                span,
+                                format!("Map key must be {}, got {}", k, index.ty),
+                            ));
+                        }
+                        (**v).clone()
+                    }
+                    Type::Bytes => {
+                        return Err(with_span(
+                            span,
+                            "Cannot assign into immutable Bytes".to_string(),
+                        ));
+                    }
+                    other => {
+                        return Err(with_span(
+                            span,
+                            format!("Cannot index-assign into {}", other),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(with_span(
+                    span,
+                    "Invalid assignment target: only mutable 'var' variables, fields, and collection elements can be assigned".to_string(),
+                ));
+            }
+        };
+        expr.ty = ty.clone();
+        Ok(ty)
     }
 
     pub(crate) fn record_stmt_error(&mut self, stmt: &Stmt, err: String) {
@@ -909,43 +1153,21 @@ impl<'a> Checker<'a> {
                     ));
                 }
             }
-            StmtKind::Assign { target, value } => {
-                match &target.kind {
-                    ExprKind::Index { .. } => {
-                        return Err("Index assignment is not supported".to_string());
+            StmtKind::Assign { target, op, value } => {
+                let target_ty = self.check_lvalue(target, false)?;
+                self.check_expr(value, Some(&target_ty))?;
+                if let Some(bin_op) = op {
+                    let res_ty = Self::check_binary_types(*bin_op, &target_ty, &value.ty)?;
+                    if !res_ty.is_assignable_to(&target_ty) {
+                        return Err(format!(
+                            "Cannot assign {} to {}",
+                            res_ty, target_ty
+                        ));
                     }
-                    ExprKind::Member { .. } => {
-                        return Err(
-                            "Field assignment is not supported (structs are immutable values; use record spread)"
-                                .to_string(),
-                        );
-                    }
-                    ExprKind::Ident(name) => {
-                        if self.lookup(name).is_none()
-                            && self.checked.consts.contains_key(name)
-                        {
-                            return Err(format!("Cannot assign to constant '{}'", name));
-                        }
-                        if self.lookup_mutability(name) == Some(false) {
-                            return Err(format!(
-                                "Cannot assign to immutable variable '{}' (declare with 'var' to allow reassignment)",
-                                name
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Err(
-                            "Invalid assignment target: only mutable 'var' variables can be assigned"
-                                .to_string(),
-                        );
-                    }
-                }
-                self.check_expr(target, None)?;
-                self.check_expr(value, Some(&target.ty))?;
-                if !value.ty.is_assignable_to(&target.ty) {
+                } else if !value.ty.is_assignable_to(&target_ty) {
                     return Err(format!(
                         "Cannot assign {} to {}",
-                        value.ty, target.ty
+                        value.ty, target_ty
                     ));
                 }
             }

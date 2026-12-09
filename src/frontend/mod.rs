@@ -38,6 +38,16 @@ fn is_native_mod(path: &str) -> bool {
 }
 
 fn resolve_import_file(base_dir: &Path, root_dir: &Path, imp: &str) -> Result<PathBuf, String> {
+    if !imp.starts_with("./") && !imp.starts_with("../") {
+        if let Some(pkg_path) = crate::pkg::resolve_package_import(base_dir, imp)? {
+            return Ok(pkg_path);
+        }
+        if base_dir != root_dir
+            && let Some(pkg_path) = crate::pkg::resolve_package_import(root_dir, imp)?
+        {
+            return Ok(pkg_path);
+        }
+    }
     let rel = imp.strip_prefix("./").unwrap_or(imp);
     let mut candidates = vec![base_dir.join(rel), root_dir.join(rel)];
     if !rel.ends_with(".cdt") {
@@ -131,8 +141,18 @@ pub fn check_file_with_overrides(
 }
 
 pub fn compile_file(path: &Path) -> Result<Module, String> {
+    compile_file_with_coverage(path, false)
+}
+
+pub fn compile_file_with_coverage(path: &Path, coverage: bool) -> Result<Module, String> {
     let (program, checked) = check_file(path)?;
-    let module = compile_program(&program, &checked)?;
+    let root_name = path.display().to_string();
+    let module = crate::ir::lower::compile_program_with_coverage(
+        &program,
+        &checked,
+        coverage,
+        Some(&root_name),
+    )?;
     module.validate()?;
     Ok(module)
 }

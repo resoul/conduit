@@ -46,7 +46,7 @@ use crate::native::env::{exec_env_load_checked, exec_load_dotenv_checked, make_e
 use crate::vm::exec_union::list_get_or_index;
 use crate::vm::opcode::{
     EXT_ASSERT, EXT_CACHE_OP, EXT_CHAN_OP, EXT_CLI_HELP, EXT_CLI_PARSE, EXT_CLI_PARSE_ARGS,
-    EXT_CRON_OP,
+    EXT_COW_SET, EXT_CRON_OP, EXT_TEST_MOCK,
     EXT_CRYPTO_OP, EXT_CSV_OP, EXT_DB_OP, EXT_ENV_ARGS, EXT_ENV_GET, EXT_ENV_LOAD,
     EXT_ENV_REQUIRE, EXT_FLOAT_CEIL, EXT_FLOAT_MATH, EXT_FS_BINARY, EXT_FS_UNARY, EXT_HTTP_OP,
     EXT_INT_MATH, EXT_JWT_OP, EXT_LIST_AGG, EXT_LIST_FIRST, EXT_LIST_IS_EMPTY, EXT_LIST_LAST,
@@ -715,6 +715,12 @@ impl Vm {
             EXT_TIME_OP => {
                 self.exec_time_ext_op(s_base, o_base, aux, a, b, c)?;
             }
+            EXT_COW_SET => {
+                self.exec_cow_set(s_base, o_base, aux, a, b, c)?;
+            }
+            EXT_TEST_MOCK => {
+                self.exec_test_mock(s_base, o_base, aux, a, b, c)?;
+            }
             _ => return Err(err_msg(&format!("Invalid ExtOp kind {}", kind))),
         }
         Ok(())
@@ -736,6 +742,192 @@ impl Vm {
             },
             _ => Err(err_msg("Unsupported map key type")),
         }
+    }
+
+    fn exec_cow_set(
+        &mut self,
+        s_base: usize,
+        o_base: usize,
+        aux: u8,
+        a: u16,
+        b: u16,
+        c: u16,
+    ) -> Result<(), RuntimeError> {
+        match aux {
+            0 | 1 => {
+                let slot_idx = o_base + a as usize;
+                if matches!(self.objs[slot_idx], Obj::DeferredField(_)) {
+                    let resolved = self.objs[slot_idx].resolved().clone();
+                    self.objs[slot_idx] = resolved;
+                }
+                if aux == 0 {
+                    let val = self.scalars[s_base + c as usize];
+                    let Obj::Record(rec) = &mut self.objs[slot_idx] else {
+                        return Err(err_msg("Expected Record in field assignment"));
+                    };
+                    if b >= rec.scalar_len {
+                        return Err(err_msg("Record scalar field slot out of bounds"));
+                    }
+                    Arc::make_mut(rec).set_scalar(b as usize, val);
+                } else {
+                    let val = self.objs[o_base + c as usize].clone();
+                    let Obj::Record(rec) = &mut self.objs[slot_idx] else {
+                        return Err(err_msg("Expected Record in field assignment"));
+                    };
+                    if b >= rec.obj_len {
+                        return Err(err_msg("Record object field slot out of bounds"));
+                    }
+                    Arc::make_mut(rec).set_obj(b as usize, val);
+                }
+            }
+            2..=4 => {
+                let idx_i = self.scalars[s_base + b as usize] as i64;
+                let obj_val = if aux == 4 {
+                    Some(self.objs[o_base + c as usize].clone())
+                } else {
+                    None
+                };
+                let slot_idx = o_base + a as usize;
+                if matches!(self.objs[slot_idx], Obj::DeferredField(_)) {
+                    let resolved = self.objs[slot_idx].resolved().clone();
+                    self.objs[slot_idx] = resolved;
+                }
+                let Obj::List(storage) = &mut self.objs[slot_idx] else {
+                    return Err(err_msg("Expected List in index assignment"));
+                };
+                let len = storage.len();
+                if idx_i < 0 || (idx_i as usize) >= len {
+                    return Err(err_msg(&format!(
+                        "IndexError: index {} out of bounds for length {}",
+                        idx_i, len
+                    )));
+                }
+                let u = idx_i as usize;
+                match (aux, storage) {
+                    (2, ListStorage::Int(vec_arc)) => {
+                        let val = self.scalars[s_base + c as usize] as i64;
+                        Arc::make_mut(vec_arc)[u] = val;
+                    }
+                    (3, ListStorage::Float(vec_arc)) => {
+                        let val = f64::from_bits(self.scalars[s_base + c as usize]);
+                        Arc::make_mut(vec_arc)[u] = val;
+                    }
+                    (4, ListStorage::Obj(vec_arc)) => {
+                        Arc::make_mut(vec_arc)[u] = obj_val.unwrap();
+                    }
+                    _ => return Err(err_msg("List storage kind mismatch in index assignment")),
+                }
+            }
+            5..=7 => {
+                let idx_i = self.scalars[s_base + c as usize] as i64;
+                let slot_idx = o_base + b as usize;
+                let target_obj = self.objs[slot_idx].resolved();
+                let Obj::List(storage) = target_obj else {
+                    return Err(err_msg("Expected List in nested index access"));
+                };
+                let len = storage.len();
+                if idx_i < 0 || (idx_i as usize) >= len {
+                    return Err(err_msg(&format!(
+                        "IndexError: index {} out of bounds for length {}",
+                        idx_i, len
+                    )));
+                }
+                let u = idx_i as usize;
+                match (aux, storage) {
+                    (5, ListStorage::Int(v)) => {
+                        self.scalars[s_base + a as usize] = v[u] as u64;
+                    }
+                    (6, ListStorage::Float(v)) => {
+                        self.scalars[s_base + a as usize] = v[u].to_bits();
+                    }
+                    (7, ListStorage::Obj(v)) => {
+                        self.objs[o_base + a as usize] = v[u].clone();
+                    }
+                    _ => return Err(err_msg("List storage kind mismatch in nested index access")),
+                }
+            }
+            8 => {
+                let idx_i = self.scalars[s_base + b as usize] as i64;
+                let len = self.scalars[s_base + c as usize] as usize;
+                let mut rec = StructData::new(crate::vm::value::SCHEMA_INDEX_ERROR, 2, 1);
+                rec.inline_scalars[0] = idx_i as u64;
+                rec.inline_scalars[1] = len as u64;
+                rec.inline_objs[0] = Obj::str(format!(
+                    "Index {} out of bounds for length {}",
+                    idx_i, len
+                ));
+                self.objs[o_base + a as usize] = Obj::Record(Arc::new(rec));
+            }
+            9 => {
+                return Err(crate::vm::exec_union::format_try_error(
+                    &self.objs[o_base + a as usize],
+                ));
+            }
+            _ => return Err(err_msg(&format!("Invalid EXT_COW_SET aux {}", aux))),
+        }
+        Ok(())
+    }
+
+    fn exec_test_mock(
+        &mut self,
+        s_base: usize,
+        o_base: usize,
+        aux: u8,
+        a: u16,
+        b: u16,
+        c: u16,
+    ) -> Result<(), RuntimeError> {
+        match aux {
+            0 => {
+                let target_fid = match &self.objs[o_base + b as usize] {
+                    Obj::Func(fid) => *fid,
+                    _ => return Err(err_msg("stub() target must be a function")),
+                };
+                let rep = self.objs[o_base + c as usize].clone();
+                let slot_opt = match &rep {
+                    Obj::Func(_) => None,
+                    Obj::Closure(_) => {
+                        let idx = self.host.mock_closures.len();
+                        self.host.mock_closures.push(rep.clone());
+                        Some(idx | crate::vm::MOCK_CLOSURE_BIT)
+                    }
+                    _ => return Err(err_msg("stub() replacement must be callable")),
+                };
+                self.host.test_mocks.insert(target_fid, (rep, slot_opt, 0));
+                self.exec_hooks |= 1;
+            }
+            1 => {
+                let target_fid = match &self.objs[o_base + b as usize] {
+                    Obj::Func(fid) => *fid,
+                    _ => return Err(err_msg("unstub() target must be a function")),
+                };
+                self.host.test_mocks.remove(&target_fid);
+                if self.host.test_mocks.is_empty() {
+                    self.exec_hooks &= !1;
+                }
+            }
+            2 => {
+                let target_fid = match &self.objs[o_base + b as usize] {
+                    Obj::Func(fid) => *fid,
+                    _ => return Err(err_msg("mock_calls() target must be a function")),
+                };
+                let count = self
+                    .host
+                    .test_mocks
+                    .get(&target_fid)
+                    .map(|e| e.2)
+                    .unwrap_or(0);
+                self.scalars[s_base + a as usize] = count as u64;
+            }
+            3 => {
+                if let Some(cov) = &mut self.host.coverage {
+                    let line = (u32::from(b) << 16) | u32::from(c);
+                    cov.hit_lines.insert((a, line));
+                }
+            }
+            _ => return Err(err_msg(&format!("Invalid EXT_TEST_MOCK aux {}", aux))),
+        }
+        Ok(())
     }
 }
 

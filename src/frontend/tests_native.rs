@@ -2118,6 +2118,97 @@ fn cdt_test_blocks_assertions_try_and_tree_shaking() {
 }
 
 #[test]
+fn cdt_test_hooks_fixtures_table_and_stub_mocking() {
+    let src = r#"
+func rate() -> Int {
+    return 10
+}
+
+func fixed_rate() -> Int {
+    return 25
+}
+
+func price_with_tax(amount: Int) -> Int {
+    return amount + rate()
+}
+
+fixture base_amount() -> Int {
+    return 100
+}
+
+before_each {
+    stub(rate, fixed_rate)
+}
+
+after_each {
+    unstub(rate)
+}
+
+test "hook stubs rate"(base_amount) {
+    assert_eq(price_with_tax(base_amount), 125)
+    assert_eq(mock_calls(rate), 1)
+    assert_eq(price_with_tax(base_amount), 125)
+    assert_eq(mock_calls(rate), 2)
+}
+
+test "closure stub and unstub" {
+    bonus := 40
+    stub(rate, () => bonus + 5)
+    assert_eq(price_with_tax(10), 55)
+    assert_eq(mock_calls(rate), 1)
+    unstub(rate)
+    assert_eq(price_with_tax(10), 20)
+    assert_eq(mock_calls(rate), 0)
+}
+
+test "table driven sum"(base_amount) for (a, b, expected) in [(1, 2, 103), (5, 7, 112)] {
+    assert_eq(base_amount + a + b, expected)
+}
+"#;
+    let module = compile_source(src).expect("enhanced test features should compile");
+    assert_eq!(module.test_before_each.len(), 1);
+    assert_eq!(module.test_after_each.len(), 1);
+    assert_eq!(module.tests.len(), 3);
+
+    for spec in &module.tests {
+        let mut vm = Vm::new();
+        for &bfid in &module.test_before_each {
+            vm.call(&module, bfid, &[], &[]).unwrap();
+        }
+        vm.call(&module, spec.func_id, &[], &[]).unwrap();
+        for &afid in &module.test_after_each {
+            vm.call(&module, afid, &[], &[]).unwrap();
+        }
+    }
+
+    // Negative rejections
+    assert!(
+        check_source("func f() -> Int { return 1 }\nfunc g() -> Int { return 2 }\nfunc main() -> Void { stub(f, g) }")
+            .unwrap_err()
+            .contains("inside test")
+    );
+    assert!(
+        check_source("func f() -> Int { return 1 }\nfunc main() -> Void { unstub(f) }")
+            .unwrap_err()
+            .contains("inside test")
+    );
+    assert!(
+        check_source("func f() -> Int { return 1 }\nfunc main() -> Int { return mock_calls(f) }")
+            .unwrap_err()
+            .contains("inside test")
+    );
+    assert!(
+        check_source("func f(x: Int) -> Int { return x }\nfunc bad(s: String) -> Int { return 0 }\ntest \"t\" { stub(f, bad) }")
+            .is_err()
+    );
+    assert!(
+        check_source("test \"t\"(missing_fix) { assert(true) }")
+            .unwrap_err()
+            .contains("Unknown fixture")
+    );
+}
+
+#[test]
 fn cdt_validation_extended_rules_and_bundle_e2e() {
     let src = r#"
     import * as validation from "cdt.validation"

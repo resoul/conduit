@@ -19,6 +19,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields,
             },
             start_span,
@@ -178,6 +179,7 @@ impl Parser {
             ItemKind::Struct {
                 name: sub_struct_name.clone(),
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields: sub_fields,
             },
             span,
@@ -300,6 +302,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields,
             },
             start_span,
@@ -747,6 +750,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields,
             },
             start_span,
@@ -1146,6 +1150,7 @@ impl Parser {
             ItemKind::Func {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 params: Vec::new(),
                 return_type,
                 body,
@@ -1357,6 +1362,7 @@ impl Parser {
             ItemKind::Struct {
                 name,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 fields,
             },
             start_span,
@@ -1418,7 +1424,7 @@ impl Parser {
     pub(super) fn parse_worker_item(&mut self, is_exported: bool) -> Result<Item, ParserError> {
         let start_span = self.bump().span; // consume 'worker'
         let (name, _) = self.expect_ident()?;
-        let type_params = self.parse_type_params()?;
+        let (type_params, type_bounds) = self.parse_type_params()?;
         let params = self.parse_param_list()?;
         if params.is_empty() {
             return Err(ParserError {
@@ -1563,6 +1569,7 @@ impl Parser {
             ItemKind::Func {
                 name: step_name.clone(),
                 type_params: type_params.clone(),
+                type_bounds: type_bounds.clone(),
                 params: step_params,
                 return_type,
                 body,
@@ -1599,6 +1606,7 @@ impl Parser {
             ItemKind::Func {
                 name,
                 type_params,
+                type_bounds,
                 params: runner_params,
                 return_type: Some(TypeExpr::Named("Int".to_string())),
                 body: runner_body,
@@ -1684,6 +1692,7 @@ fn build_worker_step_stmts(
     let inc_count = Stmt::new(
         StmtKind::Assign {
             target: ident_expr("__cdt_count".to_string(), span),
+            op: None,
             value: bin_expr(
                 BinaryOp::Add,
                 ident_expr("__cdt_count".to_string(), span),
@@ -1743,6 +1752,7 @@ fn build_worker_step_stmts(
                     Stmt::new(
                         StmtKind::Assign {
                             target: ident_expr("__cdt_ok".to_string(), span),
+                            op: None,
                             value: Expr::new(ExprKind::Bool(true), span),
                         },
                         span,
@@ -1755,6 +1765,7 @@ fn build_worker_step_stmts(
                 stmts: vec![Stmt::new(
                     StmtKind::Assign {
                         target: ident_expr("__cdt_attempt".to_string(), span),
+                        op: None,
                         value: bin_expr(
                             BinaryOp::Add,
                             ident_expr("__cdt_attempt".to_string(), span),
@@ -1928,6 +1939,7 @@ fn build_worker_runner_body(
                                     stmts: vec![Stmt::new(
                                         StmtKind::Assign {
                                             target: ident_expr("__cdt_total".to_string(), span),
+                                            op: None,
                                             value: bin_expr(
                                                 BinaryOp::Add,
                                                 ident_expr("__cdt_total".to_string(), span),

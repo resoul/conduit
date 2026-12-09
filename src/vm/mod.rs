@@ -309,7 +309,18 @@ pub(crate) struct VmHostState {
     pub(crate) lifecycle_stopped: bool,
     pub(crate) permissions: Arc<Permissions>,
     pub(crate) password_hash_gate: Option<Arc<crate::native::crypto::PasswordHashGate>>,
+    pub(crate) test_mocks: std::collections::HashMap<u32, (Obj, Option<usize>, i64)>,
+    pub(crate) mock_closures: Vec<Obj>,
+    pub(crate) coverage: Option<CoverageCollector>,
 }
+
+#[derive(Debug, Default, Clone)]
+pub struct CoverageCollector {
+    pub hit_funcs: std::collections::HashSet<u32>,
+    pub hit_lines: std::collections::HashSet<(u16, u32)>,
+}
+
+pub(crate) const MOCK_CLOSURE_BIT: usize = 0x8000_0000;
 
 impl Default for VmHostState {
     fn default() -> Self {
@@ -332,6 +343,9 @@ impl Default for VmHostState {
             lifecycle_stopped: false,
             permissions: Arc::new(Permissions::allow_all()),
             password_hash_gate: None,
+            test_mocks: std::collections::HashMap::new(),
+            mock_closures: Vec::new(),
+            coverage: None,
         }
     }
 }
@@ -448,6 +462,7 @@ pub struct Vm {
     frames: Box<[CallFrame; MAX_CALL_DEPTH]>,
     frame_depth: usize,
     pub script_args: Option<Vec<String>>,
+    pub(crate) exec_hooks: u8,
     pub(crate) host: Box<VmHostState>,
 }
 
@@ -466,7 +481,29 @@ impl Vm {
             frames: Box::new([CallFrame::default(); MAX_CALL_DEPTH]),
             frame_depth: 0,
             script_args: None,
+            exec_hooks: 0,
             host,
+        }
+    }
+
+    pub fn enable_coverage(&mut self) {
+        self.host.coverage = Some(CoverageCollector::default());
+        self.exec_hooks |= 2;
+    }
+
+    pub fn take_coverage(&mut self) -> Option<CoverageCollector> {
+        self.exec_hooks &= !2;
+        self.host.coverage.take()
+    }
+
+    #[inline]
+    pub(crate) fn resolve_closure_obj(&self, slot: usize) -> Option<&Obj> {
+        if slot == usize::MAX {
+            None
+        } else if (slot & MOCK_CLOSURE_BIT) != 0 {
+            self.host.mock_closures.get(slot & !MOCK_CLOSURE_BIT)
+        } else {
+            self.objs.get(slot)
         }
     }
 

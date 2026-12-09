@@ -14,3 +14,4 @@ _conduit_bench_tmp/
 /fuzz/artifacts/
 /fuzz/corpus/
 /tools/wycheproof/target/
+/dist/

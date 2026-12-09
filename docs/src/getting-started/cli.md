@@ -8,9 +8,13 @@ The `conduit` CLI provides tools for checking, compiling, executing, disassembli
 
 | Command | Arguments | Description |
 | :--- | :--- | :--- |
+| `conduit init` | `[dir] [--name <pkg>]` | Initializes `conduit.toml`, `conduit.lock`, and an entry stub in an existing directory. |
+| `conduit new` | `<name>` | Scaffolds a new package directory (`conduit.toml`, `src/main.cdt`, `tests/main_test.cdt`). |
+| `conduit add` | `<pkg> <--path <dir> \| --git <url> [--rev <r> \| --tag <t>]>` | Adds a package dependency to `conduit.toml` and locks its SHA-256 checksum in `conduit.lock`. |
+| `conduit update` | None | Re-resolves dependencies and updates `conduit.lock`. |
 | `conduit build` | `<file.cdt> [-o <output>]` | Compiles and bundles the program (including relative imports) into a standalone executable. |
 | `conduit run` | `[perm-flags...] <file.cdt\|file.cdtb> [-- args...]` | Type-checks, compiles to bytecode (or runs a bundle), and executes `main()` in the VM. |
-| `conduit test` | `[file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast]` | Discovers and runs `test "<name>" { ... }` blocks in `.cdt` files. |
+| `conduit test` | `[file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]` | Discovers and runs `test` blocks (including hooks, fixtures, table tests, mocks, and `--coverage`). |
 | `conduit watch` | `[perm-flags...] <file.cdt> [args...]` | Watches `.cdt` files and automatically recompiles and restarts on changes. |
 | `conduit lsp` | None | Starts the stdio Language Server (diagnostics, hover, definition, symbols, rename, formatting, completion) for IDEs. |
 | `conduit fmt` | `<file_or_dir> [--check]` | Formats `.cdt` source files (or checks formatting with `--check`). |
@@ -125,9 +129,17 @@ Rules:
 conduit test
 conduit test math_test.cdt
 conduit test tests/ --filter auth --fail-fast
+conduit test tests/ --coverage
 ```
 
 Executes top-level `test "<name>" { ... }` blocks in isolated VM instances using built-in `assert`, `assert_eq`, `assert_ne`, and `fail` assertions, and returns a non-zero exit code if any test fails or fails to compile.
+
+Tests also support:
+- Lifecycle hooks: `before_each { ... }` and `after_each { ... }` (`after_each` always runs even when a test fails).
+- Reusable fixtures: `fixture name() -> T { ... }` injected via `test "name"(name) { ... }`.
+- Table-driven tests: `test "adds" for (a, b, sum) in [(1, 2, 3), (4, 5, 9)] { assert_eq(a + b, sum) }`.
+- Test-only mocking: `stub(target_fn, replacement)`, `unstub(target_fn)`, and `mock_calls(target_fn) -> Int` (verified at compile time; disallowed outside tests/hooks/fixtures).
+- Code coverage: `--coverage` prints per-file and total line & function coverage percentages.
 
 ### Inspecting Routes & Generating OpenAPI (`conduit routes`, `conduit openapi`)
 

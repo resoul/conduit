@@ -423,6 +423,9 @@ impl Vm {
             .functions
             .get(next_fid as usize)
             .ok_or_else(|| err_msg("Callable function id out of bounds"))?;
+        if let Some(cov) = &mut self.host.coverage {
+            cov.hit_funcs.insert(next_fid);
+        }
         let ret_ok = if next_func.returns_obj {
             ret_reg < caller_num_objs
         } else {
@@ -492,5 +495,67 @@ impl Vm {
         };
         self.objs[dst_slot] = Obj::str(encoded);
         Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_call_direct_hooks(
+        &mut self,
+        module: &Module,
+        caller_func_id: u32,
+        caller_num_scalars: u16,
+        caller_num_objs: u16,
+        return_ip: usize,
+        cur_s_base: usize,
+        cur_o_base: usize,
+        cur_closure_slot: usize,
+        callee_id: u16,
+        arg_base_s: u16,
+        arg_base_o: u16,
+        ret_reg: u16,
+    ) -> Result<Option<(u32, usize, usize, usize)>, RuntimeError> {
+        let target_fid = u32::from(callee_id);
+        let Some((rep, slot_opt, count)) = self.host.test_mocks.get_mut(&target_fid) else {
+            if let Some(cov) = &mut self.host.coverage {
+                cov.hit_funcs.insert(target_fid);
+            }
+            return Ok(None);
+        };
+        *count += 1;
+        let (next_fid, next_cslot) = match rep {
+            Obj::Func(fid) => (*fid, usize::MAX),
+            Obj::Closure(c) => (c.func_id, slot_opt.unwrap_or(usize::MAX)),
+            _ => return Err(err_msg("Mock replacement is not callable")),
+        };
+        let next_func = module
+            .functions
+            .get(next_fid as usize)
+            .ok_or_else(|| err_msg("Mock replacement function id out of bounds"))?;
+        let ret_ok = if next_func.returns_obj {
+            ret_reg < caller_num_objs
+        } else {
+            ret_reg < caller_num_scalars
+        };
+        if !ret_ok
+            || arg_base_s as usize + next_func.scalar_params as usize > caller_num_scalars as usize
+            || arg_base_o as usize + next_func.obj_params as usize > caller_num_objs as usize
+        {
+            return Err(err_msg("Mock call register mismatch"));
+        }
+        self.push_frame(CallFrame {
+            func_id: caller_func_id,
+            return_ip: return_ip as u32,
+            s_base: cur_s_base as u32,
+            o_base: cur_o_base as u32,
+            ret_reg,
+            prev_closure_slot: CallFrame::pack_closure_slot(cur_closure_slot),
+        })?;
+        let next_s_base = cur_s_base + arg_base_s as usize;
+        let next_o_base = cur_o_base + arg_base_o as usize;
+        self.ensure_capacity(
+            next_s_base + next_func.num_scalars as usize,
+            next_o_base + next_func.num_objs as usize,
+        );
+        Ok(Some((next_fid, next_s_base, next_o_base, next_cslot)))
     }
 }

@@ -749,3 +749,37 @@ fn loop_carried_obj_is_not_destructively_moved() {
     assert!(!ops.iter().any(|op| matches!(op, Op::ListAppendObjMove { .. })));
     assert_eq!(Vm::new().call_scalar(&module, fid, &[], &[]).unwrap(), 8);
 }
+
+#[test]
+fn fuzz_frontend_parser_and_checker_never_panic() {
+    let corpus = [
+        "",
+        "func",
+        "func f(x: Int) -> Int { return x + 1 }",
+        "struct A { x: Int }\nfunc main() { a := A(..b, x: 1) }",
+        "import * from \"",
+        "enum E { A(x: Int), B }\nfunc f(e: E) { switch e { case Nil: {} } }",
+        "if x := { broken } else { }",
+        "guard a := nil else { break }",
+        "export func g<T>(x: [T]) -> T? { return x.get(0) }",
+        "\"unterminated {interp",
+        "/* unclosed comment",
+        "1..=99999999999999999999999999999",
+    ];
+    for sample in &corpus {
+        let _ = crate::frontend::parse_source(sample);
+        let _ = crate::frontend::check_source(sample);
+    }
+    let tokens = ["func ", "struct ", "enum ", "impl ", "interface ", "var ", ":=", "->", "{", "}", "(", ")", "[", "]", "\"a\"", "123", "?", "..", "case ", "switch "];
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for _ in 0..200 {
+        let mut s = String::new();
+        for _ in 0..20 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let idx = (state >> 32) as usize % tokens.len();
+            s.push_str(tokens[idx]);
+        }
+        let _ = crate::frontend::parse_source(&s);
+        let _ = crate::frontend::check_source(&s);
+    }
+}

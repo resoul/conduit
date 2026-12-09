@@ -205,6 +205,11 @@ pub struct Module {
     pub http_query_plans: Vec<HttpQueryPlan>,
     pub on_start_funcs: Vec<u32>,
     pub on_stop_funcs: Vec<u32>,
+    pub test_before_each: Vec<u32>,
+    pub test_after_each: Vec<u32>,
+    pub coverage_files: Vec<String>,
+    pub coverage_lines: Vec<(u16, u32)>,
+    pub coverage_funcs: Vec<(u32, u16, String)>,
 }
 
 impl Module {
@@ -1578,6 +1583,67 @@ impl Module {
                                 }
                                 _ => return Err(format!("Invalid topic aux {}", aux)),
                             },
+                            crate::vm::opcode::EXT_COW_SET => match aux {
+                                0 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                1 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                2 | 3 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                4 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                5 | 6 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                7 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                8 => {
+                                    check_o(a, &ctx)?;
+                                    check_s(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                9 => {
+                                    check_o(a, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid cow_set aux {}", aux)),
+                            },
+                            crate::vm::opcode::EXT_TEST_MOCK => match aux {
+                                0 => {
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                1 => {
+                                    check_o(b, &ctx)?;
+                                }
+                                2 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                3 => {
+                                    if (a as usize) >= self.coverage_files.len() {
+                                        return Err(format!(
+                                            "Coverage file index {} out of bounds in {}",
+                                            a, ctx
+                                        ));
+                                    }
+                                }
+                                _ => return Err(format!("Invalid test_mock aux {}", aux)),
+                            },
                             _ => return Err(format!("Invalid ExtOp kind {}", kind)),
                         }
                     }
@@ -1635,6 +1701,15 @@ impl Module {
         for &fid in self.on_start_funcs.iter().chain(self.on_stop_funcs.iter()) {
             if (fid as usize) >= self.functions.len() {
                 return Err(format!("Module lifecycle hook func_id {} out of bounds", fid));
+            }
+        }
+        for &fid in self
+            .test_before_each
+            .iter()
+            .chain(self.test_after_each.iter())
+        {
+            if (fid as usize) >= self.functions.len() {
+                return Err(format!("Test lifecycle hook func_id {} out of bounds", fid));
             }
         }
         Ok(())

@@ -100,7 +100,7 @@ jobs:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '15' }}
         run: |
           set -euo pipefail
-          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode json_decode; do
+          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler; do
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
           done
@@ -135,9 +135,15 @@ jobs:
             vm::tests::pipeline_cmp_minmax_and_float_fast_paths \
             vm::tests::list_sum_min_max_methods \
             vm::tests::cross_scalar_obj_pipeline_map \
+            vm::tests::cow_field_and_index_mutation_isolation \
+            native::b64_simd::tests::encode_prefix_matches_reference \
+            native::b64_simd::tests::decode_prefix_matches_reference_and_rejects_every_bad_byte \
             native::crypto::tests::rng_pool_resets_on_pid_mismatch_and_zeroes_consumed_bytes \
             native::tls::crypto::aes::tests::aes128_fips197_vectors \
-            native::tls::crypto::ghash::tests::ghash_sp800_38d_vector
+            native::tls::crypto::ghash::tests::ghash_sp800_38d_vector \
+            native::tls::crypto::chacha_poly::tests::chacha20_poly1305_rfc8439_section_2_8_2 \
+            native::tls::crypto::sha2::tests::sha256_streaming_cavp_vectors \
+            native::tls::crypto::x25519::tests::x25519_rfc7748_section_5_2
 
   asan:
     name: AddressSanitizer (--lib)

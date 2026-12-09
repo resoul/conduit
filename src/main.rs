@@ -104,6 +104,10 @@ fn main() {
                 }
             }
         }
+        Some("init") => run_init_cmd(&args[1..]),
+        Some("new") => run_new_cmd(&args[1..]),
+        Some("add") => run_add_cmd(&args[1..]),
+        Some("update") => run_update_cmd(&args[1..]),
         Some("build") => run_build_cmd(&args[1..]),
         Some("check") => run_check_cmd(args.get(1)),
         Some("disasm") => run_disasm_cmd(args.get(1)),
@@ -128,12 +132,12 @@ fn main() {
         }
         Some("--help" | "-h" | "help") => {
             println!(
-                "Conduit v{}\n\nUsage:\n  conduit bench [--filter <pat>] [--strict]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
+                "Conduit v{}\n\nUsage:\n  conduit init [dir] [--name <pkg>]\n  conduit new <name>\n  conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>\n  conduit update\n  conduit bench [--filter <pat>] [--strict]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
                 env!("CARGO_PKG_VERSION")
             );
         }
         Some(cmd) => {
-            eprintln!("Unknown command '{}'. Usage: conduit <bench|build|check|cron|db|disasm|env|fmt|lint|openapi|routes|run|test|watch|lsp> ...", cmd);
+            eprintln!("Unknown command '{}'. Usage: conduit <init|new|add|update|bench|build|check|cron|db|disasm|env|fmt|lint|openapi|routes|run|test|watch|lsp> ...", cmd);
             process::exit(2);
         }
     }
@@ -974,6 +978,159 @@ fn run_env_cmd(args: &[String]) {
         }
     } else {
         println!("{}", content);
+    }
+}
+
+fn run_init_cmd(args: &[String]) {
+    let mut dir: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                if i < args.len() {
+                    name = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing value after --name");
+                    process::exit(2);
+                }
+            }
+            arg if !arg.starts_with('-') && dir.is_none() => {
+                dir = Some(PathBuf::from(arg));
+            }
+            other => {
+                eprintln!("Usage: conduit init [dir] [--name <pkg>] (unexpected '{}')", other);
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    if !target_dir.exists()
+        && let Err(e) = std::fs::create_dir_all(&target_dir)
+    {
+        eprintln!("Failed to create '{}': {}", target_dir.display(), e);
+        process::exit(1);
+    }
+    if let Err(e) = conduit::pkg::cmd_init(&target_dir, name.as_deref()) {
+        eprintln!("Package init error: {}", e);
+        process::exit(1);
+    }
+    println!("Initialized Conduit package in {}", target_dir.display());
+}
+
+fn run_new_cmd(args: &[String]) {
+    if args.len() != 1 || args[0].starts_with('-') {
+        eprintln!("Usage: conduit new <name>");
+        process::exit(2);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match conduit::pkg::cmd_new(&args[0], &cwd) {
+        Ok(dir) => println!("Created Conduit package '{}'", dir.display()),
+        Err(e) => {
+            eprintln!("Package creation error: {}", e);
+            process::exit(1);
+        }
+    }
+}
+
+fn run_add_cmd(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>");
+        process::exit(2);
+    }
+    let mut pkg_name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut git: Option<String> = None;
+    let mut rev: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => {
+                i += 1;
+                if i < args.len() {
+                    path = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing value after --path");
+                    process::exit(2);
+                }
+            }
+            "--git" => {
+                i += 1;
+                if i < args.len() {
+                    git = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing value after --git");
+                    process::exit(2);
+                }
+            }
+            "--rev" => {
+                i += 1;
+                if i < args.len() {
+                    rev = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing value after --rev");
+                    process::exit(2);
+                }
+            }
+            "--tag" => {
+                i += 1;
+                if i < args.len() {
+                    tag = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing value after --tag");
+                    process::exit(2);
+                }
+            }
+            arg if !arg.starts_with('-') && pkg_name.is_none() => {
+                pkg_name = Some(arg.to_string());
+            }
+            other => {
+                eprintln!(
+                    "Usage: conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]> (unexpected '{}')",
+                    other
+                );
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(pkg) = pkg_name else {
+        eprintln!("Usage: conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>");
+        process::exit(2);
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Err(e) = conduit::pkg::cmd_add(
+        &cwd,
+        &pkg,
+        path.as_deref(),
+        git.as_deref(),
+        rev.as_deref(),
+        tag.as_deref(),
+    ) {
+        eprintln!("Package add error: {}", e);
+        process::exit(1);
+    }
+    println!("Added dependency '{}' and updated conduit.lock", pkg);
+}
+
+fn run_update_cmd(args: &[String]) {
+    if !args.is_empty() {
+        eprintln!("Usage: conduit update");
+        process::exit(2);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match conduit::pkg::cmd_update(&cwd) {
+        Ok(lock) => println!(
+            "Updated conduit.lock ({} dependency package(s))",
+            lock.packages.len()
+        ),
+        Err(e) => {
+            eprintln!("Package update error: {}", e);
+            process::exit(1);
+        }
     }
 }
 

@@ -1137,6 +1137,38 @@ fn open_connection(config: &MysqlConfig) -> Result<Conn, String> {
     }
 }
 
+pub fn fuzz_mysql_wire(data: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = parse_mysql_url(s);
+    }
+    let _ = parse_err_packet(data);
+    let _ = parse_ok_packet(data);
+    let _ = is_eof_packet(data);
+    let _ = parse_col_def(data);
+    let col_types = [
+        MYSQL_TYPE_TINY,
+        MYSQL_TYPE_SHORT,
+        MYSQL_TYPE_LONG,
+        MYSQL_TYPE_LONGLONG,
+        MYSQL_TYPE_INT24,
+        MYSQL_TYPE_YEAR,
+        MYSQL_TYPE_FLOAT,
+        MYSQL_TYPE_DOUBLE,
+        253,
+    ];
+    for &ct in &col_types {
+        let col = MysqlCol {
+            name: String::new(),
+            col_type: ct,
+            flags: data.first().copied().unwrap_or(0) as u16,
+        };
+        let _ = decode_text_cell(&col, None);
+        let _ = decode_text_cell(&col, Some(data));
+        let mut r = PktReader::new(data);
+        let _ = decode_binary_cell(&col, &mut r);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,5 +1229,21 @@ mod tests {
         assert_eq!(cfg.port, 3307);
         assert_eq!(cfg.database.as_deref(), Some("app"));
         assert_eq!(cfg.connect_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn fuzz_mysql_wire_never_panics() {
+        for seed in 0u64..256 {
+            let mut buf = Vec::with_capacity(64);
+            let mut x = seed.wrapping_add(7).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            for _ in 0..64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                buf.push((x >> 16) as u8);
+            }
+            fuzz_mysql_wire(&buf);
+        }
+        fuzz_mysql_wire(b"mysql://root:pass@localhost:3306/app?ssl-mode=verify_identity");
     }
 }

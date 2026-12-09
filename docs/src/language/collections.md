@@ -60,7 +60,7 @@ missing := nums.get(99) ?? 0  // 0
 
 If the element type `T` is already optional (`U?`), `.get(index)` keeps the result type as `U?` without double-wrapping. Both negative indices and `index >= list.len()` return `nil`.
 
-Lists also support `.slice(start: Int, end: Int) -> [T]` (with clamped bounds), `.reverse() -> [T]`, `.enumerate() -> [(Int, T)]`, and `[String].join(sep: String) -> String`.
+Lists also support `.set(index: Int, value: T) -> Void | IndexError` (as well as index assignment `list[index] = value` and `list[index] += delta` on `var` list bindings with copy-on-write isolation), `.slice(start: Int, end: Int) -> [T]` (with clamped bounds), `.reverse() -> [T]`, `.enumerate() -> [(Int, T)]`, and `[String].join(sep: String) -> String`.
 
 ---
 
@@ -97,7 +97,7 @@ func find_upper(m: Map<String, String>, key: String) -> String | KeyError {
 }
 ```
 
-Use `.get(key) -> V?` when missing keys are expected rather than errors, alongside `.set(key, val)`, `.remove(key) -> V?`, `.contains_key(key) -> Bool`, `.len() -> Int`, `.keys() -> [K]`, `.values() -> [V]`, and `.entries() -> [(K, V)]`.
+Use `.get(key) -> V?` when missing keys are expected rather than errors, alongside `.set(key, val)` (or `m[key] = val` on `var` maps with CoW semantics), `.remove(key) -> V?`, `.contains_key(key) -> Bool`, `.len() -> Int`, `.keys() -> [K]`, `.values() -> [V]`, and `.entries() -> [(K, V)]`.
 
 Updating an existing key via `.set(key, new_val)` replaces the value **in place**, preserving the key's original position in `.keys()`, `.values()`, and `.entries()`. Calling `.remove(key)` followed by `.set(key, val)` appends the re-inserted key at the end.
 

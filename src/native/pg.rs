@@ -1433,6 +1433,29 @@ fn open_connection(config: &PgConfig) -> Result<Conn, String> {
     }
 }
 
+pub fn fuzz_pg_wire(data: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = parse_pg_url(s);
+        let _ = translate_placeholders(s);
+    }
+    let oids = [
+        oid::BOOL,
+        oid::INT2,
+        oid::INT4,
+        oid::INT8,
+        oid::OID,
+        oid::FLOAT4,
+        oid::FLOAT8,
+        oid::UUID,
+        25,
+    ];
+    for &type_oid in &oids {
+        let _ = decode_cell(type_oid, None);
+        let _ = decode_cell(type_oid, Some(data));
+        let _ = decode_binary_cell(type_oid, data);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,5 +1560,21 @@ mod tests {
             "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
         );
         assert_eq!(encode_base64(&sig), "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    }
+
+    #[test]
+    fn fuzz_pg_wire_never_panics() {
+        for seed in 0u64..256 {
+            let mut buf = Vec::with_capacity(64);
+            let mut x = seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for _ in 0..64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                buf.push((x >> 24) as u8);
+            }
+            fuzz_pg_wire(&buf);
+        }
+        fuzz_pg_wire(b"postgres://user:pass@localhost:5432/db?sslmode=verify-full");
     }
 }

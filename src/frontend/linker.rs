@@ -48,6 +48,7 @@ fn collect_local_defs(items: &[Item]) -> HashSet<String> {
         match &item.kind {
             ItemKind::Func { name, .. }
             | ItemKind::Struct { name, .. }
+            | ItemKind::Interface { name, .. }
             | ItemKind::TypeAlias { name, .. }
             | ItemKind::Const { name, .. }
             | ItemKind::Enum { name, .. }
@@ -62,8 +63,12 @@ fn collect_local_defs(items: &[Item]) -> HashSet<String> {
             }
             ItemKind::Import { .. }
             | ItemKind::ExportList { .. }
+            | ItemKind::Impl { .. }
             | ItemKind::Migration { .. }
-            | ItemKind::Test { .. } => {}
+            | ItemKind::Test { .. }
+            | ItemKind::BeforeEach { .. }
+            | ItemKind::AfterEach { .. }
+            | ItemKind::Fixture { .. } => {}
         }
     }
     defs
@@ -73,6 +78,7 @@ fn rename_item_decl(item: &mut Item, rename: &HashMap<String, String>) {
     match &mut item.kind {
         ItemKind::Func { name, .. }
         | ItemKind::Struct { name, .. }
+        | ItemKind::Interface { name, .. }
         | ItemKind::TypeAlias { name, .. }
         | ItemKind::Const { name, .. }
         | ItemKind::Enum { name, .. }
@@ -93,8 +99,12 @@ fn rename_item_decl(item: &mut Item, rename: &HashMap<String, String>) {
         }
         ItemKind::Import { .. }
         | ItemKind::ExportList { .. }
+        | ItemKind::Impl { .. }
         | ItemKind::Migration { .. }
-        | ItemKind::Test { .. } => {}
+        | ItemKind::Test { .. }
+        | ItemKind::BeforeEach { .. }
+        | ItemKind::AfterEach { .. }
+        | ItemKind::Fixture { .. } => {}
     }
 }
 
@@ -270,6 +280,7 @@ fn load_module(
             match &item.kind {
                 ItemKind::Func { name, .. }
                 | ItemKind::Struct { name, .. }
+                | ItemKind::Interface { name, .. }
                 | ItemKind::TypeAlias { name, .. }
                 | ItemKind::Const { name, .. }
                 | ItemKind::Enum { name, .. }
@@ -297,15 +308,25 @@ fn load_module(
                     }
                 }
                 ItemKind::Import { .. }
+                | ItemKind::Impl { .. }
                 | ItemKind::Migration { .. }
-                | ItemKind::Test { .. } => {}
+                | ItemKind::Test { .. }
+                | ItemKind::BeforeEach { .. }
+                | ItemKind::AfterEach { .. }
+                | ItemKind::Fixture { .. } => {}
             }
         }
     }
 
-    mod_prog
-        .items
-        .retain(|it| !matches!(it.kind, ItemKind::Test { .. }));
+    mod_prog.items.retain(|it| {
+        !matches!(
+            it.kind,
+            ItemKind::Test { .. }
+                | ItemKind::BeforeEach { .. }
+                | ItemKind::AfterEach { .. }
+                | ItemKind::Fixture { .. }
+        )
+    });
     env.sym_map.extend(local_to_global.clone());
     rewrite_items(&mut mod_prog.items, &env)
         .map_err(|e| crate::diagnostics::tag_file_error(display_path_ref, e))?;
@@ -355,11 +376,19 @@ fn rewrite_items(items: &mut [Item], env: &RewriteEnv) -> Result<(), String> {
     for item in items {
         match &mut item.kind {
             ItemKind::Func {
+                type_bounds,
                 params,
                 return_type,
                 body,
                 ..
             } => {
+                for (_, bounds) in type_bounds.iter_mut() {
+                    for b in bounds.iter_mut() {
+                        if let Some(mapped) = env.sym_map.get(b.as_str()) {
+                            *b = mapped.clone();
+                        }
+                    }
+                }
                 for p in params.iter_mut() {
                     rewrite_type_expr(&mut p.ty, env)?;
                     if let Some(def) = &mut p.default {
@@ -373,7 +402,87 @@ fn rewrite_items(items: &mut [Item], env: &RewriteEnv) -> Result<(), String> {
                 let mut scopes = vec![params.iter().map(|p| p.name.clone()).collect()];
                 rewrite_block_stmts(body, env, &mut scopes)?;
             }
-            ItemKind::Struct { fields, .. } | ItemKind::Error { fields, .. } => {
+            ItemKind::Interface { methods, .. } => {
+                for m in methods.iter_mut() {
+                    for p in m.params.iter_mut() {
+                        rewrite_type_expr(&mut p.ty, env)?;
+                    }
+                    if let Some(rt) = &mut m.return_type {
+                        rewrite_type_expr(rt, env)?;
+                    }
+                }
+            }
+            ItemKind::Impl {
+                type_bounds,
+                interface_name,
+                target_type,
+                methods,
+                ..
+            } => {
+                for (_, bounds) in type_bounds.iter_mut() {
+                    for b in bounds.iter_mut() {
+                        if let Some(mapped) = env.sym_map.get(b.as_str()) {
+                            *b = mapped.clone();
+                        }
+                    }
+                }
+                if let Some(iname) = interface_name
+                    && let Some(mapped) = env.sym_map.get(iname.as_str())
+                {
+                    *iname = mapped.clone();
+                }
+                rewrite_type_expr(target_type, env)?;
+                rewrite_items(methods, env)?;
+            }
+            ItemKind::Struct { type_bounds, fields, .. } => {
+                for (_, bounds) in type_bounds.iter_mut() {
+                    for b in bounds.iter_mut() {
+                        if let Some(mapped) = env.sym_map.get(b.as_str()) {
+                            *b = mapped.clone();
+                        }
+                    }
+                }
+                for f in fields {
+                    rewrite_type_expr(&mut f.ty, env)?;
+                    if let Some(def) = &mut f.default {
+                        let mut scopes = Vec::new();
+                        rewrite_expr(def, env, &mut scopes)?;
+                    }
+                    for ann in &mut f.annotations {
+                        let mut empty_scopes = Vec::new();
+                        for a in &mut ann.args {
+                            rewrite_expr(a, env, &mut empty_scopes)?;
+                        }
+                        if matches!(
+                            ann.target.as_str(),
+                            "json" | "env" | "flag" | "opt" | "arg" | "rest" | "cmd" | "group"
+                        ) || ann.target.starts_with("db.")
+                            || ann.target.starts_with("cli.")
+                            || ann.target.starts_with("router.")
+                            || ann.target.starts_with("schedule.")
+                            || ann.target.starts_with("app.")
+                        {
+                            continue;
+                        }
+                        if let Some((ns, member)) = ann.target.split_once('.') {
+                            if let Some(exports) = env.ns_map.get(ns) {
+                                let resolved = exports.get(member).ok_or_else(|| {
+                                    format!(
+                                        "Module alias '{}' has no exported member '{}'",
+                                        ns, member
+                                    )
+                                })?;
+                                ann.target = resolved.clone();
+                            } else if let Some(scoped) = env.nat_ns_rename.get(ns) {
+                                ann.target = format!("{}.{}", scoped, member);
+                            }
+                        } else if let Some(mapped) = env.sym_map.get(&ann.target) {
+                            ann.target = mapped.clone();
+                        }
+                    }
+                }
+            }
+            ItemKind::Error { fields, .. } => {
                 for f in fields {
                     rewrite_type_expr(&mut f.ty, env)?;
                     if let Some(def) = &mut f.default {
@@ -447,7 +556,30 @@ fn rewrite_items(items: &mut [Item], env: &RewriteEnv) -> Result<(), String> {
                 let mut down_scopes = vec![HashSet::from(["db".to_string()])];
                 rewrite_block_stmts(down, env, &mut down_scopes)?;
             }
-            ItemKind::Test { body, .. } => {
+            ItemKind::Test {
+                for_binding,
+                body,
+                ..
+            } => {
+                let mut scopes = Vec::new();
+                if let Some((pat, iter_expr)) = for_binding {
+                    rewrite_expr(iter_expr, env, &mut scopes)?;
+                    let mut loop_scope = HashSet::new();
+                    bind_pat_names(pat, &mut loop_scope);
+                    scopes.push(loop_scope);
+                }
+                rewrite_block_stmts(body, env, &mut scopes)?;
+            }
+            ItemKind::BeforeEach { body } | ItemKind::AfterEach { body } => {
+                let mut scopes = Vec::new();
+                rewrite_block_stmts(body, env, &mut scopes)?;
+            }
+            ItemKind::Fixture {
+                return_type,
+                body,
+                ..
+            } => {
+                rewrite_type_expr(return_type, env)?;
                 let mut scopes = Vec::new();
                 rewrite_block_stmts(body, env, &mut scopes)?;
             }
@@ -726,7 +858,7 @@ fn rewrite_block_stmts(
                     top.insert(name.clone());
                 }
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op: _, value } => {
                 rewrite_expr(target, env, scopes)?;
                 rewrite_expr(value, env, scopes)?;
             }

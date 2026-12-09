@@ -567,33 +567,63 @@ impl Vm {
                     arg_base_o,
                     ret_reg,
                 } => {
-                    self.push_frame(CallFrame {
-                        func_id,
-                        return_ip: ip as u32,
-                        s_base: s_base as u32,
-                        o_base: o_base as u32,
-                        ret_reg,
-                        prev_closure_slot: CallFrame::pack_closure_slot(cur_closure_slot),
-                    })?;
-                    func_id = callee_id as u32;
-                    // SAFETY: `callee_id` is bounds-checked against `module.functions` by `Module::validate`.
-                    func = unsafe { module.functions.get_unchecked(func_id as usize) };
-                    ops_ptr = func.ops.as_ptr();
-                    ip = 0;
-                    s_base += arg_base_s as usize;
-                    o_base += arg_base_o as usize;
-                    cur_closure_slot = usize::MAX;
-                    let s_needed = s_base + func.num_scalars as usize;
-                    let o_needed = o_base + func.num_objs as usize;
-                    if s_needed <= s_cap && o_needed <= o_cap {
-                        // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
-                        unsafe {
-                            s_ptr = s_ptr.add(arg_base_s as usize);
-                            o_ptr = o_ptr.add(arg_base_o as usize);
-                        }
-                    } else {
-                        self.ensure_capacity(s_needed, o_needed);
+                    let mut dispatched_hook = false;
+                    if self.exec_hooks != 0
+                        && let Some((nf, nsb, nob, ncs)) = self.exec_call_direct_hooks(
+                            module,
+                            func_id,
+                            func.num_scalars,
+                            func.num_objs,
+                            ip,
+                            s_base,
+                            o_base,
+                            cur_closure_slot,
+                            callee_id,
+                            arg_base_s,
+                            arg_base_o,
+                            ret_reg,
+                        )?
+                    {
+                        func_id = nf;
+                        // SAFETY: `exec_call_direct_hooks` validates `nf < module.functions.len()`.
+                        func = unsafe { module.functions.get_unchecked(func_id as usize) };
+                        ops_ptr = func.ops.as_ptr();
+                        ip = 0;
+                        s_base = nsb;
+                        o_base = nob;
+                        cur_closure_slot = ncs;
                         sync_frame_ptrs!();
+                        dispatched_hook = true;
+                    }
+                    if !dispatched_hook {
+                        self.push_frame(CallFrame {
+                            func_id,
+                            return_ip: ip as u32,
+                            s_base: s_base as u32,
+                            o_base: o_base as u32,
+                            ret_reg,
+                            prev_closure_slot: CallFrame::pack_closure_slot(cur_closure_slot),
+                        })?;
+                        func_id = callee_id as u32;
+                        // SAFETY: `callee_id` is bounds-checked against `module.functions` by `Module::validate`.
+                        func = unsafe { module.functions.get_unchecked(func_id as usize) };
+                        ops_ptr = func.ops.as_ptr();
+                        ip = 0;
+                        s_base += arg_base_s as usize;
+                        o_base += arg_base_o as usize;
+                        cur_closure_slot = usize::MAX;
+                        let s_needed = s_base + func.num_scalars as usize;
+                        let o_needed = o_base + func.num_objs as usize;
+                        if s_needed <= s_cap && o_needed <= o_cap {
+                            // SAFETY: Capacity already covers `[s_base..s_needed]` and `[o_base..o_needed]`.
+                            unsafe {
+                                s_ptr = s_ptr.add(arg_base_s as usize);
+                                o_ptr = o_ptr.add(arg_base_o as usize);
+                            }
+                        } else {
+                            self.ensure_capacity(s_needed, o_needed);
+                            sync_frame_ptrs!();
+                        }
                     }
                 }
                 Op::CallCallable {
@@ -631,7 +661,7 @@ impl Vm {
                     sync_frame_ptrs!();
                 }
                 Op::LoadUpvalueScalar { dst, idx } => {
-                    let val = match self.objs.get(cur_closure_slot) {
+                    let val = match self.resolve_closure_obj(cur_closure_slot) {
                         Some(Obj::Closure(c)) => c.get_scalar(idx as usize),
                         _ => return Err(err_msg("Missing active closure for scalar upvalue")),
                     };
@@ -639,7 +669,7 @@ impl Vm {
                     s_set!(dst, val);
                 }
                 Op::LoadUpvalueObj { dst, idx } => {
-                    let val = match self.objs.get(cur_closure_slot) {
+                    let val = match self.resolve_closure_obj(cur_closure_slot) {
                         Some(Obj::Closure(c)) => c.get_obj(idx as usize).clone(),
                         _ => return Err(err_msg("Missing active closure for obj upvalue")),
                     };

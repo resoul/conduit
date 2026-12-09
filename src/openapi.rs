@@ -458,7 +458,7 @@ fn visit_stmt_for_responses(
             visit_expr_for_responses(value, checked, out)
         }
         StmtKind::VarDecl { init: None, .. } | StmtKind::Break | StmtKind::Continue => {}
-        StmtKind::Assign { target, value } => {
+        StmtKind::Assign { target, op: _, value } => {
             visit_expr_for_responses(target, checked, out);
             visit_expr_for_responses(value, checked, out);
         }

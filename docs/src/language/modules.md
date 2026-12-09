@@ -84,6 +84,28 @@ import * as users from "./users"
 
 Items imported via namespace alias are accessed with qualified syntax (`users.User`, `users.find_user(42)`).
 
+### Package Manifests & Dependencies (`conduit.toml` / `conduit.lock`)
+
+Projects managed with `conduit.toml` can also import declared path or git dependencies by package name or subpath:
+
+```toml
+[package]
+name = "myapp"
+version = "0.1.0"
+entry = "src/main.cdt"
+
+[dependencies]
+utils = { path = "../utils" }
+netlib = { git = "https://example.com/netlib.git", tag = "v1.0.0" }
+```
+
+```conduit
+import { slugify } from "utils"
+import { hmac } from "utils/crypto"
+```
+
+When `conduit.lock` is present, Conduit verifies each dependency's SHA-256 tree checksum at compile/run time and halts with a lockfile mismatch error until `conduit update` refreshes it.
+
 ### Standard Library Imports
 
 Standard libraries are imported from the `cdt.*` namespace:

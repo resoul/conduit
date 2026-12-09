@@ -88,7 +88,10 @@ export default defineConfig({
       },
       {
         text: 'Internals',
-        items: [{ text: 'Architecture & Pipeline', link: '/internals/architecture' }],
+        items: [
+          { text: 'Security & Trust Boundaries', link: '/security' },
+          { text: 'Architecture & Pipeline', link: '/internals/architecture' },
+        ],
       },
     ],
     search: { provider: 'local' },

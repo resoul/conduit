@@ -1,6 +1,9 @@
 use crate::frontend::lexer::Span;
 use crate::frontend::types::Type;
 
+pub type TypeBound = (String, Vec<String>);
+pub type TypeBounds = Vec<TypeBound>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeExpr {
     Named(String),
@@ -16,6 +19,32 @@ pub enum TypeExpr {
         params: Vec<TypeExpr>,
         return_type: Box<TypeExpr>,
     },
+}
+
+impl std::fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeExpr::Named(n) => write!(f, "{}", n),
+            TypeExpr::Generic { name, type_args } => {
+                let args: Vec<String> = type_args.iter().map(ToString::to_string).collect();
+                write!(f, "{}<{}>", name, args.join(", "))
+            }
+            TypeExpr::List(inner) => write!(f, "[{}]", inner),
+            TypeExpr::Optional(inner) => write!(f, "{}?", inner),
+            TypeExpr::Union(alts) => {
+                let parts: Vec<String> = alts.iter().map(ToString::to_string).collect();
+                write!(f, "{}", parts.join(" | "))
+            }
+            TypeExpr::Tuple(elems) => {
+                let parts: Vec<String> = elems.iter().map(ToString::to_string).collect();
+                write!(f, "({})", parts.join(", "))
+            }
+            TypeExpr::Func { params, return_type } => {
+                let parts: Vec<String> = params.iter().map(ToString::to_string).collect();
+                write!(f, "fn({}) -> {}", parts.join(", "), return_type)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +215,7 @@ pub enum StmtKind {
     },
     Assign {
         target: Expr,
+        op: Option<BinaryOp>,
         value: Expr,
     },
     Return(Option<Expr>),
@@ -286,10 +316,20 @@ pub struct EnumVariantDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceMethodSig {
+    pub name: String,
+    pub has_self: bool,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ItemKind {
     Func {
         name: String,
         type_params: Vec<String>,
+        type_bounds: Vec<(String, Vec<String>)>,
         params: Vec<Param>,
         return_type: Option<TypeExpr>,
         body: Block,
@@ -298,7 +338,19 @@ pub enum ItemKind {
     Struct {
         name: String,
         type_params: Vec<String>,
+        type_bounds: Vec<(String, Vec<String>)>,
         fields: Vec<FieldDef>,
+    },
+    Interface {
+        name: String,
+        methods: Vec<InterfaceMethodSig>,
+    },
+    Impl {
+        type_params: Vec<String>,
+        type_bounds: Vec<(String, Vec<String>)>,
+        interface_name: Option<String>,
+        target_type: TypeExpr,
+        methods: Vec<Item>,
     },
     TypeAlias {
         name: String,
@@ -333,6 +385,19 @@ pub enum ItemKind {
     },
     Test {
         name: String,
+        fixtures: Vec<String>,
+        for_binding: Option<(Pattern, Expr)>,
+        body: Block,
+    },
+    BeforeEach {
+        body: Block,
+    },
+    AfterEach {
+        body: Block,
+    },
+    Fixture {
+        name: String,
+        return_type: TypeExpr,
         body: Block,
     },
     Query(Box<QuerySpec>),

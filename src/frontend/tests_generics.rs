@@ -746,12 +746,12 @@ func run_strings() -> String {
     assert!(check_source("func f() { var s = \"a\"\n s -= \"a\" }").is_err());
 
     let idx_err = check_source("func f() { xs := [1, 2]\n xs[0] += 1 }")
-        .expect_err("index compound assign must fail");
-    assert!(idx_err.contains("Index assignment"), "got: {idx_err}");
+        .expect_err("index compound assign on immutable must fail");
+    assert!(idx_err.contains("immutable"), "got: {idx_err}");
 
     let fld_err = check_source("struct P { x: Int }\n func f() { p := P(1)\n p.x += 1 }")
-        .expect_err("field compound assign must fail");
-    assert!(fld_err.contains("Field assignment"), "got: {fld_err}");
+        .expect_err("field compound assign on immutable must fail");
+    assert!(fld_err.contains("immutable"), "got: {fld_err}");
 }
 
 #[test]
@@ -1157,4 +1157,225 @@ func run_bundle(n: Int, c: Color) -> String {
     assert!(check_source("func f(n: Int) -> Int { switch n { case 5..5: return 1\n case _: return 0 } }").is_err());
     assert!(check_source("func f(n: Int) -> Int { switch n { case \"x\": return 1\n case _: return 0 } }").is_err());
     assert!(check_source("func f(x: Int | String) -> Int { return switch x { case Int(a), String(b): 1 } }").is_err());
+}
+
+#[test]
+fn methods_interfaces_bounds_and_cross_module_bundle() {
+    let src = r#"
+interface Printable {
+    func format(self) -> String
+}
+
+interface Hashable {
+    func code(self) -> Int
+}
+
+interface Combinable {
+    func combine(self, other: Self) -> Self
+}
+
+struct Point {
+    x: Int
+    y: Int
+}
+
+impl Point {
+    func origin() -> Point {
+        return Self(x: 0, y: 0)
+    }
+
+    func translated(self, dx: Int, dy: Int) -> Self {
+        return Point(x: self.x + dx, y: self.y + dy)
+    }
+}
+
+impl Printable for Point {
+    func format(self) -> String {
+        return "({self.x},{self.y})"
+    }
+}
+
+impl Hashable for Point {
+    func code(self) -> Int {
+        return self.x * 31 + self.y
+    }
+}
+
+impl Combinable for Point {
+    func combine(self, other: Self) -> Self {
+        return Point(x: self.x + other.x, y: self.y + other.y)
+    }
+}
+
+enum Color {
+    Red
+    Blue
+}
+
+impl Printable for Color {
+    func format(self) -> String {
+        return switch self {
+            case Color.Red: "red"
+            case Color.Blue: "blue"
+        }
+    }
+}
+
+enum Shape {
+    Unit
+    Circle(r: Int)
+}
+
+impl Shape {
+    func unit() -> Shape {
+        return Shape.Unit
+    }
+    func area_approx(self) -> Int {
+        return switch self {
+            case Shape.Unit: 1
+            case Shape.Circle(r): r * r * 3
+        }
+    }
+}
+
+impl Printable for Int {
+    func format(self) -> String {
+        return "{self}"
+    }
+}
+
+struct Box<T> {
+    val: T
+}
+
+impl<T> Box<T> {
+    func make(val: T) -> Box<T> {
+        return Self(val: val)
+    }
+    func unbox(self) -> T {
+        return self.val
+    }
+    func map<U>(self, f: (T) -> U) -> Box<U> {
+        return Box(val: f(self.val))
+    }
+}
+
+impl<T: Printable> Printable for Box<T> {
+    func format(self) -> String {
+        inner := self.val.format()
+        return "Box({inner})"
+    }
+}
+
+struct Labelled<T: Printable + Hashable> {
+    item: T
+    tag: String
+}
+
+func show_and_hash<T: Printable + Hashable>(x: T) -> String {
+    s := x.format()
+    h := x.code()
+    return "{s}#{h}"
+}
+
+export func main() -> String {
+    p0 := Point.origin()
+    p1 := p0.translated(2, 3)
+    p2 := p1.combine(Point(x: 1, y: 4))
+    lbl := Labelled(item: p2, tag: "pt")
+    sh := show_and_hash(lbl.item)
+    b1 := Box.make(7)
+    b2 := b1.map<Point>((n: Int) => Point(x: n, y: 1))
+    bf := b2.format()
+    bf_int := b1.format()
+    c := Color.Red.format()
+    s1 := Shape.unit().area_approx()
+    s2 := Shape.Circle(2).area_approx()
+    return "{sh}|{bf}|{bf_int}|{c}|{s1}:{s2}"
+}
+"#;
+    let m = compile_source(src).expect("methods & interfaces program should compile");
+    let fid = m.func_id("main").unwrap();
+    let mut vm = Vm::new();
+    let out = vm.call_obj(&m, fid, &[], &[]).unwrap();
+    assert_eq!(out, Obj::str("(3,7)#100|Box((7,1))|Box(7)|red|1:12"));
+
+    // .cdtb bundle roundtrip
+    let bytes = crate::ir::bundle::encode_bundle(&m, fid, 0).expect("bundle encode");
+    let (loaded, loaded_fid, _) =
+        crate::ir::bundle::decode_bundle(&bytes).expect("bundle decode");
+    let mut vm2 = Vm::new();
+    assert_eq!(
+        vm2.call_obj(&loaded, loaded_fid, &[], &[]).unwrap(),
+        Obj::str("(3,7)#100|Box((7,1))|Box(7)|red|1:12")
+    );
+
+    // Cross-module export interface & struct + impl
+    let mut modules = HashMap::new();
+    modules.insert(
+        "./shapes",
+        r#"
+export interface Measurable {
+    func measure(self) -> Int
+}
+export struct Rect { w: Int, h: Int }
+impl Rect {
+    func square(s: Int) -> Rect {
+        return Rect(w: s, h: s)
+    }
+}
+impl Measurable for Rect {
+    func measure(self) -> Int {
+        return self.w * self.h
+    }
+}
+"#,
+    );
+    let cross_main = r#"
+import { Measurable, Rect } from "./shapes"
+func doubled<T: Measurable>(x: T) -> Int {
+    return x.measure() * 2
+}
+export func main() -> Int {
+    r := Rect.square(5)
+    return doubled(r)
+}
+"#;
+    let cm = compile_with_modules(cross_main, &modules)
+        .expect("cross-module interface + impl should compile");
+    let mut cvm = Vm::new();
+    assert_eq!(
+        cvm.call_scalar(&cm, cm.func_id("main").unwrap(), &[], &[])
+            .unwrap(),
+        50
+    );
+
+    // Negative rejections
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nstruct S { x: Int }\nimpl I for S {}"
+    ).is_err());
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nstruct S { x: Int }\nimpl I for S { func f(self) -> String { return \"\" } }"
+    ).is_err());
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nstruct S { x: Int }\nimpl I for S { func f() -> Int { return 1 } }"
+    ).is_err());
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nstruct S { x: Int }\nimpl I for S { func f(self) -> Int { return 1 } func extra(self) -> Int { return 2 } }"
+    ).is_err());
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nfunc g<T: I>(x: T) -> Int { return x.f() }\nstruct S { x: Int }\nfunc main() -> Int { return g(S(x: 1)) }"
+    ).is_err());
+    assert!(check_source(
+        "interface I { func f(self) -> Int }\nstruct Box<T: I> { v: T }\nfunc main() -> Void { b := Box(v: 1) }"
+    ).is_err());
+    assert!(check_source(
+        "struct S { x: Int }\nimpl S { func origin() -> S { return S(x: 0) } }\nfunc main() -> Void { s := S(x: 1)\n x := s.origin() }"
+    ).is_err());
+    assert!(check_source(
+        "struct S { x: Int }\nimpl S { func val(self) -> Int { return self.x } }\nfunc main() -> Int { return S.val() }"
+    ).is_err());
+    assert!(check_source(
+        "func g<T: MissingIface>(x: T) -> T { return x }"
+    ).is_err());
 }

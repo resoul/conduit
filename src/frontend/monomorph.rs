@@ -14,15 +14,131 @@ use crate::native::StructSchema;
 pub struct GenericStructTemplate {
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<(String, Vec<String>)>,
     pub fields: Vec<FieldDef>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GenericFuncTemplate {
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<Type>,
     pub return_type: Type,
     pub item: Item,
+}
+
+pub(crate) fn type_key_for_concrete(
+    checked: &CheckedProgram,
+    ty: &Type,
+) -> (String, Option<(String, Vec<Type>)>) {
+    match ty {
+        Type::Int => ("Int".to_string(), None),
+        Type::Float => ("Float".to_string(), None),
+        Type::Bool => ("Bool".to_string(), None),
+        Type::String => ("String".to_string(), None),
+        Type::Bytes => ("Bytes".to_string(), None),
+        Type::Void => ("Void".to_string(), None),
+        Type::Enum(n) | Type::DataEnum(n) => (n.clone(), None),
+        Type::Custom(tid) => {
+            if let Some((base, args)) = checked.mono_struct_args.get(&tid.name) {
+                let arg_keys: Vec<String> = args
+                    .iter()
+                    .map(|a| type_key_for_concrete(checked, a).0)
+                    .collect();
+                (
+                    format!("{}<{}>", base, arg_keys.join(", ")),
+                    Some((base.clone(), args.clone())),
+                )
+            } else {
+                (tid.name.clone(), None)
+            }
+        }
+        Type::Generic { type_id, type_args } => {
+            let arg_keys: Vec<String> = type_args
+                .iter()
+                .map(|a| type_key_for_concrete(checked, a).0)
+                .collect();
+            (
+                format!("{}<{}>", type_id.name, arg_keys.join(", ")),
+                Some((type_id.name.clone(), type_args.clone())),
+            )
+        }
+        Type::List(elem) => (
+            format!("[{}]", type_key_for_concrete(checked, elem).0),
+            None,
+        ),
+        Type::Map(k, v) => (
+            format!(
+                "{{{}: {}}}",
+                type_key_for_concrete(checked, k).0,
+                type_key_for_concrete(checked, v).0
+            ),
+            None,
+        ),
+        _ => (ty.to_string(), None),
+    }
+}
+
+pub(crate) fn type_implements_interface(
+    checked: &CheckedProgram,
+    ty: &Type,
+    iface: &str,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let (exact_key, base_opt) = type_key_for_concrete(checked, ty);
+    if checked
+        .interface_impls
+        .contains_key(&(iface.to_string(), exact_key))
+    {
+        return true;
+    }
+    if let Some((base, args)) = base_opt
+        && let Some((impl_tps, impl_tbs)) = checked.interface_impls.get(&(iface.to_string(), base))
+    {
+        return check_type_bounds_at_depth(checked, impl_tps, impl_tbs, &args, depth + 1).is_ok();
+    }
+    false
+}
+
+pub(crate) fn check_type_bounds(
+    checked: &CheckedProgram,
+    type_params: &[String],
+    type_bounds: &[(String, Vec<String>)],
+    concrete_args: &[Type],
+) -> Result<(), String> {
+    check_type_bounds_at_depth(checked, type_params, type_bounds, concrete_args, 0)
+}
+
+fn check_type_bounds_at_depth(
+    checked: &CheckedProgram,
+    type_params: &[String],
+    type_bounds: &[(String, Vec<String>)],
+    concrete_args: &[Type],
+    depth: usize,
+) -> Result<(), String> {
+    if type_bounds.is_empty() {
+        return Ok(());
+    }
+    for (tp, bounds) in type_bounds {
+        let Some(idx) = type_params.iter().position(|p| p == tp) else {
+            return Err(format!("Unknown bounded type parameter '{}'", tp));
+        };
+        let Some(concrete_ty) = concrete_args.get(idx) else {
+            continue;
+        };
+        for iface in bounds {
+            if !type_implements_interface(checked, concrete_ty, iface, depth) {
+                return Err(format!(
+                    "Type '{}' does not satisfy interface bound '{}' for type parameter '{}'",
+                    concrete_ty, iface, tp
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_monomorphized_struct(
@@ -47,6 +163,7 @@ pub(crate) fn ensure_monomorphized_struct(
             type_args.len()
         ));
     }
+    check_type_bounds(checked, &tmpl.type_params, &tmpl.type_bounds, type_args)?;
 
     let sid = checked.structs.len();
     checked.struct_by_name.insert(mono_name.clone(), sid);
@@ -142,6 +259,7 @@ pub(crate) fn ensure_monomorphized_struct(
         kind: ItemKind::Struct {
             name: mono_name.clone(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             fields: subst_fields,
         },
         span: crate::frontend::lexer::Span::new(0, 0),
@@ -163,6 +281,7 @@ pub(crate) fn ensure_monomorphized_func(
         .get(base_name)
         .cloned()
         .ok_or_else(|| format!("Unknown generic function '{}'", base_name))?;
+    check_type_bounds(checked, &tmpl.type_params, &tmpl.type_bounds, type_args)?;
     let mut subst_types = HashMap::new();
     let mut subst_tes = HashMap::new();
     for (tp, ty) in tmpl.type_params.iter().zip(type_args.iter()) {
@@ -180,6 +299,7 @@ pub(crate) fn ensure_monomorphized_func(
     if let ItemKind::Func {
         name,
         type_params,
+        type_bounds,
         params,
         return_type,
         body,
@@ -188,6 +308,7 @@ pub(crate) fn ensure_monomorphized_func(
     {
         *name = mono_name.clone();
         type_params.clear();
+        type_bounds.clear();
         for p in params {
             subst_type_expr(&mut p.ty, &subst_tes);
         }
@@ -322,6 +443,20 @@ pub(crate) fn check_generic_func_call(
     args: &mut [Expr],
     named_args: &[NamedArg],
 ) -> Result<Type, String> {
+    check_generic_func_call_with_prebound(tc, callee, fn_name, &[], type_args, args, named_args, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_generic_func_call_with_prebound(
+    tc: &mut Checker<'_>,
+    callee: &mut Expr,
+    fn_name: &str,
+    prebound: &[Type],
+    type_args: &mut Vec<TypeExpr>,
+    args: &mut [Expr],
+    named_args: &[NamedArg],
+    skip_first_arg_check: bool,
+) -> Result<Type, String> {
     if !named_args.is_empty() {
         return Err("Named arguments are only supported on type constructors".to_string());
     }
@@ -339,16 +474,20 @@ pub(crate) fn check_generic_func_call(
         ));
     }
     let mut inferred: HashMap<String, Type> = HashMap::new();
+    for (tp, ty) in tmpl.type_params.iter().zip(prebound.iter()) {
+        inferred.insert(tp.clone(), ty.clone());
+    }
     if !type_args.is_empty() {
-        if type_args.len() != tmpl.type_params.len() {
+        let expected_explicit = tmpl.type_params.len().saturating_sub(prebound.len());
+        if type_args.len() != expected_explicit {
             return Err(format!(
                 "Generic function '{}' expects {} type argument(s), got {}",
                 fn_name,
-                tmpl.type_params.len(),
+                expected_explicit,
                 type_args.len()
             ));
         }
-        for (tp, ta) in tmpl.type_params.iter().zip(type_args.iter()) {
+        for (tp, ta) in tmpl.type_params[prebound.len()..].iter().zip(type_args.iter()) {
             inferred.insert(tp.clone(), tc.checked.resolve_type_mut(ta)?);
         }
     }
@@ -358,13 +497,15 @@ pub(crate) fn check_generic_func_call(
     };
     let mut deferred = Vec::new();
     for (i, (arg, ppat)) in args.iter_mut().zip(tmpl.params.iter()).enumerate() {
-        if is_unannotated_closure(arg) {
-            deferred.push(i);
-            continue;
+        if !(skip_first_arg_check && i == 0) {
+            if is_unannotated_closure(arg) {
+                deferred.push(i);
+                continue;
+            }
+            let exp = substitute_type_partial(ppat, &inferred, tc.checked);
+            let exp_opt = if exp == Type::Any { None } else { Some(&exp) };
+            tc.check_expr(arg, exp_opt)?;
         }
-        let exp = substitute_type_partial(ppat, &inferred, tc.checked);
-        let exp_opt = if exp == Type::Any { None } else { Some(&exp) };
-        tc.check_expr(arg, exp_opt)?;
         unify_type(
             ppat,
             &arg.ty,

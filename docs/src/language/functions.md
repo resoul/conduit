@@ -98,6 +98,23 @@ empty_val := first_or_default<Int>([], 42)
 
 Generic functions compose naturally with closures to build reusable collection combinators such as `find<T>`, `any<T>`, `all<T>`, and `fold<T, Acc>`, and can be `export`ed across module boundaries. Conflicting inferred types for the same type parameter (such as `same(1, "two")` for `func same<T>(a: T, b: T)`) are rejected at compile time.
 
+### Interface Bounds (`<T: A + B>`)
+
+Type parameters on generic `func`, `struct`, and `impl` declarations can constrain `T` to one or more `interface`s using `+`:
+
+```conduit
+interface Printable { func format(self) -> String }
+interface Hashable { func code(self) -> Int }
+
+func describe_key<T: Printable + Hashable>(item: T) -> String {
+    s := item.format()
+    h := item.code()
+    return "{s}#{h}"
+}
+```
+
+Unsatisfied bounds are rejected during compilation.
+
 ---
 
 ## Runnable Example

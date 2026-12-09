@@ -127,6 +127,7 @@ pub(crate) fn check_and_desugar_queries(
             current_return: full_ret,
             loop_depth: 0,
             in_defer: false,
+            in_test: false,
             errors: Vec::new(),
             source_file: source_file.clone(),
         };
@@ -184,6 +185,7 @@ pub(crate) fn check_and_desugar_queries(
         item.kind = ItemKind::Func {
             name: std::mem::take(name),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             params: std::mem::take(params),
             return_type: return_type.take(),
             body,
