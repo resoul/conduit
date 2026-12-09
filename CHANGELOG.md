@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 * **`http.rs` UTF-8 Range Header Panic**: Fixed `parse_single_byte_range` (`src/native/http.rs`) to inspect `trimmed.as_bytes()[..6]` before slicing `&trimmed[6..]`, preventing panics on multibyte UTF-8 inputs discovered by `http_parse` fuzzing.
 * **Wire Reader Overflow (`mysql.rs` / `pg.rs`)**: Switched offset bounds checks in `PktReader::take` / `PktReader::lenenc_bytes` (`src/native/mysql.rs`) and `Reader::take` (`src/native/pg.rs`) to `checked_add`, preventing integer overflow panics on truncated `0xfe` length-encoded integers discovered by `db_redis_wire` fuzzing.
+* **Query String Slice Underflow (`url.rs`)**: Guarded empty slices in `sub_range` and `decode_query_str` (`src/native/url.rs`) so bare query keys without `=` (such as `"\n"` / `?flag`) do not subtract unrelated static `""` pointers, fixing the crash discovered by `jwt_url_csv` fuzzing.
 
 ### Tests & Documentation
 

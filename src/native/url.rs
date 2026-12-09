@@ -19,6 +19,9 @@ pub fn make_url_error(kind: &str, message: impl Into<String>) -> Obj {
 
 #[inline]
 fn sub_range(full: &str, part: &str) -> std::ops::Range<usize> {
+    if part.is_empty() {
+        return 0..0;
+    }
     let start = (part.as_ptr() as usize) - (full.as_ptr() as usize);
     start..(start + part.len())
 }
@@ -200,6 +203,9 @@ pub fn decode_query_str(q_arc: &Arc<VmString>) -> Obj {
         return Obj::Map(Arc::new(map));
     }
     let slice_vm = |part: &str| -> Result<VmString, Obj> {
+        if part.is_empty() {
+            return Ok(VmString::from(""));
+        }
         let bytes = part.as_bytes();
         if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
             Ok(VmString::slice_arc(q_arc, sub_range(full, part)))
@@ -226,4 +232,71 @@ pub fn decode_query_str(q_arc: &Arc<VmString>) -> Obj {
         map.set(MapKey::Str(Arc::new(k)), MapVal::Obj(Obj::Str(Arc::new(v))));
     }
     Obj::Map(Arc::new(map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::csv::{parse_csv_objs, parse_csv_records_objs};
+    use crate::native::jwt::{b64url_decode, jwt_verify, validate_jwt_json_object};
+    use crate::native::{JsonDecodePlan, JsonType};
+
+    #[test]
+    fn fuzz_jwt_url_csv_never_panics() {
+        let plan = JsonDecodePlan::compile(
+            &JsonType::Map(Box::new(JsonType::Optional(Box::new(JsonType::String)))),
+            &[],
+        );
+
+        let exercise = |raw: &str| {
+            let _ = b64url_decode(raw);
+            let _ = validate_jwt_json_object(raw);
+            let _ = jwt_verify(
+                "HS256",
+                raw,
+                "super_secret_hmac_key_for_fuzzing_32",
+                0,
+                false,
+                None,
+                None,
+                &plan,
+            );
+
+            let vm_s = Arc::new(VmString::from(raw));
+            let _ = url_parse(&vm_s);
+            let _ = percent_decode(raw, true);
+            let _ = decode_query_str(&vm_s);
+            let _ = parse_csv_objs(&vm_s, ",");
+            let _ = parse_csv_records_objs(&vm_s);
+        };
+
+        // Exact crash input from libFuzzer (`\n` -> bare query key without `=`).
+        exercise(std::str::from_utf8(&[10]).unwrap());
+        for s in [
+            "",
+            "?flag&k=v&empty=",
+            "a=1&b&c=2%203+4",
+            "https://user:pass@[::1]:8080/a/b?flag&x=1#frag",
+            "https://[::1]/",
+            "https://example.com:80",
+            "a,b\n1,2\n\"q\",",
+            "%zz%2",
+        ] {
+            exercise(s);
+        }
+
+        let mut x = 0x517c_c1b7_2722_0a95u64;
+        let pool = b"abcdefghijklmnopqrstuvwxyz0123456789?&=+%#/:[]@.,\"'\r\n ";
+        for len in 0..512usize {
+            let n = len % 40;
+            let mut s = String::with_capacity(n);
+            for _ in 0..n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push(pool[(x as usize) % pool.len()] as char);
+            }
+            exercise(&s);
+        }
+    }
 }
