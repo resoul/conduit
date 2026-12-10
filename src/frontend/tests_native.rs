@@ -5739,3 +5739,133 @@ fn cdt_ws_typed_json_validation_and_bundle_e2e() {
         }
     "#).is_err());
 }
+
+#[test]
+fn cdt_mail_templates_bundle_spawn_and_loopback_e2e() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_data = Arc::new(Mutex::new(String::new()));
+    let captured_srv = Arc::clone(&captured_data);
+
+    let srv = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer.write_all(b"220 loopback ESMTP\r\n").unwrap();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.starts_with("EHLO ") {
+                writer.write_all(b"250-loopback\r\n250 SIZE 1048576\r\n").unwrap();
+            } else if trimmed.starts_with("MAIL FROM:") || trimmed.starts_with("RCPT TO:") {
+                writer.write_all(b"250 OK\r\n").unwrap();
+            } else if trimmed == "DATA" {
+                writer.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").unwrap();
+                let mut body = String::new();
+                loop {
+                    let mut bline = String::new();
+                    if reader.read_line(&mut bline).unwrap() == 0 {
+                        break;
+                    }
+                    if bline == ".\r\n" {
+                        break;
+                    }
+                    body.push_str(&bline);
+                }
+                *captured_srv.lock().unwrap() = body;
+                writer.write_all(b"250 Queued\r\n").unwrap();
+            } else if trimmed == "QUIT" {
+                writer.write_all(b"221 Bye\r\n").unwrap();
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    let src = r#"
+        import * as mail from "cdt.mail"
+        import * as chan from "cdt.chan"
+
+        export func render_check() -> String | mail.MailError {
+            vals := Map.from([("user", "<a>"), ("unused", "x")])
+            h := mail.render_html("<p>{{user}} \\{{lit}}</p>", vals)?
+            t := mail.render_text("Hi {{user}}", vals)?
+            return h + "|" + t
+        }
+
+        export func send_in_spawn(url: String) -> String {
+            ch := chan.open<String>(1)
+            default_from := mail.Address(email: "noreply@example.com")
+            spawn {
+                c := mail.connect(url, default_from)
+                switch c {
+                    case mail.MailError(e):
+                        _sent := ch.send(e.kind + ":" + e.stage)
+                    case mail.Client(client):
+                        defer client.close()
+                        att := mail.Attachment(
+                            filename: "note.txt",
+                            content_type: "text/plain",
+                            data: Bytes("hello-att"),
+                        )
+                        msg := mail.Message(
+                            to: [mail.Address(email: "alice@example.org", name: "Alice")],
+                            subject: "Bundle Spawn",
+                            text: "Hi from spawn",
+                            html: nil,
+                            attachments: [att],
+                        )
+                        switch client.send(msg) {
+                            case mail.MailError(e):
+                                _sent := ch.send(e.kind + ":" + e.stage)
+                            case _:
+                                _sent := ch.send("ok:" + msg.subject)
+                        }
+                }
+            }
+            return ch.recv() ?? "closed"
+        }
+    "#;
+
+    let module = compile_source(src).expect("compile cdt.mail e2e");
+    let render_fid = module.func_id("render_check").unwrap();
+    let bundled = crate::ir::bundle::encode_bundle(&module, render_fid, crate::ir::bundle::RET_OBJ)
+        .expect("encode cdt.mail bundle");
+    let (decoded, dfid, _) =
+        crate::ir::bundle::decode_bundle(&bundled).expect("decode cdt.mail bundle");
+    decoded.validate().unwrap();
+
+    let mut vm = Vm::new();
+    let r = vm.call_obj(&decoded, dfid, &[], &[]).unwrap();
+    assert_eq!(r, Obj::str("<p>&lt;a&gt; {{lit}}</p>|Hi <a>"));
+
+    let send_fid = decoded.func_id("send_in_spawn").unwrap();
+    let url = format!("smtp://127.0.0.1:{}?starttls=none", addr.port());
+    let res = vm.call_obj(&decoded, send_fid, &[], &[Obj::str(url)]).unwrap();
+    assert_eq!(res, Obj::str("ok:Bundle Spawn"));
+
+    srv.join().unwrap();
+    let wire = captured_data.lock().unwrap();
+    assert!(wire.contains("Subject: Bundle Spawn\r\n"));
+    assert!(wire.contains("Content-Disposition: attachment;"));
+    assert!(wire.contains("MIME-Version: 1.0\r\n"));
+
+    // Negative compile checks
+    assert!(compile_source(r#"
+        import * as mail from "cdt.mail"
+        export func bad() -> mail.Address {
+            return mail.Address(name: "Only optional")
+        }
+    "#).is_err());
+
+    assert!(compile_source(r#"
+        import * as mail from "cdt.mail"
+        export func bad() -> String | mail.MailError {
+            return mail.render_html("hi", Map.from([("a", 1)]))
+        }
+    "#).is_err());
+}

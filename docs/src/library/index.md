@@ -43,5 +43,6 @@ All standard libraries reside in the reserved `cdt.*` namespace.
 | [cdt.topic](topic.md) | `cdt.topic` | Typed in-process Pub/Sub hub (`Topic<T>`, `topic.open<T>`, `publish`, `subscribe`, direct WS `join`/`leave`) bridging WebSockets, SSE, HTTP workers, and channels with slow-consumer eviction. |
 | [cdt.cache](cache.md) | `cdt.cache` | Process-wide thread-safe TTL + LRU cache (`open`, `get_or_set`, `incr`) with atomic snapshots (`save`/`load`) and durable WAL (`open_file`/`compact`). |
 | [cdt.redis](redis.md) | `cdt.redis` | Zero-dependency RESP2 TCP client (`connect`, KV, JSON, Hash, List, Set, raw `cmd`) and Lua-verified distributed locks (`lock`, `unlock`, `extend`, `with_lock`). |
+| [cdt.mail](mail.md) | `cdt.mail` | Zero-dependency SMTP client with implicit TLS or required STARTTLS, AUTH after TLS, MIME alternatives and attachments, and escaped text/HTML templates. |
 | [cdt.app](app.md) | `cdt.app` | Unified service lifecycle coordinator (`app Name { config, http, schedule, shutdown, on start, on stop }`, `app.run<T>`, `app.start<T>`). |
 

@@ -1058,4 +1058,172 @@ impl Checker<'_> {
             other => Err(format!("Topic has no method '.{}()'", other)),
         }
     }
+
+    // ── cdt.mail ────────────────────────────────────────────────────────────
+
+    fn check_mail_record_ctor(
+        &mut self,
+        name: &str,
+        fields: &[(&str, Type)],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+        ret_ty: Type,
+    ) -> Result<Type, String> {
+        if named_args.is_empty() {
+            return check_fields_ctor(self, name, fields, args, named_args, ret_ty);
+        }
+        if !args.is_empty() {
+            return Err(format!(
+                "'{}' cannot mix positional and named arguments",
+                name
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(named_args.len());
+        for na in named_args.iter_mut() {
+            if seen.contains(&na.name.as_str()) {
+                return Err(format!("Duplicate field '{}' in '{}'", na.name, name));
+            }
+            seen.push(na.name.as_str());
+            let (_, fty) = fields
+                .iter()
+                .find(|(fnm, _)| *fnm == na.name)
+                .ok_or_else(|| format!("Type '{}' has no field '{}'", name, na.name))?;
+            self.check_expr(&mut na.value, Some(fty))?;
+            if !na.value.ty.is_assignable_to(fty) {
+                return Err(format!(
+                    "Field '{}' expected {}, got {}",
+                    na.name, fty, na.value.ty
+                ));
+            }
+        }
+        for (fname, fty) in fields {
+            if !seen.contains(fname) && !matches!(fty, Type::Optional(_)) {
+                return Err(format!("Missing required field '{}' in '{}'", fname, name));
+            }
+        }
+        Ok(ret_ty)
+    }
+
+    pub(crate) fn check_mail_call(
+        &mut self,
+        sym: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+        named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        if !type_args.is_empty() {
+            return Err(format!("mail.{}() does not accept type arguments", sym));
+        }
+        let mail_err = Type::Custom(TypeId::native("cdt.mail", "MailError"));
+        let address = Type::Custom(TypeId::native("cdt.mail", "Address"));
+        let attachment = Type::Custom(TypeId::native("cdt.mail", "Attachment"));
+        match sym {
+            "connect" => {
+                if !named_args.is_empty() || !(1..=2).contains(&args.len()) {
+                    return Err("mail.connect(url, default_from?) expects 1 or 2 arguments".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &Type::String, "mail.connect url")?;
+                if args.len() == 2 {
+                    self.expect_arg_ty(
+                        &mut args[1],
+                        &Type::Optional(Box::new(address.clone())),
+                        "mail.connect default_from",
+                    )?;
+                }
+                Ok(Type::union(vec![
+                    Type::Custom(TypeId::native("cdt.mail", "Client")),
+                    mail_err,
+                ]))
+            }
+            "render_html" | "render_text" => {
+                if !named_args.is_empty() || args.len() != 2 {
+                    return Err(format!("mail.{}(template, values) expects 2 arguments", sym));
+                }
+                self.expect_arg_ty(&mut args[0], &Type::String, "mail template")?;
+                self.expect_arg_ty(
+                    &mut args[1],
+                    &Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                    "mail template values",
+                )?;
+                Ok(Type::union(vec![Type::String, mail_err]))
+            }
+            "Address" => self.check_mail_record_ctor(
+                "Address",
+                &[
+                    ("email", Type::String),
+                    ("name", Type::Optional(Box::new(Type::String))),
+                ],
+                args,
+                named_args,
+                address,
+            ),
+            "Attachment" => self.check_mail_record_ctor(
+                "Attachment",
+                &[
+                    ("filename", Type::String),
+                    ("content_type", Type::String),
+                    ("data", Type::Bytes),
+                    ("content_id", Type::Optional(Box::new(Type::String))),
+                ],
+                args,
+                named_args,
+                attachment,
+            ),
+            "Message" => self.check_mail_record_ctor(
+                "Message",
+                &[
+                    ("from", Type::Optional(Box::new(address.clone()))),
+                    ("to", Type::List(Box::new(address.clone()))),
+                    ("cc", Type::Optional(Box::new(Type::List(Box::new(address.clone()))))),
+                    ("bcc", Type::Optional(Box::new(Type::List(Box::new(address.clone()))))),
+                    ("reply_to", Type::Optional(Box::new(Type::List(Box::new(address.clone()))))),
+                    ("subject", Type::String),
+                    ("text", Type::Optional(Box::new(Type::String))),
+                    ("html", Type::Optional(Box::new(Type::String))),
+                    ("attachments", Type::Optional(Box::new(Type::List(Box::new(attachment))))),
+                ],
+                args,
+                named_args,
+                Type::Custom(TypeId::native("cdt.mail", "Message")),
+            ),
+            "MailError" => Err("MailError values are returned by mail operations".to_string()),
+            other => Err(format!("Unknown cdt.mail symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_mail_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        if !type_args.is_empty() {
+            return Err(format!("{}.{}() does not accept type arguments", type_name, method));
+        }
+        if type_name != "Client" {
+            return Err(format!("Type 'mail.{}' has no methods", type_name));
+        }
+        let mail_err = Type::Custom(TypeId::native("cdt.mail", "MailError"));
+        match method {
+            "send" => {
+                if args.len() != 1 {
+                    return Err("Client.send(message) expects 1 argument".to_string());
+                }
+                self.expect_arg_ty(
+                    &mut args[0],
+                    &Type::Custom(TypeId::native("cdt.mail", "Message")),
+                    "Client.send message",
+                )?;
+                Ok(Type::union(vec![Type::Void, mail_err]))
+            }
+            "close" => {
+                if !args.is_empty() {
+                    return Err("Client.close() takes 0 arguments".to_string());
+                }
+                Ok(Type::Void)
+            }
+            other => Err(format!("Client has no method '.{}()'", other)),
+        }
+    }
 }

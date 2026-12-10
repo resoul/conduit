@@ -134,6 +134,11 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.redis", "RedisError") => Ok(SCHEMA_REDIS_ERROR),
                 ("cdt.redis", "Client") => Ok(SCHEMA_REDIS_CLIENT),
                 ("cdt.redis", "Lock") => Ok(SCHEMA_REDIS_LOCK),
+                ("cdt.mail", "MailError") => Ok(crate::vm::value::SCHEMA_MAIL_ERROR),
+                ("cdt.mail", "Client") => Ok(crate::vm::value::SCHEMA_MAIL_CLIENT),
+                ("cdt.mail", "Address") => Ok(crate::vm::value::SCHEMA_MAIL_ADDRESS),
+                ("cdt.mail", "Message") => Ok(crate::vm::value::SCHEMA_MAIL_MESSAGE),
+                ("cdt.mail", "Attachment") => Ok(crate::vm::value::SCHEMA_MAIL_ATTACHMENT),
                 ("cdt.regex", "Regex") => Ok(SCHEMA_REGEX),
                 ("cdt.regex", "Match") => Ok(SCHEMA_REGEX_MATCH),
                 ("cdt.regex", "RegexError") => Ok(SCHEMA_REGEX_ERROR),
@@ -2416,6 +2421,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.redis"
         {
             return self.lower_redis_method(&tid.name, target, method, type_args, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.mail"
+        {
+            return self.lower_mail_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.chan"

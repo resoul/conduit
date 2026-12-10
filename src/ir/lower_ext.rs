@@ -7,14 +7,16 @@ use crate::native::cache::*;
 use crate::native::chan::*;
 use crate::native::jwt::{JWT_DECODE_UNVERIFIED, JWT_SIGN, JWT_VERIFY};
 use crate::native::lock::*;
+use crate::native::mail::*;
 use crate::native::redis::*;
 use crate::native::topic::*;
 use crate::vm::opcode::{
-    EXT_CACHE_OP, EXT_CHAN_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_REDIS_OP, EXT_TOPIC_OP, Op,
+    EXT_CACHE_OP, EXT_CHAN_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_MAIL_OP, EXT_REDIS_OP, EXT_TOPIC_OP, Op,
 };
 use crate::vm::value::{
     SCHEMA_CACHE_ERROR, SCHEMA_CACHE_HANDLE, SCHEMA_JWT_ERROR, SCHEMA_LOCK_ERROR,
     SCHEMA_LOCK_GUARD, SCHEMA_REDIS_CLIENT, SCHEMA_REDIS_ERROR, SCHEMA_TOPIC_ERROR,
+    SCHEMA_MAIL_ADDRESS, SCHEMA_MAIL_ATTACHMENT, SCHEMA_MAIL_MESSAGE,
 };
 
 #[inline]
@@ -1135,6 +1137,147 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(dst)
             }
             _ => Err(format!("Unsupported topic.Topic method '.{}()'", method)),
+        }
+    }
+
+    // ── cdt.mail ────────────────────────────────────────────────────────────
+
+    fn lower_mail_record_ctor(
+        &mut self,
+        schema_id: u32,
+        fields: &[&str],
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        if named_args.is_empty() {
+            return self.lower_native_record(schema_id, fields, args, named_args);
+        }
+        let mut o_regs = Vec::with_capacity(fields.len());
+        for fname in fields {
+            if let Some(na) = named_args.iter().find(|n| n.name == *fname) {
+                o_regs.push(self.lower_obj(&na.value)?);
+            } else {
+                o_regs.push(self.load_empty_reg()?);
+            }
+        }
+        let desc_idx = self.mc.intern_record_desc(crate::ir::RecordDesc {
+            schema_id,
+            scalar_regs: Box::new([]),
+            obj_regs: o_regs.into_boxed_slice(),
+        })?;
+        let dst_obj = self.alloc_temp_o();
+        self.ops.push(Op::NewRecord { dst_obj, desc_idx });
+        Ok(dst_obj)
+    }
+
+    pub(crate) fn lower_mail_call(
+        &mut self,
+        sym: &str,
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        match sym {
+            "Address" => self.lower_mail_record_ctor(
+                SCHEMA_MAIL_ADDRESS,
+                &["email", "name"],
+                args,
+                named_args,
+            ),
+            "Attachment" => self.lower_mail_record_ctor(
+                SCHEMA_MAIL_ATTACHMENT,
+                &["filename", "content_type", "data", "content_id"],
+                args,
+                named_args,
+            ),
+            "Message" => self.lower_mail_record_ctor(
+                SCHEMA_MAIL_MESSAGE,
+                &[
+                    "from",
+                    "to",
+                    "cc",
+                    "bcc",
+                    "reply_to",
+                    "subject",
+                    "text",
+                    "html",
+                    "attachments",
+                ],
+                args,
+                named_args,
+            ),
+            "connect" => {
+                let url_o = self.lower_obj(&args[0])?;
+                let default_from_o = if let Some(from) = args.get(1) {
+                    self.lower_obj(from)?
+                } else {
+                    self.load_empty_reg()?
+                };
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_MAIL_OP,
+                    aux: MAIL_CONNECT,
+                    a: dst,
+                    b: url_o,
+                    c: default_from_o,
+                });
+                Ok(dst)
+            }
+            "render_html" | "render_text" => {
+                let template_o = self.lower_obj(&args[0])?;
+                let values_o = self.lower_obj(&args[1])?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_MAIL_OP,
+                    aux: if sym == "render_html" {
+                        MAIL_RENDER_HTML
+                    } else {
+                        MAIL_RENDER_TEXT
+                    },
+                    a: dst,
+                    b: template_o,
+                    c: values_o,
+                });
+                Ok(dst)
+            }
+            other => Err(format!("Unsupported cdt.mail symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn lower_mail_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        if type_name != "Client" {
+            return Err(format!("Unsupported mail method '{}.{}()'", type_name, method));
+        }
+        let client_o = self.lower_obj(target)?;
+        match method {
+            "send" => {
+                let message_o = self.lower_obj(&args[0])?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_MAIL_OP,
+                    aux: MAIL_SEND,
+                    a: dst,
+                    b: client_o,
+                    c: message_o,
+                });
+                Ok(dst)
+            }
+            "close" => {
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_MAIL_OP,
+                    aux: MAIL_CLOSE,
+                    a: 0,
+                    b: client_o,
+                    c: 0,
+                });
+                Ok(0)
+            }
+            _ => Err(format!("Unsupported mail.Client method '.{}()'", method)),
         }
     }
 }

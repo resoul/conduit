@@ -5,6 +5,7 @@ import * as cron from "cdt.cron"
 import * as env from "cdt.env"
 import * as fs from "cdt.fs"
 import * as http from "cdt.http"
+import * as mail from "cdt.mail"
 import * as path from "cdt.path"
 import * as time from "cdt.time"
 import * as topic from "cdt.topic"
@@ -323,4 +324,19 @@ test "test-only stub, mock_calls, and unstub" {
     unstub(shipping_fee)
     assert_eq(total_with_shipping(1000), 1500)
     assert_eq(mock_calls(shipping_fee), 0)
+}
+
+test "mail templates and optional constructors" {
+    html := mail.render_html("<p>Hello {{user}} \\{{raw}}</p>", ["user": "<b>Alice</b>"])
+    switch html {
+        case String(s): assert_eq(s, "<p>Hello &lt;b&gt;Alice&lt;/b&gt; {{raw}}</p>")
+        case mail.MailError(e): fail(e.message)
+    }
+    msg := mail.Message(
+        to: [mail.Address(email: "alice@example.com")],
+        subject: "Welcome",
+        text: "Hi Alice",
+    )
+    assert_eq(msg.subject, "Welcome")
+    assert_eq(msg.to.len(), 1)
 }

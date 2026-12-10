@@ -26,6 +26,7 @@ const libraryItems = [
   { text: 'cdt.topic', link: '/library/topic' },
   { text: 'cdt.cache', link: '/library/cache' },
   { text: 'cdt.redis', link: '/library/redis' },
+  { text: 'cdt.mail', link: '/library/mail' },
   { text: 'cdt.app', link: '/library/app' },
 ]
 

@@ -9,6 +9,7 @@ pub(crate) mod exec_fs;
 pub(crate) mod exec_http;
 pub(crate) mod exec_jwt;
 pub(crate) mod exec_lock;
+pub(crate) mod exec_mail;
 pub(crate) mod exec_map;
 pub(crate) mod exec_metrics;
 pub(crate) mod exec_redis;

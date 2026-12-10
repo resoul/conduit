@@ -45,6 +45,7 @@
 - [cdt.topic](library/topic.md)
 - [cdt.cache](library/cache.md)
 - [cdt.redis](library/redis.md)
+- [cdt.mail](library/mail.md)
 - [cdt.app](library/app.md)
 
 # Practical Guides

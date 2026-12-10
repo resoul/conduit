@@ -1283,6 +1283,7 @@ mod tests {
             import * as db from "cdt.db"
             import * as redis from "cdt.redis"
             import * as lock from "cdt.lock"
+            import * as mail from "cdt.mail"
             import * as cache from "cdt.cache"
 
             export struct EnvCfg {{
@@ -1351,6 +1352,22 @@ mod tests {
                 _cf := cache.open_file("c", "{allowed}/cache.snap")
                 return 0
             }}
+            export func mail_connect_denied() -> String {{
+                switch mail.connect("smtp://127.0.0.1:2525?starttls=none") {{
+                    case mail.MailError(e): return e.kind + ":" + e.stage
+                    case mail.Client(c):
+                        c.close()
+                        return "ok"
+                }}
+            }}
+            export func mail_ca_read_denied() -> String {{
+                switch mail.connect("smtps://127.0.0.1:465?ca_file={denied_file}") {{
+                    case mail.MailError(e): return e.kind + ":" + e.stage
+                    case mail.Client(c):
+                        c.close()
+                        return "ok"
+                }}
+            }}
             "#,
             allowed_file = allowed_file.to_string_lossy().replace('\\', "/"),
             denied_file = denied_file.to_string_lossy().replace('\\', "/"),
@@ -1399,6 +1416,18 @@ mod tests {
         let fid_run = module.func_id("proc_run_denied").unwrap();
         let err = sandbox_vm.call(&module, fid_run, &[], &[]).unwrap_err();
         assert!(err.message.contains("--allow-run"));
+
+        let mail_net_denied = sandbox_vm
+            .call(&module, module.func_id("mail_connect_denied").unwrap(), &[], &[])
+            .unwrap();
+        assert_eq!(mail_net_denied, ExecResult::Obj(Obj::str("permission_denied:connect")));
+
+        let net_only_perms = build_from_flags(&["--allow-net=127.0.0.1:465"]).unwrap();
+        let mut net_only_vm = Vm::with_permissions(net_only_perms);
+        let mail_ca_denied = net_only_vm
+            .call(&module, module.func_id("mail_ca_read_denied").unwrap(), &[], &[])
+            .unwrap();
+        assert_eq!(mail_ca_denied, ExecResult::Obj(Obj::str("permission_denied:connect")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

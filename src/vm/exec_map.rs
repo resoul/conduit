@@ -53,7 +53,7 @@ use crate::vm::opcode::{
     EXT_LIST_SORT, EXT_LOCK_OP, EXT_LOG_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES, EXT_MAP_FROM,
     EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET, EXT_MAP_VALUES,
     EXT_MATH_OP, EXT_METRICS_OP, EXT_PATH_OP, EXT_PIPELINE_REDUCE, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_PROCESS_OP,
-    EXT_REDIS_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
+    EXT_REDIS_OP, EXT_MAIL_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
     EXT_STR_TO_INT, EXT_TIME_OP, EXT_TOPIC_OP, EXT_URL_OP, EXT_WS_OP, EXT_APP_OP, EXT_ENV_LOAD_DOTENV,
 };
 use crate::vm::value::{
@@ -396,6 +396,9 @@ impl Vm {
             }
             EXT_REDIS_OP => {
                 self.exec_redis_op(module, s_base, o_base, s_top, o_top, aux, a, b, c)?;
+            }
+            EXT_MAIL_OP => {
+                self.exec_mail_op(o_base, aux, a, b, c)?;
             }
             EXT_CHAN_OP => {
                 self.exec_chan_op(s_base, o_base, aux, a, b, c)?;

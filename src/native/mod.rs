@@ -20,6 +20,8 @@ pub mod json_encode;
 pub(crate) mod json_lexer;
 pub mod jwt;
 pub mod lock;
+pub mod mail;
+pub mod mail_template;
 pub mod log;
 pub mod math;
 pub mod metrics;

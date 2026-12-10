@@ -16,7 +16,7 @@ use crate::vm::opcode::{
     EXT_FS_BINARY, EXT_FS_UNARY, EXT_INT_MATH, EXT_JWT_OP, EXT_LIST_FIRST, EXT_LIST_IS_EMPTY,
     EXT_LIST_LAST, EXT_LIST_SORT, EXT_LOCK_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES,
     EXT_MAP_FROM, EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET,
-    EXT_MAP_VALUES, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_REDIS_OP, EXT_STR_IS_EMPTY,
+    EXT_MAP_VALUES, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_REDIS_OP, EXT_MAIL_OP, EXT_STR_IS_EMPTY,
     EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, Op,
 };
 use crate::vm::value::Obj;
@@ -1429,6 +1429,15 @@ impl Module {
                                     check_o(c, &ctx)?;
                                 }
                                 _ => return Err(format!("Invalid redis aux {}", aux)),
+                            },
+                            EXT_MAIL_OP => match aux {
+                                0 | 1 | 3 | 4 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                2 => check_o(b, &ctx)?,
+                                _ => return Err(format!("Invalid mail aux {}", aux)),
                             },
                             crate::vm::opcode::EXT_SPAWN => {
                                 check_o(a, &ctx)?;

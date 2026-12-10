@@ -238,6 +238,7 @@ pub const EXT_WS_OP: u8 = 56;
 pub const EXT_TOPIC_OP: u8 = 57;
 pub const EXT_COW_SET: u8 = 58;
 pub const EXT_TEST_MOCK: u8 = 59;
+pub const EXT_MAIL_OP: u8 = 60;
 
 /// Returns the canonical mnemonic for an instruction variant (for opcode-pair profiling).
 pub fn op_name(op: &Op) -> &'static str {

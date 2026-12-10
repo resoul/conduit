@@ -20,9 +20,13 @@ on:
       - "src/native/pg.rs"
       - "src/native/mysql.rs"
       - "src/native/redis.rs"
+      - "src/native/mail.rs"
+      - "src/native/mail_template.rs"
       - "src/frontend/**"
       - "src/ir/mod.rs"
       - "src/ir/bundle.rs"
+      - "src/ir/lower*.rs"
+      - "src/lsp_docs.rs"
       - "src/vm/**"
       - "fuzz/**"
       - "tools/wycheproof/**"
@@ -45,9 +49,13 @@ on:
       - "src/native/pg.rs"
       - "src/native/mysql.rs"
       - "src/native/redis.rs"
+      - "src/native/mail.rs"
+      - "src/native/mail_template.rs"
       - "src/frontend/**"
       - "src/ir/mod.rs"
       - "src/ir/bundle.rs"
+      - "src/ir/lower*.rs"
+      - "src/lsp_docs.rs"
       - "src/vm/**"
       - "fuzz/**"
       - "tools/wycheproof/**"
@@ -116,7 +124,7 @@ jobs:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '15' }}
         run: |
           set -euo pipefail
-          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode bundle_exec json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler; do
+          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode bundle_exec json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler mail_wire; do
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
           done

@@ -7,6 +7,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-10
+
+### Added
+
+* **Zero-dependency SMTP Mail (`cdt.mail`)**:
+  * Added built-in SMTP client (`mail.connect`, `Client.send`, `Client.close`) supporting implicit TLS (`smtps://`) and mandatory `STARTTLS` (`smtp://`) with `VerifyFull` / `VerifyCa` TLS verification, `ca_file` + `sslpin`, and loopback-only `starttls=none` (`src/native/mail.rs`, `src/vm/exec_mail.rs`).
+  * Implemented TLS-only `AUTH PLAIN` / `AUTH LOGIN` with volatile zeroization (`Zeroize` / `Zeroizing`), `command_with_limit` (`12_288`-byte limit for `AUTH`), cached `EHLO` capabilities per session, `RSET` recovery after rejections, broken-connection marking (`kind: "closed"`), and STARTTLS plaintext-injection rejection.
+  * Added typed `Address`, `Message`, `Attachment`, and `MailError` (`SCHEMA_MAIL_*`, `EXT_MAIL_OP = 60`), ergonomic optional named fields in `check_mail_record_ctor` / `lower_mail_record_ctor` (`src/frontend/check_ext.rs`, `src/ir/lower_ext.rs`), RFC 5322 `Date` / `Message-ID` / `MIME-Version`, hidden `bcc`, `multipart/alternative` + `multipart/related` + `multipart/mixed`, folded `Content-Disposition`, RFC 2047 / 2231 encodings, SIMD-backed Base64 (`crypto::encode_base64`), CRLF dot-stuffing, and `mail.render_html` / `mail.render_text` (`src/native/mail_template.rs`).
+  * Enforced both `--allow-net` and `--allow-read` (for `ca_file`) permissions via `mail_connect_policy` prior to DNS/TCP activity, plus `fuzz/fuzz_targets/mail_wire.rs` in `fuzz/Cargo.toml` and `.github/workflows/security.yml`.
+
+### Tests & Documentation
+
+* Added unit & generic mock-TLS session tests in `src/native/mail.rs`, sandbox net/`ca_file` permission tests in `src/vm/permissions.rs`, loopback + OpenSSL `smtps://` integration suite in `tests/mail_smtp.rs`, bundle/`spawn` E2E test in `src/frontend/tests_native.rs`, and `cdt.mail` coverage in `examples/testing/service_test.cdt`.
+* Added `docs/src/library/mail.md`, LSP hover/completion (`mail.Client`, `cdt.mail`), and updated `README.md`, `docs/src/security.md`, `docs/src/SUMMARY.md`, `docs/src/library/index.md`, `docs/.vitepress/config.ts`, `docs/src/introduction.md`, and `docs/src/internals/architecture.md`, bumping version to `0.4.8`.
+
 ## [0.4.7] - 2026-12-09
 
 ### Added

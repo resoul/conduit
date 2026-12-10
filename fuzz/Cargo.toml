@@ -96,3 +96,10 @@ path = "fuzz_targets/frontend_compiler.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mail_wire"
+path = "fuzz_targets/mail_wire.rs"
+test = false
+doc = false
+bench = false

@@ -168,6 +168,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         types: &["Client", "Lock", "RedisError"],
     },
     NativeModuleSpec {
+        name: "cdt.mail",
+        fns: &["connect", "render_html", "render_text"],
+        types: &["Client", "Address", "Message", "Attachment", "MailError"],
+    },
+    NativeModuleSpec {
         name: "cdt.chan",
         fns: &["open"],
         types: &["Chan"],
@@ -473,6 +478,7 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
             "cdt.lock" => name == "LockError",
             "cdt.cache" => name == "CacheError",
             "cdt.redis" => name == "RedisError",
+            "cdt.mail" => name == "MailError",
             "cdt.app" => name == "AppError",
             "cdt.regex" => name == "RegexError",
             "cdt.metrics" => name == "MetricsError",
@@ -652,6 +658,25 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
         ("cdt.redis", "RedisError", "message") => Ok((Type::String, 1)),
         ("cdt.redis", "Lock", "key") => Ok((Type::String, 0)),
         ("cdt.redis", "Lock", "token") => Ok((Type::String, 1)),
+        ("cdt.mail", "MailError", "kind") => Ok((Type::String, 0)),
+        ("cdt.mail", "MailError", "message") => Ok((Type::String, 1)),
+        ("cdt.mail", "MailError", "stage") => Ok((Type::String, 2)),
+        ("cdt.mail", "MailError", "smtp_code") => Ok((Type::Int, 0)),
+        ("cdt.mail", "Address", "email") => Ok((Type::String, 0)),
+        ("cdt.mail", "Address", "name") => Ok((Type::Optional(Box::new(Type::String)), 1)),
+        ("cdt.mail", "Attachment", "filename") => Ok((Type::String, 0)),
+        ("cdt.mail", "Attachment", "content_type") => Ok((Type::String, 1)),
+        ("cdt.mail", "Attachment", "data") => Ok((Type::Bytes, 2)),
+        ("cdt.mail", "Attachment", "content_id") => Ok((Type::Optional(Box::new(Type::String)), 3)),
+        ("cdt.mail", "Message", "from") => Ok((Type::Optional(Box::new(Type::Custom(TypeId::native("cdt.mail", "Address")))), 0)),
+        ("cdt.mail", "Message", "to") => Ok((Type::List(Box::new(Type::Custom(TypeId::native("cdt.mail", "Address")))), 1)),
+        ("cdt.mail", "Message", "cc") => Ok((Type::Optional(Box::new(Type::List(Box::new(Type::Custom(TypeId::native("cdt.mail", "Address")))))), 2)),
+        ("cdt.mail", "Message", "bcc") => Ok((Type::Optional(Box::new(Type::List(Box::new(Type::Custom(TypeId::native("cdt.mail", "Address")))))), 3)),
+        ("cdt.mail", "Message", "reply_to") => Ok((Type::Optional(Box::new(Type::List(Box::new(Type::Custom(TypeId::native("cdt.mail", "Address")))))), 4)),
+        ("cdt.mail", "Message", "subject") => Ok((Type::String, 5)),
+        ("cdt.mail", "Message", "text") => Ok((Type::Optional(Box::new(Type::String)), 6)),
+        ("cdt.mail", "Message", "html") => Ok((Type::Optional(Box::new(Type::String)), 7)),
+        ("cdt.mail", "Message", "attachments") => Ok((Type::Optional(Box::new(Type::List(Box::new(Type::Custom(TypeId::native("cdt.mail", "Attachment")))))), 8)),
         ("cdt.regex", "Match", "text") => Ok((Type::String, 0)),
         ("cdt.regex", "Match", "start") => Ok((Type::Int, 0)),
         ("cdt.regex", "Match", "end") => Ok((Type::Int, 1)),
@@ -1140,6 +1165,9 @@ impl<'a> Checker<'a> {
             }
             (ModuleId::Native(ref m), _, _) if m == "cdt.redis" => {
                 self.check_redis_method(&tid.name, method, type_args, args)
+            }
+            (ModuleId::Native(ref m), _, _) if m == "cdt.mail" => {
+                self.check_mail_method(&tid.name, method, type_args, args)
             }
             (ModuleId::Native(ref m), _, _) if m == "cdt.regex" => {
                 if !type_args.is_empty() {

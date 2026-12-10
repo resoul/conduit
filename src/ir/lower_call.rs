@@ -288,6 +288,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.lock" => self.lower_lock_call(sym, args, named_args),
             "cdt.cache" => self.lower_cache_call(sym, args, named_args),
             "cdt.redis" => self.lower_redis_call(sym, args, named_args),
+            "cdt.mail" => self.lower_mail_call(sym, args, named_args),
             "cdt.chan" => self.lower_chan_call(sym, args),
             "cdt.app" => self.lower_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.lower_metrics_call(sym, args, named_args),
@@ -549,7 +550,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
             }
             (Type::Custom(tid), _)
-                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.fs" || m == "cdt.http" || m == "cdt.db" || m == "cdt.cron" || m == "cdt.app" || m == "cdt.lock" || m == "cdt.redis" || m == "cdt.metrics" || m == "cdt.ws") =>
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.fs" || m == "cdt.http" || m == "cdt.db" || m == "cdt.cron" || m == "cdt.app" || m == "cdt.lock" || m == "cdt.redis" || m == "cdt.mail" || m == "cdt.metrics" || m == "cdt.ws") =>
             {
                 self.lower_native_method_obj(tid, target, method, &[], args)?;
                 Ok(())

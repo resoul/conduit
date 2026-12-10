@@ -299,6 +299,11 @@ pub const SCHEMA_WS_MESSAGE: u32 = 0xFFFF_0066;
 pub const SCHEMA_WS_CONN: u32 = 0xFFFF_0067;
 pub const SCHEMA_TOPIC_HANDLE: u32 = 0xFFFF_0068;
 pub const SCHEMA_TOPIC_ERROR: u32 = 0xFFFF_0069;
+pub const SCHEMA_MAIL_ERROR: u32 = 0xFFFF_006A;
+pub const SCHEMA_MAIL_CLIENT: u32 = 0xFFFF_006B;
+pub const SCHEMA_MAIL_ADDRESS: u32 = 0xFFFF_006C;
+pub const SCHEMA_MAIL_MESSAGE: u32 = 0xFFFF_006D;
+pub const SCHEMA_MAIL_ATTACHMENT: u32 = 0xFFFF_006E;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -331,6 +336,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_METRICS_ERROR
             | SCHEMA_WS_ERROR
             | SCHEMA_TOPIC_ERROR
+            | SCHEMA_MAIL_ERROR
     )
 }
 
@@ -1071,6 +1077,7 @@ impl Obj {
                 | SCHEMA_REDIS_ERROR
                 | SCHEMA_APP_ERROR
                 | SCHEMA_TOPIC_ERROR
+                | SCHEMA_MAIL_ERROR
                     if rec.inline_objs.len() >= 2 =>
                 {
                     rec.inline_objs[1].format_obj()

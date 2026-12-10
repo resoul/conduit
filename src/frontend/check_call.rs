@@ -101,6 +101,7 @@ impl<'a> Checker<'a> {
             "cdt.lock" => self.check_lock_call(sym, type_args, args, named_args),
             "cdt.cache" => self.check_cache_call(sym, type_args, args, named_args),
             "cdt.redis" => self.check_redis_call(sym, type_args, args, named_args),
+            "cdt.mail" => self.check_mail_call(sym, type_args, args, named_args),
             "cdt.chan" => self.check_chan_call(sym, type_args, args, named_args),
             "cdt.app" => self.check_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.check_metrics_call(sym, type_args, args, named_args),
