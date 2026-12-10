@@ -1984,8 +1984,8 @@ mod tests {
     use std::sync::mpsc;
 
     struct DuplexEnd {
-        rx: mpsc::Receiver<u8>,
-        tx: mpsc::Sender<u8>,
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
         buf: VecDeque<u8>,
     }
 
@@ -2013,44 +2013,34 @@ mod tests {
             if out.is_empty() {
                 return Ok(0);
             }
-            if let Some(first) = self.buf.pop_front() {
-                out[0] = first;
-                let mut n = 1;
-                while n < out.len() {
-                    if let Some(b) = self.buf.pop_front() {
-                        out[n] = b;
-                        n += 1;
-                    } else {
-                        break;
-                    }
-                }
-                return Ok(n);
-            }
-            match self.rx.recv() {
-                Ok(b) => {
-                    out[0] = b;
-                    let mut n = 1;
-                    while n < out.len() {
-                        match self.rx.try_recv() {
-                            Ok(next) => {
-                                out[n] = next;
-                                n += 1;
-                            }
-                            Err(_) => break,
+            while self.buf.is_empty() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        if !chunk.is_empty() {
+                            self.buf.extend(chunk);
                         }
                     }
-                    Ok(n)
+                    Err(_) => return Ok(0),
                 }
-                Err(_) => Ok(0),
             }
+            let mut n = 0;
+            while n < out.len() {
+                if let Some(b) = self.buf.pop_front() {
+                    out[n] = b;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            Ok(n)
         }
     }
 
     impl Write for DuplexEnd {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            for &b in data {
+            if !data.is_empty() {
                 self.tx
-                    .send(b)
+                    .send(data.to_vec())
                     .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
             }
             Ok(data.len())
@@ -2243,11 +2233,7 @@ mod tests {
                 None,
                 false,
                 |s| {
-                    let mut byte = [0u8; 1];
-                    if s.rx.try_recv().is_ok_and(|b| {
-                        byte[0] = b;
-                        true
-                    }) {
+                    if !s.buf.is_empty() || s.rx.try_recv().is_ok() {
                         return Err(MailErr::new(
                             "tls",
                             "Unexpected plaintext bytes after STARTTLS response",
