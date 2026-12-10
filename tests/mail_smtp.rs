@@ -408,7 +408,8 @@ fn mail_loopback_rcpt_rset_recovery_and_broken_client_state() {
 fn mail_implicit_tls_openssl_interop_optional() {
     use std::process::{Command, Stdio};
 
-    if Command::new("openssl").arg("version").output().is_err() {
+    // Windows OpenSSL `s_server` without `-www` cannot `select()` on a piped non-console stdin.
+    if cfg!(windows) || Command::new("openssl").arg("version").output().is_err() {
         return;
     }
 
@@ -544,7 +545,7 @@ fn mail_implicit_tls_openssl_interop_optional() {
         format!("&sslpin=sha256:{pin_hex}")
     };
     let url = format!(
-        "smtps://alice:pw@localhost:{port}?ca_file={}&tls_verify=full{pin_q}",
+        "smtps://alice:pw@localhost:{port}?ca_file={}&tls_verify=full&timeout_ms=2000{pin_q}",
         cert_path.to_string_lossy()
     );
     let mut out = Obj::Empty;
