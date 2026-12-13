@@ -116,6 +116,7 @@ fn main() {
         Some("run") => run_exec_cmd(&args[1..]),
         Some("routes") => run_routes_cmd(&args[1..]),
         Some("openapi") => run_openapi_cmd(&args[1..]),
+        Some("proto") => run_proto_cmd(&args[1..]),
         Some("test") => test_runner::run_test_cmd(&args[1..]),
         Some("watch") => watch::run_watch_cmd(&args[1..]),
         Some("fmt") => run_fmt_cmd(&args[1..]),
@@ -134,12 +135,12 @@ fn main() {
         }
         Some("--help" | "-h" | "help") => {
             println!(
-                "Conduit v{}\n\nUsage:\n  conduit init [dir] [--name <pkg>]\n  conduit new <name>\n  conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>\n  conduit update\n  conduit bench [--filter <pat>] [--strict] [--op-pairs]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
+                "Conduit v{}\n\nUsage:\n  conduit init [dir] [--name <pkg>]\n  conduit new <name>\n  conduit add <pkg> <--path <dir> | --git <url> [--rev <r> | --tag <t>]>\n  conduit update\n  conduit bench [--filter <pat>] [--strict] [--op-pairs]\n  conduit build <file.cdt> [-o <output>]\n  conduit check <file.cdt>\n  conduit cron <list|print|run> [perm-flags...] <file.cdt> [job]\n  conduit db <migrate|rollback|status> <file.cdt> [--url <dsn>] [--steps <n>] [--dry-run]\n  conduit disasm <file.cdt>\n  conduit env example <file.cdt> [-o <file>]\n  conduit fmt <file_or_dir> [--check]\n  conduit lint [file_or_dir] [--deny-warnings] [--json] [--ignore <rules>]\n  conduit openapi <file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]\n  conduit proto <file.cdt> [-o <file.proto> | --out-dir <dir>]\n  conduit routes <file.cdt> [--router <name>]\n  conduit run [perm-flags...] <file.cdt|file.cdtb> [-- args...]\n  conduit test [file_or_dir] [perm-flags...] [--filter <pat>] [--fail-fast] [--coverage]\n  conduit watch [perm-flags...] <file.cdt> [args...]\n  conduit lsp\n  conduit --version, -V\n  conduit --help, -h\n\nPermission flags (opt-in sandbox; bare invocations allow all):\n  --sandbox, --deny-all, --no-permissions\n  --allow-all, -A\n  --allow-read[=paths]   --deny-read[=paths]\n  --allow-write[=paths]  --deny-write[=paths]\n  --allow-net[=hosts]    --deny-net[=hosts]\n  --allow-run[=cmds]     --deny-run[=cmds]\n  --allow-env[=vars]     --deny-env[=vars]",
                 env!("CARGO_PKG_VERSION")
             );
         }
         Some(cmd) => {
-            eprintln!("Unknown command '{}'. Usage: conduit <init|new|add|update|bench|build|check|cron|db|disasm|env|fmt|lint|openapi|routes|run|test|watch|lsp> ...", cmd);
+            eprintln!("Unknown command '{}'. Usage: conduit <init|new|add|update|bench|build|check|cron|db|disasm|env|fmt|lint|openapi|proto|routes|run|test|watch|lsp> ...", cmd);
             process::exit(2);
         }
     }
@@ -796,6 +797,128 @@ fn run_routes_cmd(args: &[String]) {
             eprintln!("Routes error: {}", e);
             process::exit(1);
         }
+    }
+}
+
+fn run_proto_cmd(args: &[String]) {
+    let mut file: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                if i < args.len() {
+                    output = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing output path after {}", args[i - 1]);
+                    process::exit(2);
+                }
+            }
+            "--out-dir" | "-d" => {
+                i += 1;
+                if i < args.len() {
+                    out_dir = Some(args[i].clone());
+                } else {
+                    eprintln!("Missing directory path after {}", args[i - 1]);
+                    process::exit(2);
+                }
+            }
+            arg if !arg.starts_with('-') && file.is_none() => {
+                file = Some(arg.to_string());
+            }
+            other => {
+                eprintln!(
+                    "Usage: conduit proto <file.cdt> [-o <file.proto> | --out-dir <dir>] (unexpected '{}')",
+                    other
+                );
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    if output.is_some() && out_dir.is_some() {
+        eprintln!("Cannot specify both -o/--output and --out-dir");
+        process::exit(2);
+    }
+    let Some(file_str) = file else {
+        eprintln!("Usage: conduit proto <file.cdt> [-o <file.proto> | --out-dir <dir>]");
+        process::exit(2);
+    };
+    let path = Path::new(&file_str);
+    let (_, checked) = match frontend::check_file(path) {
+        Ok(res) => res,
+        Err(e) => {
+            print_check_error(path, &e);
+            process::exit(1);
+        }
+    };
+    if checked.grpc_services.is_empty() {
+        eprintln!("No 'service' declarations found in {}", path.display());
+        process::exit(1);
+    }
+    let plans: Vec<conduit::proto::schema::GrpcServicePlan> = checked
+        .grpc_services
+        .iter()
+        .map(|s| conduit::proto::schema::GrpcServicePlan {
+            name: s.name.clone(),
+            package: s.package.clone(),
+            methods: s
+                .methods
+                .iter()
+                .map(|m| conduit::proto::schema::GrpcMethodPlan {
+                    name: m.name.clone(),
+                    full_path: m.full_path.clone(),
+                    func_id: 0,
+                    mode: m.mode,
+                    req_msg_id: m.req_msg_id,
+                    resp_msg_id: m.resp_msg_id,
+                    has_ctx: m.has_ctx,
+                    req_type_name: m.req_type_name.clone(),
+                    resp_type_name: m.resp_type_name.clone(),
+                })
+                .collect(),
+            schema: s.schema.clone(),
+            error_statuses: s.error_statuses.clone(),
+        })
+        .collect();
+    let packages = conduit::proto::render::render_proto_packages(&plans);
+    if let Some(dir_path) = out_dir {
+        let dir = Path::new(&dir_path);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("Failed to create directory '{}': {}", dir.display(), e);
+            process::exit(1);
+        }
+        for (pkg, text) in &packages {
+            let safe_pkg = if pkg.is_empty() { "service" } else { pkg.as_str() };
+            if safe_pkg.contains(['/', '\\']) || safe_pkg.contains("..") {
+                eprintln!("Invalid protobuf package name '{}' for output filename", safe_pkg);
+                process::exit(1);
+            }
+            let target = dir.join(format!("{}.proto", safe_pkg));
+            if let Err(e) = std::fs::write(&target, text) {
+                eprintln!("Failed to write '{}': {}", target.display(), e);
+                process::exit(1);
+            }
+        }
+    } else if let Some(out_path) = output {
+        if packages.len() > 1 {
+            eprintln!(
+                "File '{}' declares {} protobuf packages; use `--out-dir <dir>` to write one .proto file per package.",
+                path.display(),
+                packages.len()
+            );
+            process::exit(2);
+        }
+        let proto_text = &packages[0].1;
+        if let Err(e) = std::fs::write(&out_path, proto_text) {
+            eprintln!("Failed to write '{}': {}", out_path, e);
+            process::exit(1);
+        }
+    } else {
+        let proto_text = conduit::proto::render::render_proto_files(&plans);
+        print!("{}", proto_text);
     }
 }
 

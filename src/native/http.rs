@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::native::chan::{ChannelState, get_channel};
+use crate::native::chan::{ChannelState, extract_chan};
 use crate::native::compress;
 use crate::native::tls::{TlsConfig, TlsVersion, Transport, VerifyMode};
 
@@ -1666,7 +1666,7 @@ pub struct HttpStreamSpec {
 }
 
 pub fn make_stream_response_obj(
-    chan_id: u64,
+    channel: Arc<ChannelState>,
     is_sse: bool,
     keep_alive_ms: u64,
     content_type: &str,
@@ -1682,10 +1682,10 @@ pub fn make_stream_response_obj(
             MapVal::Obj(Obj::str("no-cache")),
         );
     }
-    let mut desc = StructData::new(SCHEMA_HTTP_STREAM_BODY, 3, 0);
-    desc.set_scalar(0, chan_id);
-    desc.set_scalar(1, u64::from(is_sse));
-    desc.set_scalar(2, keep_alive_ms);
+    let mut desc = StructData::new(SCHEMA_HTTP_STREAM_BODY, 2, 1);
+    desc.set_scalar(0, u64::from(is_sse));
+    desc.set_scalar(1, keep_alive_ms);
+    desc.set_obj(0, Obj::Chan(channel));
 
     let mut resp = StructData::new(SCHEMA_HTTP_RESPONSE, 1, 4);
     resp.set_scalar(0, 200);
@@ -1706,13 +1706,12 @@ pub fn extract_response_stream_spec(obj: &Obj) -> Option<HttpStreamSpec> {
     let Obj::Record(desc) = rec.get_obj(3) else {
         return None;
     };
-    if desc.schema_id != SCHEMA_HTTP_STREAM_BODY {
+    if desc.schema_id != SCHEMA_HTTP_STREAM_BODY || desc.obj_len < 1 {
         return None;
     }
-    let chan_id = desc.get_scalar(0);
-    let is_sse = desc.get_scalar(1) != 0;
-    let keep_alive_ms = desc.get_scalar(2);
-    let channel = get_channel(chan_id)?;
+    let is_sse = desc.get_scalar(0) != 0;
+    let keep_alive_ms = desc.get_scalar(1);
+    let channel = extract_chan(desc.get_obj(0))?;
     let kind = if is_sse {
         HttpStreamKind::Sse {
             keep_alive: (keep_alive_ms > 0).then(|| Duration::from_millis(keep_alive_ms)),

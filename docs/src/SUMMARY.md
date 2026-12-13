@@ -36,6 +36,7 @@
 - [cdt.log](library/log.md)
 - [cdt.metrics](library/metrics.md)
 - [cdt.http](library/http.md)
+- [cdt.grpc](library/grpc.md)
 - [cdt.ws](library/ws.md)
 - [cdt.db](library/db.md)
 - [cdt.cron](library/cron.md)

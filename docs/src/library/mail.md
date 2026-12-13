@@ -69,7 +69,7 @@ html := mail.render_html("<p>Hello {{name}}</p>", ["name": "Alice"])?
 text := mail.render_text("Hello {{name}}", ["name": "Alice"])?
 ```
 
-Placeholders use `{{name}}`, where names match `[A-Za-z_][A-Za-z0-9_]*`. Write `\{{` for a literal `{{`. Unknown values, malformed names, and unclosed placeholders return `MailError`. Extra map entries are ignored. HTML rendering escapes `&`, `<`, `>`, double quotes, and apostrophes; text rendering inserts values unchanged. HTML escaping does not validate URL schemes in `href` or `src`, so validate URL values in the application.
+Placeholders use <code v-pre>{{name}}</code>, where names match `[A-Za-z_][A-Za-z0-9_]*`. Write <code v-pre>\{{</code> for a literal <code v-pre>{{</code>. Unknown values, malformed names, and unclosed placeholders return `MailError`. Extra map entries are ignored. HTML rendering escapes `&`, `<`, `>`, double quotes, and apostrophes; text rendering inserts values unchanged. HTML escaping does not validate URL schemes in `href` or `src`, so validate URL values in the application.
 
 ## Errors
 

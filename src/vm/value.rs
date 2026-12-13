@@ -304,6 +304,7 @@ pub const SCHEMA_MAIL_CLIENT: u32 = 0xFFFF_006B;
 pub const SCHEMA_MAIL_ADDRESS: u32 = 0xFFFF_006C;
 pub const SCHEMA_MAIL_MESSAGE: u32 = 0xFFFF_006D;
 pub const SCHEMA_MAIL_ATTACHMENT: u32 = 0xFFFF_006E;
+pub const SCHEMA_GRPC_CONTEXT: u32 = 0xFFFF_006F;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -973,6 +974,8 @@ pub enum Obj {
     Closure(Arc<ClosureData>),
     DbQuery(Arc<crate::native::db_query::DbQueryBuilder>),
     Regex(Arc<crate::native::regex::CompiledRegex>),
+    Chan(Arc<crate::native::chan::ChannelState>),
+    GrpcContext(Arc<crate::vm::exec_grpc::GrpcContextData>),
     Func(u32),
 }
 
@@ -1106,6 +1109,8 @@ impl Obj {
             Obj::Map(_) => "<map>".to_string(),
             Obj::DbQuery(_) => "<query>".to_string(),
             Obj::Regex(_) => "<regex>".to_string(),
+            Obj::Chan(_) => "<chan>".to_string(),
+            Obj::GrpcContext(_) => "<grpc.Context>".to_string(),
             Obj::Closure(_) | Obj::Func(_) => "<func>".to_string(),
         }
     }
@@ -1128,6 +1133,8 @@ impl PartialEq for Obj {
             (Obj::Closure(a), Obj::Closure(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
             (Obj::DbQuery(a), Obj::DbQuery(b)) => Arc::ptr_eq(a, b),
             (Obj::Regex(a), Obj::Regex(b)) => Arc::ptr_eq(a, b),
+            (Obj::Chan(a), Obj::Chan(b)) => Arc::ptr_eq(a, b),
+            (Obj::GrpcContext(a), Obj::GrpcContext(b)) => Arc::ptr_eq(a, b),
             (Obj::Func(a), Obj::Func(b)) => a == b,
             _ => false,
         }

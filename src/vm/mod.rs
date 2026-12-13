@@ -6,6 +6,7 @@ pub(crate) mod exec_cold;
 pub mod exec_cron;
 pub mod exec_db;
 pub(crate) mod exec_fs;
+pub(crate) mod exec_grpc;
 pub(crate) mod exec_http;
 pub(crate) mod exec_jwt;
 pub(crate) mod exec_lock;
@@ -314,6 +315,9 @@ pub(crate) struct VmHostState {
     pub(crate) mock_closures: Vec<Obj>,
     pub(crate) coverage: Option<CoverageCollector>,
     pub(crate) fuel_remaining: Option<u64>,
+    pub(crate) exec_deadline: Option<std::time::Instant>,
+    pub(crate) exec_reset_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) cancel_check_countdown: u16,
     pub(crate) op_pairs: Option<std::collections::HashMap<(&'static str, &'static str), u64>>,
     pub(crate) prev_op_name: Option<&'static str>,
 }
@@ -351,6 +355,9 @@ impl Default for VmHostState {
             mock_closures: Vec::new(),
             coverage: None,
             fuel_remaining: None,
+            exec_deadline: None,
+            exec_reset_flag: None,
+            cancel_check_countdown: 0,
             op_pairs: None,
             prev_op_name: None,
         }
@@ -539,6 +546,43 @@ impl Vm {
         self.exec_hooks &= !8;
         self.host.prev_op_name = None;
         self.host.op_pairs.take()
+    }
+
+    pub(crate) fn set_call_cancellation(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        reset_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.host.exec_deadline = deadline;
+        self.host.exec_reset_flag = reset_flag;
+        self.host.cancel_check_countdown = 1024;
+        self.exec_hooks |= 16;
+    }
+
+    pub(crate) fn clear_call_cancellation(&mut self) {
+        self.exec_hooks &= !16;
+        self.host.exec_deadline = None;
+        self.host.exec_reset_flag = None;
+        self.host.cancel_check_countdown = 0;
+    }
+
+    pub(crate) fn check_call_cancelled(&self) -> Option<&'static str> {
+        if let Some(ref flag) = self.host.exec_reset_flag
+            && flag.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.host.cancel_token.cancel();
+            return Some("RPC call cancelled");
+        }
+        if let Some(dl) = self.host.exec_deadline
+            && std::time::Instant::now() >= dl
+        {
+            self.host.cancel_token.cancel();
+            return Some("RPC deadline exceeded");
+        }
+        if self.host.cancel_token.is_cancelled() {
+            return Some("RPC call cancelled");
+        }
+        None
     }
 
     #[inline]

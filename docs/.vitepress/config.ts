@@ -17,6 +17,7 @@ const libraryItems = [
   { text: 'cdt.math', link: '/library/math' },
   { text: 'cdt.log', link: '/library/log' },
   { text: 'cdt.http', link: '/library/http' },
+  { text: 'cdt.grpc', link: '/library/grpc' },
   { text: 'cdt.ws', link: '/library/ws' },
   { text: 'cdt.db', link: '/library/db' },
   { text: 'cdt.cron', link: '/library/cron' },

@@ -241,6 +241,7 @@ fn find_decl_span_in_source(source: &str, sym: &str) -> Option<(usize, usize)> {
             | ItemKind::TypeAlias { name, .. }
             | ItemKind::Const { name, .. }
             | ItemKind::Enum { name, .. } => name == sym,
+            ItemKind::Service(svc) => svc.name == sym,
             ItemKind::Impl { methods, .. } => {
                 for m in methods {
                     if let ItemKind::Func { name, .. } = &m.kind
@@ -441,6 +442,7 @@ fn handle_document_symbol(msg: &str, id: &str, documents: &HashMap<String, Strin
             ItemKind::TypeAlias { name, .. } => (name.as_str(), 5u8),
             ItemKind::Const { name, .. } => (name.as_str(), 14u8),
             ItemKind::Enum { name, .. } => (name.as_str(), 10u8),
+            ItemKind::Service(svc) => (svc.name.as_str(), 11u8),
             ItemKind::Test { name, .. } => (name.as_str(), 12u8),
             _ => continue,
         };

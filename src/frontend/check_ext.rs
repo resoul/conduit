@@ -921,6 +921,20 @@ impl Checker<'_> {
                 }
                 Ok(Type::Void)
             }
+            "fail" => {
+                if args.len() != 1 {
+                    return Err("Chan.fail(err) expects 1 error argument".to_string());
+                }
+                self.check_expr(&mut args[0], None)?;
+                let arg_ty = args[0].ty.clone();
+                if !crate::frontend::check_native::is_error_type(&arg_ty, self.checked) {
+                    return Err(format!(
+                        "Chan.fail(err) expects an error value, got {}",
+                        arg_ty
+                    ));
+                }
+                Ok(Type::Void)
+            }
             "len" | "cap" => {
                 if !args.is_empty() {
                     return Err(format!("Chan.{}() takes 0 arguments", method));
@@ -1224,6 +1238,64 @@ impl Checker<'_> {
                 Ok(Type::Void)
             }
             other => Err(format!("Client has no method '.{}()'", other)),
+        }
+    }
+
+    // ── cdt.grpc ────────────────────────────────────────────────────────────
+
+    pub(crate) fn check_grpc_call(
+        &mut self,
+        sym: &str,
+        _type_args: &[TypeExpr],
+        _args: &mut [Expr],
+        _named_args: &mut [NamedArg],
+    ) -> Result<Type, String> {
+        match sym {
+            "Context" => Err("grpc.Context values are provided by the gRPC runtime".to_string()),
+            other => Err(format!("Unknown cdt.grpc symbol '{}'", other)),
+        }
+    }
+
+    pub(crate) fn check_grpc_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        if !type_args.is_empty() {
+            return Err(format!("{}.{}() does not accept type arguments", type_name, method));
+        }
+        if type_name != "Context" {
+            return Err(format!("Type 'grpc.{}' has no methods", type_name));
+        }
+        match method {
+            "metadata" => {
+                if args.len() != 1 {
+                    return Err("Context.metadata(name) expects 1 String argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &Type::String, "Context.metadata name")?;
+                Ok(Type::Optional(Box::new(Type::String)))
+            }
+            "deadline_ms" => {
+                if !args.is_empty() {
+                    return Err("Context.deadline_ms() takes 0 arguments".to_string());
+                }
+                Ok(Type::Optional(Box::new(Type::Int)))
+            }
+            "cancelled" => {
+                if !args.is_empty() {
+                    return Err("Context.cancelled() takes 0 arguments".to_string());
+                }
+                Ok(Type::Bool)
+            }
+            "peer" => {
+                if !args.is_empty() {
+                    return Err("Context.peer() takes 0 arguments".to_string());
+                }
+                Ok(Type::String)
+            }
+            other => Err(format!("Context has no method '.{}()'", other)),
         }
     }
 }

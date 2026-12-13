@@ -242,7 +242,7 @@ impl Vm {
             // SAFETY: `Module::validate` guarantees `ip` and jump targets remain inside `func.ops`.
             let op = unsafe { *ops_ptr.add(ip) };
             ip += 1;
-            if (self.exec_hooks & (4 | 8)) != 0 {
+            if (self.exec_hooks & (4 | 8 | 16)) != 0 {
                 self.exec_dispatch_hook(&op)?;
             }
 
@@ -558,6 +558,8 @@ impl Vm {
                         match o_ref!(src_obj) {
                             Obj::Record(rec) => rec.schema_id.wrapping_sub(first_tag),
                             Obj::Regex(_) => crate::vm::value::SCHEMA_REGEX.wrapping_sub(first_tag),
+                            Obj::Chan(_) => crate::vm::value::SCHEMA_CHAN_HANDLE.wrapping_sub(first_tag),
+                            Obj::GrpcContext(_) => crate::vm::value::SCHEMA_GRPC_CONTEXT.wrapping_sub(first_tag),
                             _ => u32::MAX,
                         }
                     };

@@ -61,6 +61,9 @@ fn collect_local_defs(items: &[Item]) -> HashSet<String> {
             ItemKind::Job(j) => {
                 defs.insert(j.name.clone());
             }
+            ItemKind::Service(s) => {
+                defs.insert(s.name.clone());
+            }
             ItemKind::Import { .. }
             | ItemKind::ExportList { .. }
             | ItemKind::Impl { .. }
@@ -95,6 +98,11 @@ fn rename_item_decl(item: &mut Item, rename: &HashMap<String, String>) {
         ItemKind::Job(j) => {
             if let Some(new_name) = rename.get(&j.name) {
                 j.name = new_name.clone();
+            }
+        }
+        ItemKind::Service(s) => {
+            if let Some(new_name) = rename.get(&s.name) {
+                s.name = new_name.clone();
             }
         }
         ItemKind::Import { .. }
@@ -293,6 +301,9 @@ fn load_module(
                 ItemKind::Job(j) => {
                     exports.insert(j.name.clone(), local_to_global[&j.name].clone());
                 }
+                ItemKind::Service(s) => {
+                    exports.insert(s.name.clone(), local_to_global[&s.name].clone());
+                }
                 ItemKind::ExportList { names } => {
                     for spec in names {
                         let resolved = local_to_global
@@ -410,6 +421,18 @@ fn rewrite_items(items: &mut [Item], env: &RewriteEnv) -> Result<(), String> {
                     if let Some(rt) = &mut m.return_type {
                         rewrite_type_expr(rt, env)?;
                     }
+                }
+            }
+            ItemKind::Service(svc) => {
+                for m in &mut svc.methods {
+                    for p in &mut m.params {
+                        rewrite_type_expr(&mut p.ty, env)?;
+                    }
+                    if let Some(rt) = &mut m.ret_type {
+                        rewrite_type_expr(rt, env)?;
+                    }
+                    let mut scopes = vec![m.params.iter().map(|p| p.name.clone()).collect()];
+                    rewrite_block_stmts(&mut m.body, env, &mut scopes)?;
                 }
             }
             ItemKind::Impl {

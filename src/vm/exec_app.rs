@@ -12,7 +12,12 @@ use crate::native::env::exec_env_load_checked;
 use crate::native::validation::is_err_or_nil_obj;
 use crate::vm::exec_cold::err_msg;
 use crate::vm::exec_cron::{start_cron_scheduler, stop_cron_scheduler};
-use crate::vm::exec_http::{SIGNAL_STOP, install_signal_handlers, serve_http_listener};
+use crate::vm::exec_grpc::{
+    GrpcServerHandle, GrpcServerState, GrpcVmTemplate, serve_grpc_only_listener,
+};
+use crate::vm::exec_http::{
+    SIGNAL_STOP, install_signal_handlers, serve_http_listener_with_grpc,
+};
 use crate::vm::value::{
     Obj, SCHEMA_APP_ERROR, SCHEMA_APP_HANDLE, SCHEMA_ENV_ERROR, SCHEMA_HTTP_ROUTER, StructData,
 };
@@ -25,6 +30,7 @@ pub const APP_IS_RUNNING: u8 = 3;
 
 pub(crate) struct AppHandleState {
     pub http_stop: Option<(usize, Arc<AtomicBool>, Option<JoinHandle<()>>)>,
+    pub grpc_stop: Option<(Arc<GrpcServerHandle>, Option<JoinHandle<()>>)>,
     pub cron: Option<CronSchedulerState>,
     pub shutdown_ms: u64,
     pub on_stop_funcs: Vec<u32>,
@@ -301,6 +307,14 @@ impl Vm {
                         .check_net_addr(addr.as_str())
                         .map_err(|e| err_msg(&e))?;
                 }
+                if let Some(ref gaddr) = plan.grpc_addr
+                    && Some(gaddr.as_str()) != plan.http_addr.as_deref()
+                {
+                    self.host
+                        .permissions
+                        .check_net_addr(gaddr.as_str())
+                        .map_err(|e| err_msg(&e))?;
+                }
 
                 let app_cancel = self.host.cancel_token.child();
 
@@ -339,11 +353,72 @@ impl Vm {
                     _ => None,
                 };
 
+                let grpc_setup = if !plan.grpc_service_indices.is_empty() {
+                    let svc_indices: Vec<usize> =
+                        plan.grpc_service_indices.iter().map(|&i| i as usize).collect();
+                    let template = GrpcVmTemplate::from_vm(self, module);
+                    let (grpc_state, grpc_handle) = match GrpcServerState::new(
+                        template,
+                        &svc_indices,
+                        Duration::from_millis(plan.shutdown_ms),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(msg) => {
+                            if let Some(st) = cron_state {
+                                stop_cron_scheduler(st);
+                            }
+                            self.objs[o_base + a as usize] = make_app_error("config_error", &msg);
+                            return Ok(());
+                        }
+                    };
+                    let grpc_handle = Arc::new(grpc_handle);
+                    let shared_with_http = listener.is_some()
+                        && (plan.grpc_addr.is_none() || plan.grpc_addr == plan.http_addr);
+                    let separate_listener = if !shared_with_http {
+                        if let Some(ref gaddr) = plan.grpc_addr {
+                            match TcpListener::bind(gaddr.as_str()) {
+                                Ok(gl) => Some(gl),
+                                Err(e) => {
+                                    grpc_handle.shutdown(Duration::from_millis(100));
+                                    if let Some(st) = cron_state {
+                                        stop_cron_scheduler(st);
+                                    }
+                                    self.objs[o_base + a as usize] =
+                                        make_app_error("bind_error", &e.to_string());
+                                    return Ok(());
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Some((grpc_state, grpc_handle, shared_with_http, separate_listener))
+                } else {
+                    None
+                };
+
                 if aux == APP_RUN {
+                    let (http_grpc_state, separate_grpc) = match grpc_setup {
+                        Some((state, handle, true, _)) => (Some((state, handle)), None),
+                        Some((state, handle, false, sep)) => (None, sep.map(|l| (state, handle, l))),
+                        None => (None, None),
+                    };
                     if let (Some(r_id), Some(l)) = (rid, listener) {
+                        let (sep_ghandle, sep_join) = match separate_grpc {
+                            Some((gstate, ghandle, gl)) => {
+                                let gs = Arc::clone(&gstate);
+                                let jh = std::thread::spawn(move || {
+                                    serve_grpc_only_listener(gl, gs, false);
+                                });
+                                (Some(ghandle), Some(jh))
+                            }
+                            None => (None, None),
+                        };
                         let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
-                        serve_http_listener(
+                        serve_http_listener_with_grpc(
                             Arc::clone(&shared_mod),
                             self.host.routers.clone(),
                             self.host.http_clients.clone(),
@@ -357,8 +432,21 @@ impl Vm {
                             l,
                             stop_flag,
                             true,
+                            http_grpc_state.as_ref().map(|(s, _)| Arc::clone(s)),
                         );
                         self.host.routers[r_id].cancel_active();
+                        if let Some((_, ghandle)) = http_grpc_state {
+                            ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
+                        }
+                        if let Some(ghandle) = sep_ghandle {
+                            ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
+                        }
+                        if let Some(j) = sep_join {
+                            let _ = j.join();
+                        }
+                    } else if let Some((gstate, ghandle, gl)) = separate_grpc {
+                        serve_grpc_only_listener(gl, Arc::clone(&gstate), true);
+                        ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
                     } else {
                         SIGNAL_STOP.store(false, Ordering::Release);
                         install_signal_handlers();
@@ -384,6 +472,11 @@ impl Vm {
                         None => Obj::Empty,
                     };
                 } else {
+                    let (http_grpc_state, separate_grpc) = match grpc_setup {
+                        Some((state, handle, true, _)) => (Some((state, handle)), None),
+                        Some((state, handle, false, sep)) => (None, sep.map(|l| (state, handle, l))),
+                        None => (None, None),
+                    };
                     let http_stop = if let (Some(r_id), Some(l)) = (rid, listener) {
                         let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
@@ -397,8 +490,9 @@ impl Vm {
                         let perms_bg = Arc::clone(&perms);
                         let password_gate_bg = self.host.password_hash_gate.clone();
                         let mod_bg = Arc::clone(&shared_mod);
+                        let grpc_bg = http_grpc_state.as_ref().map(|(s, _)| Arc::clone(s));
                         let handle = std::thread::spawn(move || {
-                            serve_http_listener(
+                            serve_http_listener_with_grpc(
                                 mod_bg,
                                 routers,
                                 http_clients,
@@ -412,9 +506,21 @@ impl Vm {
                                 l,
                                 stop_bg,
                                 false,
+                                grpc_bg,
                             );
                         });
                         Some((r_id, stop_flag, Some(handle)))
+                    } else {
+                        None
+                    };
+                    let grpc_stop = if let Some((_, ghandle)) = http_grpc_state {
+                        Some((ghandle, None))
+                    } else if let Some((gstate, ghandle, gl)) = separate_grpc {
+                        let gs = Arc::clone(&gstate);
+                        let jh = std::thread::spawn(move || {
+                            serve_grpc_only_listener(gl, gs, false);
+                        });
+                        Some((ghandle, Some(jh)))
                     } else {
                         None
                     };
@@ -422,6 +528,7 @@ impl Vm {
                     let id = self.host.app_handles.len();
                     self.host.app_handles.push(Some(AppHandleState {
                         http_stop,
+                        grpc_stop,
                         cron: cron_state,
                         shutdown_ms: plan.shutdown_ms,
                         on_stop_funcs: plan.on_stop_funcs,
@@ -438,27 +545,44 @@ impl Vm {
                         None
                     } else {
                         let http_stop = state.http_stop.take();
+                        let grpc_stop = state.grpc_stop.take();
                         let cron = state.cron.take();
                         let shutdown_ms = state.shutdown_ms;
                         let on_stop_funcs = state.on_stop_funcs.clone();
                         let cancel_token = state.cancel_token.clone();
-                        Some((http_stop, cron, shutdown_ms, on_stop_funcs, cancel_token))
+                        Some((http_stop, grpc_stop, cron, shutdown_ms, on_stop_funcs, cancel_token))
                     }
                 } else {
                     None
                 };
 
-                let stop_err = if let Some((http_stop, cron, shutdown_ms, on_stop_funcs, cancel_token)) = stop_plan {
+                let stop_err = if let Some((
+                    http_stop,
+                    grpc_stop,
+                    cron,
+                    shutdown_ms,
+                    on_stop_funcs,
+                    cancel_token,
+                )) = stop_plan
+                {
                     cancel_token.cancel();
                     let mut rid_opt = None;
+                    let mut http_handle = None;
                     if let Some((rid, stop_flag, handle)) = http_stop {
                         rid_opt = Some(rid);
                         self.host.routers[rid].cancel_active();
                         stop_flag.store(true, Ordering::Release);
                         self.wake_router_listener(rid);
-                        if let Some(h) = handle {
-                            let _ = h.join();
+                        http_handle = handle;
+                    }
+                    if let Some((ghandle, gthread)) = grpc_stop {
+                        ghandle.shutdown(Duration::from_millis(shutdown_ms));
+                        if let Some(gh) = gthread {
+                            let _ = gh.join();
                         }
+                    }
+                    if let Some(h) = http_handle {
+                        let _ = h.join();
                     }
                     if let Some(st) = cron {
                         stop_cron_scheduler(st);

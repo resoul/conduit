@@ -56,7 +56,8 @@ export func main() -> Void | app.AppError {
 | Clause | Description |
 | :--- | :--- |
 | `config <Struct>` | Loads environment variables (`@env` / `config`) and checks `@validation.*` rules before starting subsystems. Returns `AppError(kind: "config_error", ...)` on failure. |
-| `http <Router> on "<addr>"` | Builds the declarative `router` and serves HTTP/1.1 on `<addr>`. Optional; omit for headless workers/schedulers. |
+| `http <Router> on "<addr>"` | Builds the declarative `router` and serves HTTP/1.1 on `<addr>`. Optional; omit for headless workers/schedulers or gRPC-only apps. |
+| `grpc <Service> [on "<addr>"]` | Registers one or more `service` blocks. Omit `on "<addr>"` when paired with `http` to share the same TCP port (`h2c`), or specify an address for a gRPC-only listener. |
 | `metrics ["<path>"]` | Requires `http`; exposes Prometheus HTTP metrics (`text/plain; version=0.0.4; charset=utf-8`) on `<path>` (default `"/metrics"`). |
 | `schedule <Schedule>` | Starts the declarative `schedule` in a background thread and stops it gracefully during shutdown. |
 | `shutdown <duration>` | Maximum wait time for background `spawn` tasks and `worker` pools during shutdown (`ms`, `s`, `m`, `h`; default `5s`). |
@@ -68,8 +69,8 @@ export func main() -> Void | app.AppError {
 1. Load and validate `config` (fail-fast: exits with `"config_error"` before running hooks or opening sockets).
 2. Run `on start` hooks in declaration order.
 3. Start background `schedule` (if configured).
-4. Start `http` listener on `<addr>` (if configured), or wait for `SIGINT`/`SIGTERM` when headless.
-5. On signal (`SIGINT`/`SIGTERM`) or `.stop()`: stop accepting new HTTP requests, stop scheduler ticks, wait for active `spawn` / `worker` tasks up to `shutdown`, then run `on stop` hooks in reverse order.
+4. Start `http` and/or `grpc` listeners on configured addresses (or wait for `SIGINT`/`SIGTERM` when headless).
+5. On signal (`SIGINT`/`SIGTERM`) or `.stop()`: stop accepting new requests, perform two-phase HTTP/2 `GOAWAY` drain for gRPC, stop scheduler ticks, wait for active `spawn` / `worker` tasks up to `shutdown`, then run `on stop` hooks in reverse order.
 
 ## Types, Functions & Methods
 

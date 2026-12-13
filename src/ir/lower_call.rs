@@ -289,6 +289,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.cache" => self.lower_cache_call(sym, args, named_args),
             "cdt.redis" => self.lower_redis_call(sym, args, named_args),
             "cdt.mail" => self.lower_mail_call(sym, args, named_args),
+            "cdt.grpc" => self.lower_grpc_call(sym),
             "cdt.chan" => self.lower_chan_call(sym, args),
             "cdt.app" => self.lower_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.lower_metrics_call(sym, args, named_args),
@@ -764,6 +765,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.ws") =>
             {
                 self.lower_ws_scalar_method(target, method)
+            }
+            (Type::Custom(tid), "cancelled")
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.grpc") =>
+            {
+                self.lower_grpc_scalar_method(target, method)
             }
             (
                 Type::Generic { type_id: tid, .. },

@@ -259,8 +259,8 @@ fn make_response_with_headers(status: i64, body: Obj, headers: OrderedMap) -> Ob
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
 use crate::native::http::{
-    HttpStreamKind, ReadHttpError, append_http_chunk, deadline_reader_writer_pair,
-    write_error_response, write_http_file_response_with_cookies,
+    HttpStreamKind, ReadHttpError, append_http_chunk, write_error_response,
+    write_http_file_response_with_cookies,
 };
 #[cfg(not(any(
     target_os = "macos",
@@ -271,8 +271,8 @@ use crate::native::ws::drive_ws_connection_blocking;
 use crate::vm::exec_cold::err_msg;
 use crate::vm::string::VmString;
 use crate::vm::value::{
-    FxBuildHasher, ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_CHAN_HANDLE,
-    SCHEMA_HTTP_CLIENT, SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, StructData,
+    FxBuildHasher, ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_HTTP_CLIENT,
+    SCHEMA_HTTP_REQUEST, SCHEMA_HTTP_RESPONSE, SCHEMA_HTTP_ROUTER, StructData,
 };
 use crate::vm::{ExecResult, Permissions, RuntimeError, Vm};
 
@@ -410,14 +410,14 @@ enum IpBucket {
     V6Prefix([u8; 8]),
 }
 
-struct IpConnLimiter {
+pub(crate) struct IpConnLimiter {
     counts: Mutex<HashMap<IpBucket, usize, FxBuildHasher>>,
     max_remote_per_ip: usize,
     max_loopback_per_ip: usize,
     trusted_proxies: Vec<IpNet>,
 }
 
-struct IpConnPermit {
+pub(crate) struct IpConnPermit {
     limiter: Arc<IpConnLimiter>,
     bucket: Option<IpBucket>,
 }
@@ -428,7 +428,7 @@ impl IpConnLimiter {
         Self::with_config(workers, (workers / 2).max(4), Vec::new())
     }
 
-    fn with_config(
+    pub(crate) fn with_config(
         workers: usize,
         max_remote_per_ip: usize,
         trusted_proxies: Vec<IpNet>,
@@ -441,7 +441,7 @@ impl IpConnLimiter {
         })
     }
 
-    fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnPermit> {
+    pub(crate) fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnPermit> {
         let ip = raw_ip.to_canonical();
         if !ip.is_loopback()
             && (self.max_remote_per_ip == 0
@@ -492,7 +492,7 @@ impl Drop for IpConnPermit {
     }
 }
 
-fn send_503_nonblocking(mut stream: TcpStream) {
+pub(crate) fn send_503_nonblocking(mut stream: TcpStream) {
     let _ = stream.set_nonblocking(true);
     let _ = std::io::Write::write_all(
         &mut stream,
@@ -500,7 +500,7 @@ fn send_503_nonblocking(mut stream: TcpStream) {
     );
 }
 
-fn is_fatal_accept_error(err: &std::io::Error) -> bool {
+pub(crate) fn is_fatal_accept_error(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::InvalidInput {
         return true;
     }
@@ -737,7 +737,7 @@ pub fn install_signal_handlers() {
 #[cfg(not(any(unix, windows)))]
 pub fn install_signal_handlers() {}
 
-fn wake_socket_addr(mut addr: std::net::SocketAddr) {
+pub(crate) fn wake_socket_addr(mut addr: std::net::SocketAddr) {
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv4() {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -763,6 +763,41 @@ pub(crate) fn serve_http_listener(
     listener: TcpListener,
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     watch_signals: bool,
+) {
+    serve_http_listener_with_grpc(
+        module,
+        routers,
+        http_clients,
+        db_pools,
+        db_pool_free,
+        spawn_tracker,
+        script_args,
+        permissions,
+        password_hash_gate,
+        rid,
+        listener,
+        stop_flag,
+        watch_signals,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_http_listener_with_grpc(
+    module: Arc<Module>,
+    routers: Vec<RouterState>,
+    http_clients: Vec<HttpClientState>,
+    db_pools: Vec<crate::vm::DbPoolSlot>,
+    db_pool_free: Vec<usize>,
+    spawn_tracker: Arc<crate::vm::SpawnTracker>,
+    script_args: Option<Vec<String>>,
+    permissions: Arc<Permissions>,
+    password_hash_gate: Option<Arc<PasswordHashGate>>,
+    rid: usize,
+    listener: TcpListener,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    watch_signals: bool,
+    grpc: Option<Arc<crate::vm::exec_grpc::GrpcServerState>>,
 ) {
     let bound_addr = listener.local_addr().ok();
     if let Some(local) = bound_addr
@@ -794,6 +829,7 @@ pub(crate) fn serve_http_listener(
         stop_flag,
         watch_signals,
         cfg,
+        grpc,
     );
     server_cancel.cancel();
     if let Ok(mut guard) = routers[rid].listen_addr.lock() {
@@ -1015,9 +1051,11 @@ fn serve_http_listener_impl(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     watch_signals: bool,
     cfg: HttpServerConfig,
+    grpc: Option<Arc<crate::vm::exec_grpc::GrpcServerState>>,
 ) {
     use crate::native::http_reactor::{
-        ReactorConfig, ReactorJob, ReactorResponse, ReactorWakePair, run_http_reactor,
+        H2HandoffFn, ReactorConfig, ReactorJob, ReactorResponse, ReactorWakePair,
+        run_http_reactor_with_h2,
     };
 
     let workers = cfg.workers;
@@ -1150,7 +1188,13 @@ fn serve_http_listener_impl(
             None
         };
 
-        run_http_reactor(
+        let h2_handoff: Option<H2HandoffFn<IpConnPermit>> = grpc.map(|g| {
+            Box::new(move |stream, trailing, peer_ip, permit| {
+                g.handoff_h2_connection(stream, trailing, peer_ip, permit);
+            }) as H2HandoffFn<IpConnPermit>
+        });
+
+        run_http_reactor_with_h2(
             listener,
             Arc::clone(&stop_flag),
             server_cancel.clone(),
@@ -1167,6 +1211,7 @@ fn serve_http_listener_impl(
             job_dispatch,
             res_rx,
             wake_pair,
+            h2_handoff,
         );
         server_cancel.cancel();
 
@@ -1200,6 +1245,7 @@ fn serve_http_listener_impl(
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     watch_signals: bool,
     cfg: HttpServerConfig,
+    grpc: Option<Arc<crate::vm::exec_grpc::GrpcServerState>>,
 ) {
     let workers = cfg.workers;
     let mut routers = routers;
@@ -1237,6 +1283,7 @@ fn serve_http_listener_impl(
             let script_args = script_args.clone();
             let worker_perms = Arc::clone(&permissions);
             let worker_hash_gate = password_hash_gate.clone();
+            let worker_grpc = grpc.clone();
             scope.spawn(move || {
                 let mut worker_vm = Vm::new();
                 worker_vm.script_args = script_args;
@@ -1276,6 +1323,7 @@ fn serve_http_listener_impl(
                         header_timeout,
                         body_timeout,
                         max_body,
+                        worker_grpc.clone(),
                     );
                     crate::vm::exec_map::flush_stdout();
                 }
@@ -3812,38 +3860,26 @@ impl Vm {
                         .map_err(|e| err_msg(&e))?;
             }
             HTTP_SSE => {
-                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                let Some(ch) = crate::native::chan::extract_chan(&self.objs[o_base + b as usize])
+                else {
                     return Err(err_msg("Expected Chan<SseEvent> in http.sse()"));
                 };
-                if rec.schema_id != SCHEMA_CHAN_HANDLE {
-                    return Err(err_msg("Expected Chan<SseEvent> in http.sse()"));
-                }
-                let chan_id = rec.get_scalar(0);
-                if crate::native::chan::get_channel(chan_id).is_none() {
-                    return Err(err_msg("Invalid Chan handle in http.sse()"));
-                }
                 let raw_ka = self.scalars[s_base + c as usize] as i64;
                 let keep_alive_ms = if raw_ka <= 0 { 0 } else { raw_ka as u64 };
                 self.objs[o_base + a as usize] =
-                    make_stream_response_obj(chan_id, true, keep_alive_ms, "text/event-stream");
+                    make_stream_response_obj(ch, true, keep_alive_ms, "text/event-stream");
             }
             HTTP_STREAM => {
-                let Obj::Record(rec) = &self.objs[o_base + b as usize] else {
+                let Some(ch) = crate::native::chan::extract_chan(&self.objs[o_base + b as usize])
+                else {
                     return Err(err_msg("Expected Chan in http.stream()"));
                 };
-                if rec.schema_id != SCHEMA_CHAN_HANDLE {
-                    return Err(err_msg("Expected Chan in http.stream()"));
-                }
-                let chan_id = rec.get_scalar(0);
-                if crate::native::chan::get_channel(chan_id).is_none() {
-                    return Err(err_msg("Invalid Chan handle in http.stream()"));
-                }
                 let ct = match &self.objs[o_base + c as usize] {
                     Obj::Str(s) if !s.as_str().is_empty() => s.as_str(),
                     _ => "application/octet-stream",
                 };
                 self.objs[o_base + a as usize] =
-                    make_stream_response_obj(chan_id, false, 0, ct);
+                    make_stream_response_obj(ch, false, 0, ct);
             }
             _ => return Err(err_msg("Unknown http sub-op")),
         }
@@ -3903,6 +3939,51 @@ fn extract_header_pairs(obj: &Obj) -> Vec<(String, String)> {
     target_os = "ios",
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
+struct PrefixedDeadlineReader {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: crate::native::http::TcpDeadlineStream,
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+impl std::io::Read for PrefixedDeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.pos);
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+impl crate::native::http::DeadlineSource for PrefixedDeadlineReader {
+    fn set_idle(&mut self, idle_timeout: Duration, header_timeout: Duration) {
+        self.inner.set_idle(idle_timeout, header_timeout);
+    }
+    fn arm_deadline(&mut self, timeout: Duration) {
+        self.inner.arm_deadline(timeout);
+    }
+    fn has_deadline(&self) -> bool {
+        self.inner.has_deadline()
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
 #[allow(clippy::too_many_arguments)]
 fn serve_connection_isolated(
     vm: &mut Vm,
@@ -3914,6 +3995,7 @@ fn serve_connection_isolated(
     header_timeout: Duration,
     body_timeout: Duration,
     max_body: usize,
+    grpc: Option<Arc<crate::vm::exec_grpc::GrpcServerState>>,
 ) {
     let mut permit = Some(permit);
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3927,6 +4009,7 @@ fn serve_connection_isolated(
             header_timeout,
             body_timeout,
             max_body,
+            grpc,
         );
     }))
     .is_err()
@@ -3948,23 +4031,64 @@ fn serve_connection(
     vm: &mut Vm,
     module: &Module,
     rid: usize,
-    stream: TcpStream,
+    mut stream: TcpStream,
     permit: &mut Option<IpConnPermit>,
     idle_timeout: Duration,
     header_timeout: Duration,
     body_timeout: Duration,
     max_body: usize,
+    grpc: Option<Arc<crate::vm::exec_grpc::GrpcServerState>>,
 ) {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
 
     #[cfg(not(windows))]
     let _ = stream.set_read_timeout(Some(header_timeout));
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let Ok((mut reader, mut writer)) = deadline_reader_writer_pair(stream, header_timeout)
-    else {
+    let mut initial_prefix = Vec::new();
+    if let Some(ref grpc_srv) = grpc {
+        let preface = crate::native::http2::PREFACE;
+        let mut buf = [0u8; 24];
+        let mut filled = 0usize;
+        let _ = stream.set_read_timeout(Some(header_timeout));
+        while filled < preface.len() {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    initial_prefix.extend_from_slice(&buf[..filled]);
+                    break;
+                }
+                Ok(n) => {
+                    let end = filled + n;
+                    if buf[filled..end] != preface[filled..end] {
+                        initial_prefix.extend_from_slice(&buf[..end]);
+                        break;
+                    }
+                    filled = end;
+                    if filled == preface.len() {
+                        if let Some(p) = permit.take() {
+                            grpc_srv.handoff_h2_connection(
+                                stream,
+                                Vec::new(),
+                                peer_ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                                p,
+                            );
+                        }
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+    let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
+    let mut reader = std::io::BufReader::new(PrefixedDeadlineReader {
+        prefix: initial_prefix,
+        pos: 0,
+        inner: crate::native::http::TcpDeadlineStream::new(stream, header_timeout),
+    });
+    let mut writer = std::io::BufWriter::new(writer_stream);
     let mut req_count: usize = 0;
     loop {
         let idle = if req_count == 0 {
@@ -6395,9 +6519,8 @@ mod tests {
 
         let module = crate::frontend::compile_source(src).expect("compile disconnect/shutdown test");
         let setup_fid = module.func_id("setup").unwrap();
-        let st_id = crate::native::chan::open_channel(16);
-        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
-        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let st_chan = crate::native::chan::open_channel_arc(16);
+        let st_obj = crate::native::chan::make_chan_handle(Arc::clone(&st_chan));
         let mut init_vm = Vm::new();
         let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
         let Obj::Record(router_sd) = router_obj else {
@@ -6820,9 +6943,8 @@ mod tests {
 
         let module = crate::frontend::compile_source(src).expect("compile ws churn test");
         let setup_fid = module.func_id("setup").unwrap();
-        let st_id = crate::native::chan::open_channel(64);
-        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
-        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let st_chan = crate::native::chan::open_channel_arc(64);
+        let st_obj = crate::native::chan::make_chan_handle(Arc::clone(&st_chan));
         let mut init_vm = Vm::new();
         let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
         let Obj::Record(router_sd) = router_obj else {
@@ -7018,9 +7140,8 @@ mod tests {
 
         let module = crate::frontend::compile_source(src).expect("compile ws cancel loopback test");
         let setup_fid = module.func_id("setup").unwrap();
-        let st_id = crate::native::chan::open_channel(64);
-        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
-        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let st_chan = crate::native::chan::open_channel_arc(64);
+        let st_obj = crate::native::chan::make_chan_handle(Arc::clone(&st_chan));
         let mut init_vm = Vm::new();
         let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
         let Obj::Record(router_sd) = router_obj else {
@@ -7224,9 +7345,8 @@ mod tests {
 
         let module = crate::frontend::compile_source(src).expect("compile topic e2e test");
         let setup_fid = module.func_id("setup").unwrap();
-        let st_id = crate::native::chan::open_channel(64);
-        let st_chan = crate::native::chan::get_channel(st_id).unwrap();
-        let st_obj = crate::native::chan::make_chan_handle(st_id);
+        let st_chan = crate::native::chan::open_channel_arc(64);
+        let st_obj = crate::native::chan::make_chan_handle(Arc::clone(&st_chan));
         let mut init_vm = Vm::new();
         let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[st_obj]).unwrap();
         let Obj::Record(router_sd) = router_obj else {

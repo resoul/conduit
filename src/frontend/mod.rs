@@ -4,6 +4,7 @@ pub(crate) mod check_call;
 pub(crate) mod check_cli;
 pub(crate) mod check_ext;
 pub(crate) mod check_fs;
+pub(crate) mod check_grpc;
 pub(crate) mod check_native;
 pub(crate) mod check_query;
 pub(crate) mod check_sys;

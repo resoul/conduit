@@ -72,6 +72,7 @@ pub struct AppPlanDecl {
     pub http_addr: Option<String>,
     pub metrics_path: Option<String>,
     pub schedule_name: Option<String>,
+    pub grpc_services: Vec<(String, Option<String>)>,
     pub shutdown_ms: u64,
     pub on_start_handlers: Vec<String>,
     pub on_stop_handlers: Vec<String>,
@@ -133,6 +134,8 @@ pub struct CheckedProgram {
     pub error_structs: HashSet<String>,
     pub http_query_structs: HashSet<String>,
     pub http_status_by_struct: HashMap<String, u16>,
+    pub grpc_status_by_error: HashMap<String, i32>,
+    pub grpc_services: Vec<crate::frontend::check_grpc::CheckedGrpcService>,
     pub validation_plans: Vec<ValidationStructPlan>,
     pub generic_structs: HashMap<String, GenericStructTemplate>,
     pub generic_funcs: HashMap<String, GenericFuncTemplate>,
@@ -222,6 +225,8 @@ pub fn check_program_with_roots(
         error_structs: HashSet::new(),
         http_query_structs: HashSet::new(),
         http_status_by_struct: HashMap::new(),
+        grpc_status_by_error: HashMap::new(),
+        grpc_services: Vec::new(),
         validation_plans: Vec::new(),
         generic_structs: HashMap::new(),
         generic_funcs: HashMap::new(),
@@ -247,6 +252,7 @@ pub fn check_program_with_roots(
     check_default_exprs(program, &mut checked, &mut all_errors);
     crate::frontend::check_query::check_and_desugar_queries(program, &mut checked, &mut all_errors);
     check_and_desugar_jobs(program, &mut checked, &mut all_errors);
+    crate::frontend::check_grpc::check_and_desugar_services(program, &mut checked, &mut all_errors);
 
     let mut idx = 0usize;
     while idx < program.items.len() {

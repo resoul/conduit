@@ -22,6 +22,10 @@ on:
       - "src/native/redis.rs"
       - "src/native/mail.rs"
       - "src/native/mail_template.rs"
+      - "src/native/hpack.rs"
+      - "src/native/http2.rs"
+      - "src/native/grpc.rs"
+      - "src/proto/**"
       - "src/frontend/**"
       - "src/ir/mod.rs"
       - "src/ir/bundle.rs"
@@ -51,6 +55,10 @@ on:
       - "src/native/redis.rs"
       - "src/native/mail.rs"
       - "src/native/mail_template.rs"
+      - "src/native/hpack.rs"
+      - "src/native/http2.rs"
+      - "src/native/grpc.rs"
+      - "src/proto/**"
       - "src/frontend/**"
       - "src/ir/mod.rs"
       - "src/ir/bundle.rs"
@@ -124,7 +132,7 @@ jobs:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '15' }}
         run: |
           set -euo pipefail
-          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode bundle_exec json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler mail_wire; do
+          for target in ws_frames tls_x509_handshake compress_deflate http_forms regex_compile_match bundle_decode bundle_exec json_decode http_parse db_redis_wire jwt_url_csv frontend_compiler mail_wire hpack_decode h2_frames grpc_framing proto_decode_schema; do
             echo "=== Fuzzing ${target} (${FUZZ_SECS}s) ==="
             cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time="$FUZZ_SECS"
           done

@@ -427,6 +427,40 @@ impl Vm {
                 let ms = self.scalars[s_base + arg_reg as usize] as i64;
                 if ms < 0 {
                     make_time_error("Sleep duration cannot be negative")
+                } else if (self.exec_hooks & 16) != 0
+                    || self.host.exec_deadline.is_some()
+                    || self.host.exec_reset_flag.is_some()
+                {
+                    let target = Instant::now() + Duration::from_millis(ms as u64);
+                    let mut interrupted = false;
+                    while Instant::now() < target {
+                        if self.check_call_cancelled().is_some() {
+                            interrupted = true;
+                            break;
+                        }
+                        let mut step = target.saturating_duration_since(Instant::now());
+                        if let Some(dl) = self.host.exec_deadline {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                self.host.cancel_token.cancel();
+                                interrupted = true;
+                                break;
+                            }
+                            step = step.min(rem);
+                        }
+                        if self.host.exec_reset_flag.is_some() {
+                            step = step.min(Duration::from_millis(25));
+                        }
+                        if self.host.cancel_token.sleep_interruptible(step) {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                    if interrupted || self.check_call_cancelled().is_some() {
+                        make_time_error("Sleep interrupted by cancellation")
+                    } else {
+                        Obj::Empty
+                    }
                 } else if self
                     .host
                     .cancel_token

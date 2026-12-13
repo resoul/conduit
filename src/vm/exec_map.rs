@@ -53,7 +53,7 @@ use crate::vm::opcode::{
     EXT_LIST_SORT, EXT_LOCK_OP, EXT_LOG_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES, EXT_MAP_FROM,
     EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET, EXT_MAP_VALUES,
     EXT_MATH_OP, EXT_METRICS_OP, EXT_PATH_OP, EXT_PIPELINE_REDUCE, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_PROCESS_OP,
-    EXT_REDIS_OP, EXT_MAIL_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
+    EXT_REDIS_OP, EXT_MAIL_OP, EXT_GRPC_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
     EXT_STR_TO_INT, EXT_TIME_OP, EXT_TOPIC_OP, EXT_URL_OP, EXT_WS_OP, EXT_APP_OP, EXT_ENV_LOAD_DOTENV,
 };
 use crate::vm::value::{
@@ -400,6 +400,9 @@ impl Vm {
             EXT_MAIL_OP => {
                 self.exec_mail_op(o_base, aux, a, b, c)?;
             }
+            EXT_GRPC_OP => {
+                self.exec_grpc_op(s_base, o_base, aux, a, b, c)?;
+            }
             EXT_CHAN_OP => {
                 self.exec_chan_op(s_base, o_base, aux, a, b, c)?;
             }
@@ -437,6 +440,9 @@ impl Vm {
                 let db_pool_free = self.host.db_pool_free.clone();
                 let permissions = Arc::clone(&self.host.permissions);
                 let password_hash_gate = self.host.password_hash_gate.clone();
+                let exec_deadline = self.host.exec_deadline;
+                let exec_reset_flag = self.host.exec_reset_flag.clone();
+                let inherit_cancel_hook = (self.exec_hooks & 16) != 0;
                 flush_stdout();
                 tracker.on_spawn();
                 std::thread::spawn(move || {
@@ -453,6 +459,9 @@ impl Vm {
                         child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                         child_vm.host.permissions = permissions;
                         child_vm.host.password_hash_gate = password_hash_gate;
+                        if inherit_cancel_hook {
+                            child_vm.set_call_cancellation(exec_deadline, exec_reset_flag);
+                        }
                         if let Err(e) = child_vm.invoke_zero_arg_cb(&mod_arc, 0, 0, &callee, 0) {
                             eprintln!("[spawn] {}", e.message);
                         }

@@ -598,6 +598,16 @@ impl Vm {
             }
             *rem -= 1;
         }
+        if (self.exec_hooks & 16) != 0 {
+            if self.host.cancel_check_countdown == 0 {
+                self.host.cancel_check_countdown = 1024;
+                if let Some(reason) = self.check_call_cancelled() {
+                    return Err(err_msg(reason));
+                }
+            } else {
+                self.host.cancel_check_countdown -= 1;
+            }
+        }
         if let Some(pairs) = &mut self.host.op_pairs {
             let cur = crate::vm::opcode::op_name(op);
             if let Some(prev) = self.host.prev_op_name {

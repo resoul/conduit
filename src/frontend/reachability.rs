@@ -159,6 +159,34 @@ pub fn shake_unreachable_funcs(
             queue.push_back(vname);
         }
     }
+    let mut grpc_validators: Vec<String> = Vec::new();
+    for svc in &checked.grpc_services {
+        for m in &svc.methods {
+            if reachable.insert(m.fn_name.clone()) {
+                queue.push_back(m.fn_name.clone());
+            }
+            for sname in [&m.req_type_name, &m.resp_type_name] {
+                if checked.struct_by_name.contains_key(sname) {
+                    let ty = crate::frontend::types::Type::Custom(
+                        crate::frontend::types::TypeId::program(sname),
+                    );
+                    let mut visited: HashSet<&str> = HashSet::new();
+                    collect_validated_type_refs(
+                        &ty,
+                        checked,
+                        &struct_fields,
+                        &mut visited,
+                        &mut grpc_validators,
+                    );
+                }
+            }
+        }
+    }
+    for vname in grpc_validators {
+        if reachable.insert(vname.clone()) {
+            queue.push_back(vname);
+        }
+    }
     for item in &program.items {
         if let ItemKind::Migration { up, down, .. } = &item.kind {
             let mut up_scopes = vec![HashSet::from(["db".to_string()])];
@@ -581,6 +609,17 @@ pub(crate) fn expand_program_aliases(
                     if let Some(rt) = &mut m.return_type {
                         expand_type_expr(rt, aliases, 0)?;
                     }
+                }
+            }
+            ItemKind::Service(svc) => {
+                for m in &mut svc.methods {
+                    for p in &mut m.params {
+                        expand_type_expr(&mut p.ty, aliases, 0)?;
+                    }
+                    if let Some(rt) = &mut m.ret_type {
+                        expand_type_expr(rt, aliases, 0)?;
+                    }
+                    expand_block_aliases(&mut m.body, aliases)?;
                 }
             }
             ItemKind::Impl {

@@ -16,7 +16,7 @@ use crate::vm::opcode::{
     EXT_FS_BINARY, EXT_FS_UNARY, EXT_INT_MATH, EXT_JWT_OP, EXT_LIST_FIRST, EXT_LIST_IS_EMPTY,
     EXT_LIST_LAST, EXT_LIST_SORT, EXT_LOCK_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES,
     EXT_MAP_FROM, EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET,
-    EXT_MAP_VALUES, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_REDIS_OP, EXT_MAIL_OP, EXT_STR_IS_EMPTY,
+    EXT_MAP_VALUES, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_REDIS_OP, EXT_MAIL_OP, EXT_GRPC_OP, EXT_STR_IS_EMPTY,
     EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, Op,
 };
 use crate::vm::value::Obj;
@@ -178,6 +178,8 @@ pub struct AppPlan {
     pub http_addr: Option<String>,
     pub metrics_path: Option<String>,
     pub schedule_idx: Option<u16>,
+    pub grpc_addr: Option<String>,
+    pub grpc_service_indices: Vec<u16>,
     pub shutdown_ms: u64,
     pub on_start_funcs: Vec<u32>,
     pub on_stop_funcs: Vec<u32>,
@@ -200,6 +202,7 @@ pub struct Module {
     pub migrations: Vec<MigrationPlan>,
     pub db_models: Vec<DbModelMeta>,
     pub schedules: Vec<SchedulePlan>,
+    pub grpc_services: Vec<crate::proto::schema::GrpcServicePlan>,
     pub apps: Vec<AppPlan>,
     pub tests: Vec<TestSpec>,
     pub http_query_plans: Vec<HttpQueryPlan>,
@@ -1468,7 +1471,27 @@ impl Module {
                                     check_s(a, &ctx)?;
                                     check_o(b, &ctx)?;
                                 }
+                                11 => {
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
                                 _ => return Err(format!("Invalid chan aux {}", aux)),
+                            },
+                            EXT_GRPC_OP => match aux {
+                                0 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_o(c, &ctx)?;
+                                }
+                                1 | 3 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                2 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid grpc aux {}", aux)),
                             },
                             crate::vm::opcode::EXT_APP_OP => match aux {
                                 0 | 1 => {
@@ -1676,7 +1699,63 @@ impl Module {
                 }
             }
         }
+        for svc in &self.grpc_services {
+            for msg in &svc.schema.messages {
+                for f in &msg.fields {
+                    if let Err(e) = Self::validate_proto_field_type(&f.ty, &svc.schema) {
+                        return Err(format!("gRPC service '{}' schema: {}", svc.name, e));
+                    }
+                    if f.is_scalar_slot {
+                        if f.slot_idx >= msg.scalar_len {
+                            return Err(format!(
+                                "gRPC service '{}' field '{}' scalar slot out of bounds",
+                                svc.name, f.name
+                            ));
+                        }
+                    } else if f.slot_idx >= msg.obj_len {
+                        return Err(format!(
+                            "gRPC service '{}' field '{}' obj slot out of bounds",
+                            svc.name, f.name
+                        ));
+                    }
+                }
+            }
+            for o in &svc.schema.oneofs {
+                for c in &o.cases {
+                    if (c.message_id as usize) >= svc.schema.messages.len() {
+                        return Err(format!(
+                            "gRPC service '{}' oneof case '{}' message_id out of bounds",
+                            svc.name, c.variant_name
+                        ));
+                    }
+                }
+            }
+            for m in &svc.methods {
+                if (m.func_id as usize) >= self.functions.len() {
+                    return Err(format!(
+                        "gRPC method '{}.{}' func_id out of bounds",
+                        svc.name, m.name
+                    ));
+                }
+                if (m.req_msg_id as usize) >= svc.schema.messages.len()
+                    || (m.resp_msg_id as usize) >= svc.schema.messages.len()
+                {
+                    return Err(format!(
+                        "gRPC method '{}.{}' message index out of bounds",
+                        svc.name, m.name
+                    ));
+                }
+            }
+        }
         for app in &self.apps {
+            for &gidx in &app.grpc_service_indices {
+                if (gidx as usize) >= self.grpc_services.len() {
+                    return Err(format!(
+                        "App '{}' grpc_service_idx {} out of bounds",
+                        app.name, gidx
+                    ));
+                }
+            }
             if let Some(env_idx) = app.env_plan_idx
                 && (env_idx as usize) >= self.env_plans.len()
             {
@@ -1723,6 +1802,40 @@ impl Module {
         }
         Ok(())
     }
+
+fn validate_proto_field_type(
+    ty: &crate::proto::schema::ProtoFieldType,
+    schema: &crate::proto::schema::ProtoSchema,
+) -> Result<(), String> {
+    use crate::proto::schema::ProtoFieldType;
+    match ty {
+        ProtoFieldType::Scalar(_) => Ok(()),
+        ProtoFieldType::Message(id) => {
+            if (*id as usize) < schema.messages.len() {
+                Ok(())
+            } else {
+                Err(format!("message id {} out of bounds", id))
+            }
+        }
+        ProtoFieldType::Enum(id) => {
+            if (*id as usize) < schema.enums.len() {
+                Ok(())
+            } else {
+                Err(format!("enum id {} out of bounds", id))
+            }
+        }
+        ProtoFieldType::Oneof(id) => {
+            if (*id as usize) < schema.oneofs.len() {
+                Ok(())
+            } else {
+                Err(format!("oneof id {} out of bounds", id))
+            }
+        }
+        ProtoFieldType::List(inner) | ProtoFieldType::Map { value: inner, .. } => {
+            Self::validate_proto_field_type(inner, schema)
+        }
+    }
+}
 
     pub fn disassemble(&self) -> String {
         let mut out = String::new();

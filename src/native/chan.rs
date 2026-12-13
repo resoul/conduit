@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::vm::value::{Obj, SCHEMA_CHAN_HANDLE, StructData};
+use crate::vm::value::Obj;
 
 pub const CHAN_OPEN: u8 = 0;
 pub const CHAN_SEND: u8 = 1;
@@ -15,6 +15,7 @@ pub const CHAN_LEN: u8 = 7;
 pub const CHAN_CAP: u8 = 8;
 pub const CHAN_IS_EMPTY: u8 = 9;
 pub const CHAN_IS_CLOSED: u8 = 10;
+pub const CHAN_FAIL: u8 = 11;
 
 pub enum ChanTryRecv {
     Item(Obj),
@@ -28,6 +29,7 @@ struct ChanInner {
     queue: VecDeque<Obj>,
     capacity: usize,
     closed: bool,
+    error: Option<Obj>,
     waker: Option<StreamWaker>,
 }
 
@@ -38,6 +40,12 @@ pub struct ChannelState {
     not_full: Condvar,
 }
 
+impl std::fmt::Debug for ChannelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelState").finish()
+    }
+}
+
 impl ChannelState {
     fn new(capacity: usize) -> Self {
         Self {
@@ -45,6 +53,7 @@ impl ChannelState {
                 queue: VecDeque::with_capacity(capacity.min(256)),
                 capacity,
                 closed: false,
+                error: None,
                 waker: None,
             }),
             not_empty: Condvar::new(),
@@ -62,13 +71,34 @@ impl ChannelState {
     }
 
     pub fn send(&self, val: Obj) -> bool {
+        self.send_with_wait(val, || Ok::<_, std::convert::Infallible>(None))
+            .unwrap()
+    }
+
+    // The callback runs under the channel lock and must not re-enter the channel.
+    pub(crate) fn send_with_wait<E>(
+        &self,
+        val: Obj,
+        mut next_wait: impl FnMut() -> Result<Option<Duration>, E>,
+    ) -> Result<bool, E> {
         let waker = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            while !guard.closed && guard.capacity > 0 && guard.queue.len() >= guard.capacity {
-                guard = self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-            if guard.closed {
-                return false;
+            loop {
+                let wait = next_wait()?;
+                if guard.closed {
+                    return Ok(false);
+                }
+                if guard.capacity == 0 || guard.queue.len() < guard.capacity {
+                    break;
+                }
+                guard = match wait {
+                    Some(duration) => self
+                        .not_full
+                        .wait_timeout(guard, duration)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0,
+                    None => self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner()),
+                };
             }
             guard.queue.push_back(val);
             self.not_empty.notify_one();
@@ -77,7 +107,7 @@ impl ChannelState {
         if let Some(w) = waker {
             w();
         }
-        true
+        Ok(true)
     }
 
     pub fn try_send(&self, val: Obj) -> bool {
@@ -172,6 +202,35 @@ impl ChannelState {
         }
     }
 
+    /// Closes the channel and attaches a failure error value for downstream consumers.
+    /// Returns `true` if this call transitioned the channel from open to failed, or `false` if already closed.
+    pub fn fail(&self, err: Obj) -> bool {
+        let (transitioned, waker) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return false;
+            }
+            guard.closed = true;
+            guard.error = Some(err);
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+            (true, guard.waker.clone())
+        };
+        if let Some(w) = waker {
+            w();
+        }
+        transitioned
+    }
+
+    /// Returns a cloned error attached via `fail`, if any.
+    pub fn error(&self) -> Option<Obj> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+            .clone()
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
     }
@@ -193,34 +252,22 @@ impl ChannelState {
     }
 }
 
-fn chan_registry() -> &'static Mutex<Vec<Arc<ChannelState>>> {
-    static CHANNELS: OnceLock<Mutex<Vec<Arc<ChannelState>>>> = OnceLock::new();
-    CHANNELS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn open_channel_arc(capacity: i64) -> (u64, Arc<ChannelState>) {
+pub fn open_channel_arc(capacity: i64) -> Arc<ChannelState> {
     let cap = if capacity <= 0 { 0 } else { capacity as usize };
-    let ch = Arc::new(ChannelState::new(cap));
-    let mut reg = chan_registry().lock().unwrap_or_else(|e| e.into_inner());
-    let id = reg.len() as u64;
-    reg.push(Arc::clone(&ch));
-    (id, ch)
-}
-
-pub fn open_channel(capacity: i64) -> u64 {
-    open_channel_arc(capacity).0
-}
-
-pub fn get_channel(id: u64) -> Option<Arc<ChannelState>> {
-    let reg = chan_registry().lock().unwrap_or_else(|e| e.into_inner());
-    reg.get(id as usize).cloned()
+    Arc::new(ChannelState::new(cap))
 }
 
 #[inline]
-pub fn make_chan_handle(id: u64) -> Obj {
-    let mut s = StructData::new(SCHEMA_CHAN_HANDLE, 1, 0);
-    s.inline_scalars[0] = id;
-    Obj::Record(Arc::new(s))
+pub fn make_chan_handle(ch: Arc<ChannelState>) -> Obj {
+    Obj::Chan(ch)
+}
+
+#[inline]
+pub fn extract_chan(obj: &Obj) -> Option<Arc<ChannelState>> {
+    match obj.resolved() {
+        Obj::Chan(ch) => Some(Arc::clone(ch)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +327,39 @@ mod tests {
         ch.clear_waker();
         ch.close();
         assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn fail_closes_channel_with_error_and_wakes_waiters() {
+        let ch = Arc::new(ChannelState::new(1));
+        assert!(ch.error().is_none());
+        assert!(ch.try_send(Obj::str("item")));
+        let ch_prod = Arc::clone(&ch);
+        let prod = std::thread::spawn(move || ch_prod.send(Obj::str("dropped")));
+        std::thread::sleep(Duration::from_millis(15));
+
+        assert!(ch.fail(Obj::str("boom")));
+        assert!(!ch.fail(Obj::str("ignored")));
+        assert!(ch.is_closed());
+        assert!(!prod.join().unwrap());
+        assert_eq!(ch.error(), Some(Obj::str("boom")));
+
+        match ch.try_recv_stream() {
+            ChanTryRecv::Item(Obj::Str(s)) => assert_eq!(s.as_str(), "item"),
+            _ => panic!("expected queued item before fail"),
+        }
+        assert!(matches!(ch.try_recv_stream(), ChanTryRecv::Closed));
+    }
+
+    #[test]
+    fn dropped_channel_releases_state_and_queued_items() {
+        let ch = open_channel_arc(4);
+        assert!(ch.try_send(Obj::str("queued")));
+        let weak = Arc::downgrade(&ch);
+        let handle = make_chan_handle(ch);
+        assert!(weak.upgrade().is_some());
+        assert!(extract_chan(&handle).is_some());
+        drop(handle);
+        assert!(weak.upgrade().is_none());
     }
 }

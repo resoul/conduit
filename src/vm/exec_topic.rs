@@ -72,14 +72,14 @@ impl Vm {
             }
             TOPIC_SUBSCRIBE => {
                 let cap = self.scalars[s_base + c as usize] as i64;
-                let chan_id = if let Some(t) = self.extract_topic_opt(o_base, b, "Topic.subscribe()")? {
+                let ch = if let Some(t) = self.extract_topic_opt(o_base, b, "Topic.subscribe()")? {
                     t.subscribe(cap)
                 } else {
-                    let (id, ch) = open_channel_arc(cap.max(1));
+                    let ch = open_channel_arc(cap.max(1));
                     ch.close();
-                    id
+                    ch
                 };
-                self.objs[o_base + a as usize] = make_chan_handle(chan_id);
+                self.objs[o_base + a as usize] = make_chan_handle(ch);
             }
             TOPIC_JOIN => {
                 let topic = self.extract_topic_opt(o_base, b, "Topic.join()")?;

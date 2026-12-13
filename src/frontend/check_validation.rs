@@ -83,6 +83,7 @@ pub(crate) fn build_validation_plans(
                     || ann.target.starts_with("schedule.")
                     || ann.target.starts_with("app.")
                     || ann.target.starts_with("db.")
+                    || ann.target.starts_with("proto.")
                     || matches!(ann.target.as_str(), "flag" | "opt" | "arg" | "rest" | "cmd" | "group")
                 {
                     continue;

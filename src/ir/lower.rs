@@ -563,6 +563,36 @@ impl<'a> ModuleCompiler<'a> {
                 jobs,
             });
         }
+        for svc in &self.checked.grpc_services {
+            let mut methods = Vec::with_capacity(svc.methods.len());
+            for m in &svc.methods {
+                let func_id = *self
+                    .checked
+                    .func_by_name
+                    .get(&m.fn_name)
+                    .ok_or_else(|| format!("gRPC method function '{}' missing", m.fn_name))?;
+                methods.push(crate::proto::schema::GrpcMethodPlan {
+                    name: m.name.clone(),
+                    full_path: m.full_path.clone(),
+                    func_id,
+                    mode: m.mode,
+                    req_msg_id: m.req_msg_id,
+                    resp_msg_id: m.resp_msg_id,
+                    has_ctx: m.has_ctx,
+                    req_type_name: m.req_type_name.clone(),
+                    resp_type_name: m.resp_type_name.clone(),
+                });
+            }
+            self.module
+                .grpc_services
+                .push(crate::proto::schema::GrpcServicePlan {
+                    name: svc.name.clone(),
+                    package: svc.package.clone(),
+                    methods,
+                    schema: svc.schema.clone(),
+                    error_statuses: svc.error_statuses.clone(),
+                });
+        }
         for app in &self.checked.app_plans {
             let env_plan_idx = app
                 .config_struct
@@ -586,6 +616,26 @@ impl<'a> ModuleCompiler<'a> {
                         .position(|(n, _)| n == sname)
                         .map(|i| i as u16)
                 });
+            let grpc_service_indices: Vec<u16> = app
+                .grpc_services
+                .iter()
+                .filter_map(|(sname, _)| {
+                    self.module
+                        .grpc_services
+                        .iter()
+                        .position(|gs| gs.name == *sname)
+                        .map(|i| i as u16)
+                })
+                .collect();
+            let grpc_addr = if grpc_service_indices.is_empty() {
+                None
+            } else {
+                app.http_addr.clone().or_else(|| {
+                    app.grpc_services
+                        .iter()
+                        .find_map(|(_, a)| a.clone())
+                })
+            };
             let on_start_funcs = app
                 .on_start_handlers
                 .iter()
@@ -602,6 +652,8 @@ impl<'a> ModuleCompiler<'a> {
                 http_addr: app.http_addr.clone(),
                 metrics_path: app.metrics_path.clone(),
                 schedule_idx,
+                grpc_addr,
+                grpc_service_indices,
                 shutdown_ms: app.shutdown_ms,
                 on_start_funcs,
                 on_stop_funcs,

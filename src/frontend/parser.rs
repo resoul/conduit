@@ -188,15 +188,20 @@ impl Parser {
                 true,
             ));
         }
-        if !item_annotations.is_empty() && !matches!(tok.kind, TokenKind::KwStruct | TokenKind::KwError) {
+        let is_service_kw = matches!(&tok.kind, TokenKind::Ident(kw) if kw == "service");
+        if !item_annotations.is_empty()
+            && !matches!(tok.kind, TokenKind::KwStruct | TokenKind::KwError | TokenKind::KwEnum)
+            && !is_service_kw
+        {
             return Err(ParserError {
-                message: "Item annotations (e.g. '@db.table(...)', '@http.status(...)') are only allowed on struct or error declarations"
+                message: "Item annotations (e.g. '@db.table(...)', '@http.status(...)', '@proto.package(...)') are only allowed on service, struct, enum, or error declarations"
                     .to_string(),
                 span: item_annotations[0].span,
             });
         }
         let mut item = match &tok.kind {
             TokenKind::Ident(kw) if kw == "interface" => self.parse_interface_item(is_exported),
+            TokenKind::Ident(kw) if kw == "service" => self.parse_service_item(is_exported),
             TokenKind::Ident(kw) if kw == "impl" => {
                 if is_exported {
                     return Err(ParserError {
@@ -1082,6 +1087,10 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let mut annotations = Vec::new();
+            while self.match_token(&TokenKind::At) {
+                annotations.push(self.parse_at_annotation()?);
+            }
             let (v, vspan) = self.expect_ident()?;
             let fields = if self.match_token(&TokenKind::LParen) {
                 let parsed = self.parse_field_list(&TokenKind::RParen)?;
@@ -1105,6 +1114,7 @@ impl Parser {
             variants.push(EnumVariantDef {
                 name: v,
                 fields,
+                annotations,
                 span: vspan,
             });
             self.match_token(&TokenKind::Comma);
@@ -1217,6 +1227,100 @@ impl Parser {
         self.expect(&TokenKind::RBrace)?;
         Ok(Item::new_exported(
             ItemKind::Error { name, fields },
+            start_span,
+            is_exported,
+        ))
+    }
+
+    fn parse_service_item(&mut self, is_exported: bool) -> Result<Item, ParserError> {
+        let start_span = self.bump().span; // consume 'service'
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let tok = self.peek().clone();
+            match &tok.kind {
+                TokenKind::Ident(kw) if kw == "rpc" => {}
+                _ => {
+                    return Err(ParserError {
+                        message: format!(
+                            "Expected 'rpc' declaration inside service '{}', got '{:?}'",
+                            name, tok.kind
+                        ),
+                        span: tok.span,
+                    });
+                }
+            }
+            let rpc_span = self.bump().span; // consume 'rpc'
+            let (mname, _) = self.expect_ident()?;
+            self.expect(&TokenKind::LParen)?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let (pname, pspan) = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let is_stream = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "stream")
+                    && !matches!(
+                        self.peek_ahead(1).kind,
+                        TokenKind::Comma
+                            | TokenKind::RParen
+                            | TokenKind::Assign
+                            | TokenKind::Question
+                            | TokenKind::Bar
+                            | TokenKind::Lt
+                    );
+                if is_stream {
+                    self.bump();
+                }
+                let ty = self.parse_type_expr()?;
+                if self.check(&TokenKind::Assign) {
+                    return Err(ParserError {
+                        message: format!(
+                            "RPC parameter '{}' in '{}.{}' cannot specify a default value",
+                            pname, name, mname
+                        ),
+                        span: self.peek().span,
+                    });
+                }
+                params.push(RpcParamDef {
+                    name: pname,
+                    is_stream,
+                    ty,
+                    span: pspan,
+                });
+                if !self.match_token(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+            let (ret_stream, ret_type) = if self.match_token(&TokenKind::Arrow) {
+                let is_stream = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "stream")
+                    && !matches!(
+                        self.peek_ahead(1).kind,
+                        TokenKind::LBrace
+                            | TokenKind::Question
+                            | TokenKind::Bar
+                            | TokenKind::Lt
+                    );
+                if is_stream {
+                    self.bump();
+                }
+                (is_stream, Some(self.parse_type_expr()?))
+            } else {
+                (false, None)
+            };
+            let body = self.parse_block()?;
+            methods.push(RpcMethodDef {
+                name: mname,
+                params,
+                ret_stream,
+                ret_type,
+                body,
+                span: rpc_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Item::new_exported(
+            ItemKind::Service(ServiceDef { name, methods }),
             start_span,
             is_exported,
         ))

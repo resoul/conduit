@@ -1179,7 +1179,7 @@ impl Parser {
             let TokenKind::Ident(kw) = &tok.kind else {
                 return Err(ParserError {
                     message: format!(
-                        "Expected app clause ('config', 'http', 'schedule', 'shutdown', 'on start', or 'on stop'), got '{:?}'",
+                        "Expected app clause ('config', 'http', 'grpc', 'schedule', 'shutdown', 'on start', or 'on stop'), got '{:?}'",
                         tok.kind
                     ),
                     span: tok.span,
@@ -1239,6 +1239,29 @@ impl Parser {
                     FieldAnnotation {
                         target: "app.http".to_string(),
                         args: vec![ident_expr(router_name, rspan), str_expr(addr, aspan)],
+                        span,
+                    }
+                }
+                "grpc" => {
+                    let (svc_name, sspan) = self.expect_ident()?;
+                    let mut args = vec![ident_expr(svc_name, sspan)];
+                    if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "on") {
+                        self.bump();
+                        let aspan = self.peek().span;
+                        let Some(addr) = self.try_take_string() else {
+                            return Err(ParserError {
+                                message: format!(
+                                    "Expected listen address string after 'on' in app '{}'",
+                                    name
+                                ),
+                                span: aspan,
+                            });
+                        };
+                        args.push(str_expr(addr, aspan));
+                    }
+                    FieldAnnotation {
+                        target: "app.grpc".to_string(),
+                        args,
                         span,
                     }
                 }
@@ -1335,7 +1358,7 @@ impl Parser {
                 other => {
                     return Err(ParserError {
                         message: format!(
-                            "Unknown app clause '{}' in app '{}' (expected 'config', 'http', 'schedule', 'shutdown', 'on start', or 'on stop')",
+                            "Unknown app clause '{}' in app '{}' (expected 'config', 'http', 'grpc', 'schedule', 'shutdown', 'on start', or 'on stop')",
                             other, name
                         ),
                         span: tok.span,

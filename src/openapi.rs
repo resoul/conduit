@@ -110,6 +110,14 @@ pub fn format_routes(
     checked: &CheckedProgram,
     router_filter: Option<&str>,
 ) -> Result<String, String> {
+    if checked.http_router_plans.is_empty() && !checked.grpc_services.is_empty() && router_filter.is_none() {
+        let mut out = String::new();
+        append_grpc_routes(checked, &mut out);
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        return Ok(out);
+    }
     let routers = select_routers(checked, router_filter)?;
     let mut out = String::new();
 
@@ -249,10 +257,49 @@ pub fn format_routes(
         }
     }
 
+    if router_filter.is_none() && !checked.grpc_services.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        append_grpc_routes(checked, &mut out);
+    }
+
     if out.ends_with('\n') {
         out.pop();
     }
     Ok(out)
+}
+
+fn append_grpc_routes(checked: &CheckedProgram, out: &mut String) {
+    for (s_idx, svc) in checked.grpc_services.iter().enumerate() {
+        if s_idx > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "service {} (package {})", svc.name, svc.package);
+        for m in &svc.methods {
+            let req_disp = if m.mode.req_is_stream() {
+                format!("stream {}", m.req_type_name)
+            } else {
+                m.req_type_name.clone()
+            };
+            let resp_disp = if m.mode.resp_is_stream() {
+                format!("stream {}", m.resp_type_name)
+            } else {
+                m.resp_type_name.clone()
+            };
+            let _ = writeln!(
+                out,
+                "  RPC {}  {}  {} -> {}",
+                m.full_path,
+                m.mode.label(),
+                req_disp,
+                resp_disp
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

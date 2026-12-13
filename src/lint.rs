@@ -251,7 +251,7 @@ impl<'a> Linter<'a> {
                 ItemKind::Func {
                     name, params, body, ..
                 } => {
-                    if is_synthetic_name(name) {
+                    if is_synthetic_name(name) && !name.starts_with("__grpc_") {
                         continue;
                     }
                     self.lint_func(params, body);
@@ -960,6 +960,20 @@ impl<'a> Linter<'a> {
                 }
                 self.scan_raw_block(&job.body, used);
             }
+            ItemKind::Service(svc) => {
+                for m in &svc.methods {
+                    for p in &m.params {
+                        collect_type_expr_roots(&p.ty, used);
+                    }
+                    if let Some(rt) = &m.ret_type {
+                        collect_type_expr_roots(rt, used);
+                    }
+                    if m.ret_stream {
+                        self.warn_inline_stream_loop_send(&svc.name, &m.name, &m.body);
+                    }
+                    self.scan_raw_block(&m.body, used);
+                }
+            }
             ItemKind::Query(q) => {
                 used.insert(q.model_name.clone());
                 for p in &q.params {
@@ -982,6 +996,100 @@ impl<'a> Linter<'a> {
                 }
             }
             ItemKind::Import { .. } => {}
+        }
+    }
+
+    fn warn_inline_stream_loop_send(&mut self, svc_name: &str, rpc_name: &str, block: &Block) {
+        fn find_loop_send_span(block: &Block, loop_depth: usize) -> Option<Span> {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    StmtKind::Spawn(_) => continue,
+                    StmtKind::Return(_) => return None,
+                    StmtKind::While { body, .. } | StmtKind::ForIn { body, .. } => {
+                        if let Some(sp) = find_loop_send_span(body, loop_depth + 1) {
+                            return Some(sp);
+                        }
+                    }
+                    StmtKind::If {
+                        then_block,
+                        else_block,
+                        ..
+                    }
+                    | StmtKind::IfLet {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        if let Some(sp) = find_loop_send_span(then_block, loop_depth) {
+                            return Some(sp);
+                        }
+                        if let Some(eb) = else_block
+                            && let Some(sp) = find_loop_send_span(eb, loop_depth)
+                        {
+                            return Some(sp);
+                        }
+                    }
+                    StmtKind::Guard { else_block, .. }
+                    | StmtKind::GuardLet { else_block, .. } => {
+                        if let Some(sp) = find_loop_send_span(else_block, loop_depth) {
+                            return Some(sp);
+                        }
+                    }
+                    StmtKind::Switch { cases, .. } => {
+                        for c in cases {
+                            if let Some(sp) = find_loop_send_span(&c.body, loop_depth) {
+                                return Some(sp);
+                            }
+                        }
+                    }
+                    StmtKind::Expr(expr)
+                    | StmtKind::Define { value: expr, .. }
+                    | StmtKind::DestructureDefine { value: expr, .. } => {
+                        if loop_depth > 0 && expr_calls_send(expr) {
+                            return Some(expr.span);
+                        }
+                    }
+                    StmtKind::VarDecl { init: Some(expr), .. }
+                    | StmtKind::Assign { value: expr, .. }
+                        if loop_depth > 0 && expr_calls_send(expr) =>
+                    {
+                        return Some(expr.span);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn expr_calls_send(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    if let ExprKind::Member { field, .. } = &callee.kind
+                        && field == "send"
+                    {
+                        return true;
+                    }
+                    expr_calls_send(callee) || args.iter().any(expr_calls_send)
+                }
+                ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => expr_calls_send(expr),
+                ExprKind::Binary { left, right, .. } => {
+                    expr_calls_send(left) || expr_calls_send(right)
+                }
+                _ => false,
+            }
+        }
+
+        if let Some(sp) = find_loop_send_span(block, 0) {
+            self.emit(
+                "grpc-stream-blocking-send",
+                LintSeverity::Warning,
+                sp,
+                format!(
+                    "Calling 'send()' in a loop before 'return' inside streaming RPC '{}.{}' can deadlock on bounded channels",
+                    svc_name, rpc_name
+                ),
+                Some("Move the producer loop into 'spawn { ... }' and return the channel immediately".to_string()),
+            );
         }
     }
 

@@ -1,0 +1,105 @@
+import * as app from "cdt.app"
+import * as chan from "cdt.chan"
+import * as grpc from "cdt.grpc"
+import * as http from "cdt.http"
+import * as validation from "cdt.validation"
+
+enum Priority {
+    @proto.tag(0) Normal
+    @proto.tag(1) High
+}
+
+@grpc.status("NOT_FOUND")
+error TaskNotFound {
+    message: String
+}
+
+struct CreateTaskReq {
+    @proto.tag(1) @validation.min_len(1) title: String
+    @proto.tag(2) priority: Priority
+}
+
+struct Task {
+    @proto.tag(1) id: String
+    @proto.tag(2) title: String
+    @proto.tag(3) priority: Priority
+}
+
+struct StreamQuery {
+    @proto.tag(1) count: Int
+}
+
+@proto.package("tasks.v1")
+service Tasks {
+    rpc CreateTask(req: CreateTaskReq) -> Task | TaskNotFound {
+        if req.title == "missing" {
+            return TaskNotFound(message: "task template not found")
+        }
+        return Task(id: "t-1", title: req.title, priority: req.priority)
+    }
+
+    rpc WatchTasks(q: StreamQuery) -> stream Task {
+        ch := chan.open<Task>(4)
+        spawn {
+            var i = 0
+            while i < q.count {
+                ch.send(Task(id: "t-{i}", title: "task-{i}", priority: Priority.Normal))
+                i += 1
+            }
+            ch.close()
+        }
+        return ch
+    }
+
+    rpc InspectMeta(q: StreamQuery, ctx: grpc.Context) -> Task {
+        trace := ctx.metadata("x-request-id") ?? "local"
+        return Task(id: "t-{trace}", title: "count={q.count}", priority: Priority.Normal)
+    }
+}
+
+func health(_req: http.Request) -> http.Response {
+    return http.text("ok")
+}
+
+router Api {
+    get "/health" => health
+}
+
+app TaskService {
+    http Api on "127.0.0.1:8080"
+    grpc Tasks
+    shutdown 5s
+}
+
+export func main() -> Void | app.AppError {
+    app.run<TaskService>()?
+}
+
+test "gRPC CreateTask handles success and mapped error" {
+    ok := Tasks.CreateTask(CreateTaskReq(title: "ship v0.5.0", priority: Priority.High))
+    switch ok {
+        case Task(t):
+            assert_eq(t.title, "ship v0.5.0")
+            assert_eq(t.priority, Priority.High)
+        case TaskNotFound(err):
+            fail("unexpected error: {err.message}")
+    }
+
+    missing := Tasks.CreateTask(CreateTaskReq(title: "missing", priority: Priority.Normal))
+    switch missing {
+        case Task(_t):
+            fail("expected TaskNotFound")
+        case TaskNotFound(err):
+            assert_eq(err.message, "task template not found")
+    }
+}
+
+test "gRPC WatchTasks streams items and closes" {
+    ch := Tasks.WatchTasks(StreamQuery(count: 3))
+    var count = 0
+    for item in ch {
+        assert_eq(item.id, "t-{count}")
+        count += 1
+    }
+    assert_eq(count, 3)
+}

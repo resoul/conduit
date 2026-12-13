@@ -854,12 +854,15 @@ mod imp {
         },
     }
 
+    pub(crate) type H2HandoffFn<P> = Box<dyn Fn(TcpStream, Vec<u8>, IpAddr, P) + Send>;
+
     struct ReactorConn<P> {
         stream: TcpStream,
         fd: RawFd,
         peer_ip: IpAddr,
         _permit: P,
         req_count: usize,
+        h2_done: bool,
         pending_read: Vec<u8>,
         armed_read: bool,
         armed_write: bool,
@@ -905,6 +908,7 @@ mod imp {
         in_flight: usize,
         waker: ReactorWaker,
         stream_ready: Arc<Mutex<Vec<u64>>>,
+        h2_handoff: Option<H2HandoffFn<P>>,
     }
 
     impl<P> Reactor<P> {
@@ -942,6 +946,23 @@ mod imp {
         fn clear_deadline(&mut self, token: u64) {
             if let Some(conn) = self.conns.get_mut(&token) {
                 conn.deadline_gen = conn.deadline_gen.wrapping_add(1);
+            }
+        }
+
+        fn handoff_h2(&mut self, token: u64, trailing: Vec<u8>) {
+            let Some(conn) = self.conns.remove(&token) else {
+                return;
+            };
+            self.poller
+                .deregister(conn.fd, conn.armed_read, conn.armed_write);
+            if self.conns.is_empty() {
+                self.deadlines.clear();
+            } else {
+                self.maybe_compact_deadlines();
+            }
+            let _ = conn.stream.set_nonblocking(false);
+            if let Some(ref cb) = self.h2_handoff {
+                cb(conn.stream, trailing, conn.peer_ip, conn._permit);
             }
         }
 
@@ -1870,8 +1891,10 @@ mod imp {
                 Close,
                 Error(i64, String),
                 Dispatch(ParsedHttpHead, Vec<u8>),
+                HandoffH2(Vec<u8>),
             }
 
+            let h2_handoff_enabled = self.h2_handoff.is_some();
             let mut slice = chunk;
             while !slice.is_empty() {
                 let step = {
@@ -1900,69 +1923,117 @@ mod imp {
                                 buf.extend_from_slice(&slice[..take]);
                                 let rest = &slice[take..];
 
-                                let search_from = prev_len.saturating_sub(3);
-                                if let Some(rel_end) = find_crlf_crlf(&buf[search_from..]) {
-                                    let head_end = search_from + rel_end;
-                                    if has_bare_lf(&buf[prev_len..head_end], prev_byte) {
-                                        Step::Error(
-                                            400,
-                                            "Bare LF in HTTP request".to_string(),
-                                        )
-                                    } else {
-                                        match parse_http_head_with_limit(&buf[..head_end - 4], self.cfg.max_body) {
-                                            Ok(head) => {
-                                                let mut extra = buf.split_off(head_end);
-                                                if !rest.is_empty() {
-                                                    extra.extend_from_slice(rest);
-                                                }
-                                                slice = &[];
-                                                if head.content_length == 0 {
-                                                    if !extra.is_empty() {
-                                                        conn.pending_read.extend_from_slice(&extra);
-                                                    }
-                                                    Step::Dispatch(head, Vec::new())
-                                                } else {
-                                                    let mut body = Vec::with_capacity(
-                                                        head.content_length.min(BODY_INITIAL_CAP),
-                                                    );
-                                                    let body_take =
-                                                        extra.len().min(head.content_length);
-                                                    body.extend_from_slice(&extra[..body_take]);
-                                                    if extra.len() > body_take {
-                                                        conn.pending_read
-                                                            .extend_from_slice(&extra[body_take..]);
-                                                    }
-                                                    let remaining =
-                                                        head.content_length - body.len();
-                                                    if remaining == 0 {
-                                                        Step::Dispatch(head, body)
-                                                    } else {
-                                                        let body_dl = now + self.cfg.body_timeout;
-                                                        conn.phase = ConnPhase::ReadingBody {
-                                                            head,
-                                                            body,
-                                                            remaining,
-                                                            deadline: body_dl,
-                                                        };
-                                                        Step::Continue(Some(body_dl))
-                                                    }
-                                                }
+                                let mut force_full_scan = false;
+                                let h2_step = if h2_handoff_enabled
+                                    && conn.req_count == 0
+                                    && !conn.h2_done
+                                {
+                                    let preface = crate::native::http2::PREFACE;
+                                    let cmp_len = buf.len().min(preface.len());
+                                    if buf[..cmp_len] == preface[..cmp_len] {
+                                        if buf.len() < preface.len() {
+                                            slice = rest;
+                                            Some(Step::Continue(armed_dl))
+                                        } else {
+                                            let mut trailing = buf.split_off(preface.len());
+                                            if !rest.is_empty() {
+                                                trailing.extend_from_slice(rest);
                                             }
-                                            Err(ReadHttpError::TooLarge) => Step::Error(
-                                                413,
-                                                "Payload Too Large".to_string(),
-                                            ),
-                                            Err(ReadHttpError::Bad(msg)) => Step::Error(400, msg),
-                                            Err(_) => Step::Close,
+                                            slice = &[];
+                                            Some(Step::HandoffH2(trailing))
                                         }
+                                    } else {
+                                        conn.h2_done = true;
+                                        force_full_scan = prev_len > 0;
+                                        None
                                     }
-                                } else if has_bare_lf(&buf[prev_len..], prev_byte) {
-                                    Step::Error(400, "Bare LF in HTTP request".to_string())
-                                } else if buf.len() >= MAX_HEADER_BYTES {
-                                    Step::Error(413, "Payload Too Large".to_string())
                                 } else {
-                                    slice = rest;
-                                    Step::Continue(armed_dl)
+                                    None
+                                };
+
+                                if let Some(s) = h2_step {
+                                    s
+                                } else {
+                                    let search_from = if force_full_scan {
+                                        0
+                                    } else {
+                                        prev_len.saturating_sub(3)
+                                    };
+                                    let bare_from = if force_full_scan { 0 } else { prev_len };
+                                    let bare_prev = if force_full_scan { None } else { prev_byte };
+                                    if let Some(rel_end) = find_crlf_crlf(&buf[search_from..]) {
+                                        let head_end = search_from + rel_end;
+                                        if has_bare_lf(&buf[bare_from..head_end], bare_prev) {
+                                            Step::Error(
+                                                400,
+                                                "Bare LF in HTTP request".to_string(),
+                                            )
+                                        } else {
+                                            match parse_http_head_with_limit(
+                                                &buf[..head_end - 4],
+                                                self.cfg.max_body,
+                                            ) {
+                                                Ok(head) => {
+                                                    let mut extra = buf.split_off(head_end);
+                                                    if !rest.is_empty() {
+                                                        extra.extend_from_slice(rest);
+                                                    }
+                                                    slice = &[];
+                                                    if head.content_length == 0 {
+                                                        if !extra.is_empty() {
+                                                            conn.pending_read
+                                                                .extend_from_slice(&extra);
+                                                        }
+                                                        Step::Dispatch(head, Vec::new())
+                                                    } else {
+                                                        let mut body = Vec::with_capacity(
+                                                            head.content_length
+                                                                .min(BODY_INITIAL_CAP),
+                                                        );
+                                                        let body_take =
+                                                            extra.len().min(head.content_length);
+                                                        body.extend_from_slice(&extra[..body_take]);
+                                                        if extra.len() > body_take {
+                                                            conn.pending_read
+                                                                .extend_from_slice(
+                                                                    &extra[body_take..],
+                                                                );
+                                                        }
+                                                        let remaining =
+                                                            head.content_length - body.len();
+                                                        if remaining == 0 {
+                                                            Step::Dispatch(head, body)
+                                                        } else {
+                                                            let body_dl =
+                                                                now + self.cfg.body_timeout;
+                                                            conn.phase = ConnPhase::ReadingBody {
+                                                                head,
+                                                                body,
+                                                                remaining,
+                                                                deadline: body_dl,
+                                                            };
+                                                            Step::Continue(Some(body_dl))
+                                                        }
+                                                    }
+                                                }
+                                                Err(ReadHttpError::TooLarge) => Step::Error(
+                                                    413,
+                                                    "Payload Too Large".to_string(),
+                                                ),
+                                                Err(ReadHttpError::Bad(msg)) => {
+                                                    Step::Error(400, msg)
+                                                }
+                                                Err(_) => Step::Close,
+                                            }
+                                        }
+                                    } else if has_bare_lf(&buf[bare_from..], bare_prev) {
+                                        Step::Error(400, "Bare LF in HTTP request".to_string())
+                                    } else if buf.len() >= MAX_HEADER_BYTES {
+                                        Step::Error(413, "Payload Too Large".to_string())
+                                    } else {
+                                        slice = rest;
+                                        Step::Continue(armed_dl)
+                                    }
                                 }
                             }
                         }
@@ -2013,6 +2084,10 @@ mod imp {
                     }
                     Step::Dispatch(head, body) => {
                         self.dispatch_request(token, head, body, now, stop_flag, job_tx);
+                        return;
+                    }
+                    Step::HandoffH2(trailing) => {
+                        self.handoff_h2(token, trailing);
                         return;
                     }
                 }
@@ -2434,6 +2509,7 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_http_reactor<P, FAcquire, FReject>(
         listener: TcpListener,
@@ -2446,6 +2522,38 @@ mod imp {
         job_tx: ReactorJobDispatch,
         res_rx: mpsc::Receiver<ReactorResponse>,
         wake_pair: ReactorWakePair,
+    ) where
+        FAcquire: Fn(IpAddr) -> Option<P>,
+        FReject: Fn(TcpStream),
+    {
+        run_http_reactor_with_h2(
+            listener,
+            stop_flag,
+            server_cancel,
+            cfg,
+            acquire_permit,
+            reject_503,
+            is_fatal_accept,
+            job_tx,
+            res_rx,
+            wake_pair,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_http_reactor_with_h2<P, FAcquire, FReject>(
+        listener: TcpListener,
+        stop_flag: Arc<AtomicBool>,
+        server_cancel: crate::vm::CancelToken,
+        cfg: ReactorConfig,
+        acquire_permit: FAcquire,
+        reject_503: FReject,
+        is_fatal_accept: fn(&io::Error) -> bool,
+        job_tx: ReactorJobDispatch,
+        res_rx: mpsc::Receiver<ReactorResponse>,
+        wake_pair: ReactorWakePair,
+        h2_handoff: Option<H2HandoffFn<P>>,
     ) where
         FAcquire: Fn(IpAddr) -> Option<P>,
         FReject: Fn(TcpStream),
@@ -2478,6 +2586,7 @@ mod imp {
             in_flight: 0,
             waker,
             stream_ready: Arc::new(Mutex::new(Vec::new())),
+            h2_handoff,
         };
 
         let mut events = [PollEvent {
@@ -2572,6 +2681,7 @@ mod imp {
                                             peer_ip: peer_addr.ip(),
                                             _permit: permit,
                                             req_count: 0,
+                                            h2_done: false,
                                             pending_read: Vec::new(),
                                             armed_read: true,
                                             armed_write: false,
@@ -3513,6 +3623,6 @@ mod imp {
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) use imp::{
-    ReactorConfig, ReactorFileBody, ReactorJob, ReactorJobDispatch, ReactorResponse,
-    ReactorWakePair, ReactorWsUpgrade, run_http_reactor,
+    H2HandoffFn, ReactorConfig, ReactorFileBody, ReactorJob, ReactorJobDispatch, ReactorResponse,
+    ReactorWakePair, ReactorWsUpgrade, run_http_reactor_with_h2,
 };

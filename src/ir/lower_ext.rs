@@ -10,8 +10,10 @@ use crate::native::lock::*;
 use crate::native::mail::*;
 use crate::native::redis::*;
 use crate::native::topic::*;
+use crate::vm::exec_grpc::{GRPC_CTX_CANCELLED, GRPC_CTX_DEADLINE_MS, GRPC_CTX_METADATA, GRPC_CTX_PEER};
 use crate::vm::opcode::{
-    EXT_CACHE_OP, EXT_CHAN_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_MAIL_OP, EXT_REDIS_OP, EXT_TOPIC_OP, Op,
+    EXT_CACHE_OP, EXT_CHAN_OP, EXT_GRPC_OP, EXT_JWT_OP, EXT_LOCK_OP, EXT_MAIL_OP, EXT_REDIS_OP,
+    EXT_TOPIC_OP, Op,
 };
 use crate::vm::value::{
     SCHEMA_CACHE_ERROR, SCHEMA_CACHE_HANDLE, SCHEMA_JWT_ERROR, SCHEMA_LOCK_ERROR,
@@ -987,6 +989,17 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(0)
             }
+            "fail" => {
+                let err_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_CHAN_OP,
+                    aux: CHAN_FAIL,
+                    a: 0,
+                    b: chan_o,
+                    c: err_o,
+                });
+                Ok(0)
+            }
             _ => Err(format!("Unsupported chan.Chan method '.{}()'", method)),
         }
     }
@@ -1279,5 +1292,77 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             _ => Err(format!("Unsupported mail.Client method '.{}()'", method)),
         }
+    }
+
+    // ── cdt.grpc ────────────────────────────────────────────────────────────
+
+    pub(crate) fn lower_grpc_call(&mut self, sym: &str) -> Result<u16, String> {
+        Err(format!("Unsupported cdt.grpc symbol '{}'", sym))
+    }
+
+    pub(crate) fn lower_grpc_scalar_method(
+        &mut self,
+        target: &Expr,
+        method: &str,
+    ) -> Result<u16, String> {
+        if method != "cancelled" {
+            return Err(format!("Unsupported scalar grpc.Context method '.{}()'", method));
+        }
+        let ctx_o = self.lower_obj(target)?;
+        let dst_s = self.alloc_temp_s();
+        self.ops.push(Op::ExtOp {
+            kind: EXT_GRPC_OP,
+            aux: GRPC_CTX_CANCELLED,
+            a: dst_s,
+            b: ctx_o,
+            c: 0,
+        });
+        Ok(dst_s)
+    }
+
+    pub(crate) fn lower_grpc_method(
+        &mut self,
+        type_name: &str,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        if type_name != "Context" {
+            return Err(format!("Unsupported grpc method '{}.{}()'", type_name, method));
+        }
+        let ctx_o = self.lower_obj(target)?;
+        let dst = self.alloc_temp_o();
+        match method {
+            "metadata" => {
+                let name_o = self.lower_obj(&args[0])?;
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_GRPC_OP,
+                    aux: GRPC_CTX_METADATA,
+                    a: dst,
+                    b: ctx_o,
+                    c: name_o,
+                });
+            }
+            "deadline_ms" => {
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_GRPC_OP,
+                    aux: GRPC_CTX_DEADLINE_MS,
+                    a: dst,
+                    b: ctx_o,
+                    c: 0,
+                });
+            }
+            "peer" => {
+                self.ops.push(Op::ExtOp {
+                    kind: EXT_GRPC_OP,
+                    aux: GRPC_CTX_PEER,
+                    a: dst,
+                    b: ctx_o,
+                    c: 0,
+                });
+            }
+            _ => return Err(format!("Unsupported grpc.Context method '.{}()'", method)),
+        }
+        Ok(dst)
     }
 }

@@ -309,6 +309,7 @@ pub(crate) fn register_program_types(
         let mut db_table = None;
         let mut is_http_query = false;
         let mut http_status: Option<u16> = None;
+        let mut grpc_status: Option<i32> = None;
         for it in &program.items {
             let matched_item = match &it.kind {
                 ItemKind::Struct { name: sname, .. } if sname == name => true,
@@ -355,6 +356,17 @@ pub(crate) fn register_program_types(
                         }
                         http_status = Some(*code as u16);
                     }
+                    "grpc.status" => {
+                        if !matches!(it.kind, ItemKind::Error { .. }) {
+                            return Err(format!(
+                                "@grpc.status can only be applied to error declarations (found on '{}')",
+                                name
+                            ));
+                        }
+                        grpc_status = Some(crate::frontend::check_grpc::parse_grpc_status_annotation(
+                            name, ann,
+                        )?);
+                    }
                     _ => {}
                 }
             }
@@ -365,6 +377,9 @@ pub(crate) fn register_program_types(
         }
         if let Some(code) = http_status {
             checked.http_status_by_struct.insert(name.clone(), code);
+        }
+        if let Some(code) = grpc_status {
+            checked.grpc_status_by_error.insert(name.clone(), code);
         }
         checked.structs[*id] = ResolvedStruct {
             schema_id: *id as u32,
@@ -515,6 +530,7 @@ pub(crate) fn register_program_types(
             });
         }
     }
+    crate::frontend::check_grpc::register_service_signatures(program, checked)?;
     Ok(())
 }
 

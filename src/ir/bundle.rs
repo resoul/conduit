@@ -13,6 +13,11 @@ use crate::native::validation::{
     CompiledValidationRule, NestedValidation, ValidationFieldPlan, ValidationStructPlan,
 };
 use crate::native::{JsonDecodePlan, JsonType, StructFieldDef, StructSchema};
+use crate::proto::schema::{
+    GrpcMethodPlan, GrpcServicePlan, ProtoEnumVariant, ProtoField, ProtoFieldType, ProtoMapKey,
+    ProtoMessage, ProtoOneof, ProtoOneofCase, ProtoScalarKind, ProtoSchema, ProtoUnitEnum,
+    RpcMode,
+};
 use crate::vm::opcode::Op;
 use crate::vm::value::{Obj, SCHEMA_BOXED_BOOL, SCHEMA_BOXED_FLOAT, SCHEMA_BOXED_INT};
 
@@ -628,6 +633,11 @@ pub fn encode_bundle(module: &Module, main_fid: u32, main_ret_tag: u8) -> Result
             Some(idx) => { w.u8(1); w.u16(idx); }
             None => w.u8(0),
         }
+        match &a.grpc_addr {
+            Some(addr) => { w.u8(1); w.str(addr); }
+            None => w.u8(0),
+        }
+        w.list(&a.grpc_service_indices, |w, &gidx| { w.u16(gidx); Ok(()) })?;
         w.u64(a.shutdown_ms);
         w.list(&a.on_start_funcs, |w, &fid| { w.u32(fid); Ok(()) })?;
         w.list(&a.on_stop_funcs, |w, &fid| { w.u32(fid); Ok(()) })?;
@@ -654,6 +664,7 @@ pub fn encode_bundle(module: &Module, main_fid: u32, main_ret_tag: u8) -> Result
             Ok(())
         })
     })?;
+    w.list(&module.grpc_services, write_grpc_service)?;
 
     let digest = crate::native::crypto::sha256_bytes(&w.0);
     w.0.extend_from_slice(&digest);
@@ -875,6 +886,8 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
         let http_addr = if r.u8()? == 1 { Some(r.str()?) } else { None };
         let metrics_path = if r.u8()? == 1 { Some(r.str()?) } else { None };
         let schedule_idx = if r.u8()? == 1 { Some(r.u16()?) } else { None };
+        let grpc_addr = if r.u8()? == 1 { Some(r.str()?) } else { None };
+        let grpc_service_indices = r.vec(Reader::u16)?;
         let shutdown_ms = r.u64()?;
         let on_start_funcs = r.vec(Reader::u32)?;
         let on_stop_funcs = r.vec(Reader::u32)?;
@@ -884,6 +897,8 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
             http_addr,
             metrics_path,
             schedule_idx,
+            grpc_addr,
+            grpc_service_indices,
             shutdown_ms,
             on_start_funcs,
             on_stop_funcs,
@@ -920,6 +935,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
             })?,
         })
     })?;
+    module.grpc_services = r.vec(read_grpc_service)?;
 
     if r.pos != payload.len() {
         return Err("Unexpected trailing bytes in bundle".to_string());
@@ -929,6 +945,310 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(Module, u32, u8), String> {
         return Err(format!("Invalid main_fid {} in bundle", main_fid));
     }
     Ok((module, main_fid, main_ret_tag))
+}
+
+fn write_proto_field_type(w: &mut Writer, ty: &ProtoFieldType, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("ProtoFieldType nesting limit exceeded in bundle".to_string());
+    }
+    match ty {
+        ProtoFieldType::Scalar(sk) => {
+            w.u8(0);
+            w.u8(match sk {
+                ProtoScalarKind::Int64 => 0,
+                ProtoScalarKind::Double => 1,
+                ProtoScalarKind::Bool => 2,
+                ProtoScalarKind::String => 3,
+                ProtoScalarKind::Bytes => 4,
+            });
+        }
+        ProtoFieldType::Message(id) => {
+            w.u8(1);
+            w.u32(*id);
+        }
+        ProtoFieldType::Enum(id) => {
+            w.u8(2);
+            w.u32(*id);
+        }
+        ProtoFieldType::Oneof(id) => {
+            w.u8(3);
+            w.u32(*id);
+        }
+        ProtoFieldType::List(inner) => {
+            w.u8(4);
+            write_proto_field_type(w, inner, depth + 1)?;
+        }
+        ProtoFieldType::Map { key, value } => {
+            w.u8(5);
+            w.u8(match key {
+                ProtoMapKey::String => 0,
+                ProtoMapKey::Int64 => 1,
+                ProtoMapKey::Bool => 2,
+            });
+            write_proto_field_type(w, value, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_proto_field_type(r: &mut Reader<'_>, depth: usize) -> Result<ProtoFieldType, String> {
+    if depth > 16 {
+        return Err("ProtoFieldType nesting limit exceeded in bundle".to_string());
+    }
+    match r.u8()? {
+        0 => Ok(ProtoFieldType::Scalar(match r.u8()? {
+            0 => ProtoScalarKind::Int64,
+            1 => ProtoScalarKind::Double,
+            2 => ProtoScalarKind::Bool,
+            3 => ProtoScalarKind::String,
+            4 => ProtoScalarKind::Bytes,
+            tag => return Err(format!("Invalid ProtoScalarKind {} in bundle", tag)),
+        })),
+        1 => Ok(ProtoFieldType::Message(r.u32()?)),
+        2 => Ok(ProtoFieldType::Enum(r.u32()?)),
+        3 => Ok(ProtoFieldType::Oneof(r.u32()?)),
+        4 => Ok(ProtoFieldType::List(Box::new(read_proto_field_type(
+            r,
+            depth + 1,
+        )?))),
+        5 => {
+            let key = match r.u8()? {
+                0 => ProtoMapKey::String,
+                1 => ProtoMapKey::Int64,
+                2 => ProtoMapKey::Bool,
+                tag => return Err(format!("Invalid ProtoMapKey {} in bundle", tag)),
+            };
+            let value = Box::new(read_proto_field_type(r, depth + 1)?);
+            Ok(ProtoFieldType::Map { key, value })
+        }
+        tag => Err(format!("Invalid ProtoFieldType tag {} in bundle", tag)),
+    }
+}
+
+fn write_grpc_service(w: &mut Writer, svc: &GrpcServicePlan) -> Result<(), String> {
+    w.str(&svc.name);
+    w.str(&svc.package);
+    w.list(&svc.methods, |w, m| {
+        w.str(&m.name);
+        w.str(&m.full_path);
+        w.u32(m.func_id);
+        w.u8(match m.mode {
+            RpcMode::Unary => 0,
+            RpcMode::ServerStream => 1,
+            RpcMode::ClientStream => 2,
+            RpcMode::Bidi => 3,
+        });
+        w.u32(m.req_msg_id);
+        w.u32(m.resp_msg_id);
+        w.bool(m.has_ctx);
+        w.str(&m.req_type_name);
+        w.str(&m.resp_type_name);
+        Ok(())
+    })?;
+    w.list(&svc.schema.messages, |w, msg| {
+        w.str(&msg.name);
+        w.u32(msg.schema_id);
+        w.u16(msg.scalar_len);
+        w.u16(msg.obj_len);
+        w.bool(msg.is_wrapper);
+        w.bool(msg.is_empty);
+        w.list(&msg.fields, |w, f| {
+            w.str(&f.name);
+            w.u32(f.tag);
+            w.bool(f.optional);
+            write_proto_field_type(w, &f.ty, 0)?;
+            w.u16(f.slot_idx);
+            w.bool(f.is_scalar_slot);
+            Ok(())
+        })?;
+        w.list(&msg.reserved_tags, |w, &(a, b)| {
+            w.u32(a);
+            w.u32(b);
+            Ok(())
+        })?;
+        w.list(&msg.reserved_names, |w, s| {
+            w.str(s);
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    w.list(&svc.schema.enums, |w, e| {
+        w.str(&e.name);
+        w.list(&e.variants, |w, v| {
+            w.str(&v.name);
+            w.i32(v.tag);
+            w.u64(v.vm_variant_idx);
+            Ok(())
+        })?;
+        w.list(&e.reserved_tags, |w, &(a, b)| {
+            w.u32(a);
+            w.u32(b);
+            Ok(())
+        })?;
+        w.list(&e.reserved_names, |w, s| {
+            w.str(s);
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    w.list(&svc.schema.oneofs, |w, o| {
+        w.str(&o.name);
+        w.str(&o.field_name);
+        w.list(&o.cases, |w, c| {
+            w.str(&c.field_name);
+            w.str(&c.variant_name);
+            w.u32(c.tag);
+            w.u32(c.schema_id);
+            w.u32(c.message_id);
+            Ok(())
+        })?;
+        w.list(&o.reserved_tags, |w, &(a, b)| {
+            w.u32(a);
+            w.u32(b);
+            Ok(())
+        })?;
+        w.list(&o.reserved_names, |w, s| {
+            w.str(s);
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    w.list(&svc.error_statuses, |w, &(sid, code)| {
+        w.u32(sid);
+        w.i32(code);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn read_grpc_service(r: &mut Reader<'_>) -> Result<GrpcServicePlan, String> {
+    let name = r.str()?;
+    let package = r.str()?;
+    let methods = r.vec(|r| {
+        let name = r.str()?;
+        let full_path = r.str()?;
+        let func_id = r.u32()?;
+        let mode = match r.u8()? {
+            0 => RpcMode::Unary,
+            1 => RpcMode::ServerStream,
+            2 => RpcMode::ClientStream,
+            3 => RpcMode::Bidi,
+            tag => return Err(format!("Invalid RpcMode {} in bundle", tag)),
+        };
+        let req_msg_id = r.u32()?;
+        let resp_msg_id = r.u32()?;
+        let has_ctx = r.bool()?;
+        let req_type_name = r.str()?;
+        let resp_type_name = r.str()?;
+        Ok(GrpcMethodPlan {
+            name,
+            full_path,
+            func_id,
+            mode,
+            req_msg_id,
+            resp_msg_id,
+            has_ctx,
+            req_type_name,
+            resp_type_name,
+        })
+    })?;
+    let messages = r.vec(|r| {
+        let name = r.str()?;
+        let schema_id = r.u32()?;
+        let scalar_len = r.u16()?;
+        let obj_len = r.u16()?;
+        let is_wrapper = r.bool()?;
+        let is_empty = r.bool()?;
+        let fields = r.vec(|r| {
+            let name = r.str()?;
+            let tag = r.u32()?;
+            let optional = r.bool()?;
+            let ty = read_proto_field_type(r, 0)?;
+            let slot_idx = r.u16()?;
+            let is_scalar_slot = r.bool()?;
+            Ok(ProtoField {
+                name,
+                tag,
+                optional,
+                ty,
+                slot_idx,
+                is_scalar_slot,
+            })
+        })?;
+        let reserved_tags = r.vec(|r| Ok((r.u32()?, r.u32()?)))?;
+        let reserved_names = r.vec(Reader::str)?;
+        Ok(ProtoMessage {
+            name,
+            schema_id,
+            scalar_len,
+            obj_len,
+            fields,
+            reserved_tags,
+            reserved_names,
+            is_wrapper,
+            is_empty,
+        })
+    })?;
+    let enums = r.vec(|r| {
+        let name = r.str()?;
+        let variants = r.vec(|r| {
+            let name = r.str()?;
+            let tag = r.i32()?;
+            let vm_variant_idx = r.u64()?;
+            Ok(ProtoEnumVariant {
+                name,
+                tag,
+                vm_variant_idx,
+            })
+        })?;
+        let reserved_tags = r.vec(|r| Ok((r.u32()?, r.u32()?)))?;
+        let reserved_names = r.vec(Reader::str)?;
+        Ok(ProtoUnitEnum {
+            name,
+            variants,
+            reserved_tags,
+            reserved_names,
+        })
+    })?;
+    let oneofs = r.vec(|r| {
+        let name = r.str()?;
+        let field_name = r.str()?;
+        let cases = r.vec(|r| {
+            let field_name = r.str()?;
+            let variant_name = r.str()?;
+            let tag = r.u32()?;
+            let schema_id = r.u32()?;
+            let message_id = r.u32()?;
+            Ok(ProtoOneofCase {
+                field_name,
+                variant_name,
+                tag,
+                schema_id,
+                message_id,
+            })
+        })?;
+        let reserved_tags = r.vec(|r| Ok((r.u32()?, r.u32()?)))?;
+        let reserved_names = r.vec(Reader::str)?;
+        Ok(ProtoOneof {
+            name,
+            field_name,
+            cases,
+            reserved_tags,
+            reserved_names,
+        })
+    })?;
+    let error_statuses = r.vec(|r| Ok((r.u32()?, r.i32()?)))?;
+    Ok(GrpcServicePlan {
+        name,
+        package,
+        methods,
+        schema: ProtoSchema {
+            messages,
+            enums,
+            oneofs,
+        },
+        error_statuses,
+    })
 }
 
 fn find_macho_load_cmd(buf: &[u8], target_cmd: u32) -> Option<usize> {

@@ -7,6 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
+### Added
+
+* **Zero-Dependency Server-Side gRPC + Protobuf + HTTP/2 (`h2c`) + HPACK (`cdt.grpc`)**:
+  * Added declarative `service` blocks, `rpc` endpoints across all four streaming modes (unary, server-streaming, client-streaming, bidirectional), `stream T` sugar (`Chan<T>`), `grpc.Context` (`metadata`, `deadline_ms`, `cancelled`, `peer`), and `app { grpc Svc [on "addr"] }` lifecycle integration (`src/frontend/check_grpc.rs`, `src/vm/exec_grpc.rs`, `src/vm/exec_app.rs`).
+  * Added explicit wire-safety annotations (`@proto.package`, `@proto.tag`, `@proto.reserved`, `@grpc.status`), zero-codegen schema & codec (`src/proto/{wire,schema,codec,render}.rs`), `.cdtb` bundle persistence & validation (`src/ir/{mod,lower,bundle}.rs`), and `Chan.fail(err)` (`src/native/chan.rs`) for midstream and initial gRPC error delivery.
+  * Implemented full RFC 7541 HPACK (`src/native/hpack.rs`), RFC 9113 HTTP/2 (`h2c`) server transport (`src/native/http2.rs`) with bounded output queues, flow-control windows, two-phase `GOAWAY` shutdown, and DoS protections (CVE-2023-44487 rapid reset, `CONTINUATION`/`PING`/`SETTINGS`/empty-`DATA` flood limits, HPACK bomb & zero-`WINDOW_UPDATE` rejection), plus gRPC framing/status helpers (`src/native/grpc.rs`).
+  * Added shared TCP port protocol detection (`h2c` 24-byte preface handoff alongside HTTP/1.1, SSE, and WebSockets in `src/native/http_reactor.rs` and `src/vm/exec_http.rs`) and HTTP/1.1 `404` fallback on gRPC-only ports.
+  * Added `conduit proto <file.cdt> [-o <file.proto> | --out-dir <dir>]` deterministic proto3 renderer (multi-package directory export), `conduit routes` RPC listing, `grpc-stream-blocking-send` lint (`src/lint.rs`), LSP completion/hover (`src/lsp.rs`, `src/lsp_docs.rs`), and 4 libFuzzer targets (`hpack_decode`, `h2_frames`, `grpc_framing`, `proto_decode_schema` in `fuzz/Cargo.toml` and `.github/workflows/security.yml`).
+  * Removed the global channel registry (`Obj::Chan(Arc<ChannelState>)`), preserved `END_STREAM` on full `H2Body` queues, unified VM/sleep/channel/window cancellation with request arrival deadlines and bounded worker shutdown, and prioritized `pump_err` over generic cancellation in bidi streams.
+
+### Tests & Documentation
+
+* Added unit suites for proto wire/schema/codec/render, HPACK, HTTP/2 & DoS scenarios, gRPC framing/status, and `Chan.fail`, plus end-to-end loopback/bundle/CLI suite in `tests/grpc_e2e.rs` and example project in `examples/grpc/`.
+* Added `docs/src/library/grpc.md`, updated `README.md`, `docs/src/library/{chan,app,index}.md`, `docs/src/SUMMARY.md`, `docs/.vitepress/config.ts`, `docs/src/security.md`, TextMate grammar (`editors/textmate/`), and bumped version to `0.5.0`.
+
 ## [0.4.8] - 2026-12-10
 
 ### Added

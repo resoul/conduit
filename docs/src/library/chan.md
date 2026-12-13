@@ -44,6 +44,7 @@ func main() -> Void {
 | `try_recv` | `() -> T?` | Non-blocking receive; returns `nil` immediately if empty |
 | `recv_timeout` | `(timeout_ms: Int) -> T?` | Waits up to `timeout_ms` milliseconds for an element (`nil` on timeout or closed & empty) |
 | `close` | `() -> Void` | Marks the channel closed and wakes all waiting senders and receivers |
+| `fail` | `(err: Error) -> Bool` | Closes the channel and attaches a typed failure for downstream consumers (e.g. gRPC stream trailers) |
 | `len` | `() -> Int` | Number of queued items currently in the channel |
 | `cap` | `() -> Int` | Buffer capacity (`0` if unbounded) |
 | `is_empty` | `() -> Bool` | `true` if `len() == 0` |

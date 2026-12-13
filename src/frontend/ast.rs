@@ -312,7 +312,32 @@ pub struct ImportSpecifier {
 pub struct EnumVariantDef {
     pub name: String,
     pub fields: Vec<FieldDef>,
+    pub annotations: Vec<FieldAnnotation>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcParamDef {
+    pub name: String,
+    pub is_stream: bool,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcMethodDef {
+    pub name: String,
+    pub params: Vec<RpcParamDef>,
+    pub ret_stream: bool,
+    pub ret_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceDef {
+    pub name: String,
+    pub methods: Vec<RpcMethodDef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -402,6 +427,7 @@ pub enum ItemKind {
     },
     Query(Box<QuerySpec>),
     Job(Box<JobSpec>),
+    Service(ServiceDef),
 }
 
 #[derive(Debug, Clone, PartialEq)]

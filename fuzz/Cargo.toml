@@ -103,3 +103,31 @@ path = "fuzz_targets/mail_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hpack_decode"
+path = "fuzz_targets/hpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_frames"
+path = "fuzz_targets/h2_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpc_framing"
+path = "fuzz_targets/grpc_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_decode_schema"
+path = "fuzz_targets/proto_decode_schema.rs"
+test = false
+doc = false
+bench = false

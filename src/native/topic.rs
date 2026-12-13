@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::native::StructSchema;
-use crate::native::chan::{ChannelState, open_channel_arc};
+use crate::native::chan::{
+    ChannelState, open_channel_arc,
+};
 use crate::native::json_encode::encode_json_obj;
 use crate::native::ws::{OP_BINARY, OP_TEXT, ServerWsQueues, encode_ws_frame};
 use crate::vm::value::{
@@ -71,22 +73,22 @@ impl TopicState {
         &self.name
     }
 
-    pub fn subscribe(&self, capacity: i64) -> u64 {
+    pub fn subscribe(&self, capacity: i64) -> Arc<ChannelState> {
         let cap = if capacity <= 0 {
             DEFAULT_TOPIC_SUB_CAPACITY
         } else {
             capacity
         };
-        let (id, ch) = open_channel_arc(cap);
+        let ch = open_channel_arc(cap);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed {
             drop(inner);
             ch.close();
-            return id;
+            return ch;
         }
         inner.chan_subs.retain(|c| !c.is_closed());
-        inner.chan_subs.push(ch);
-        id
+        inner.chan_subs.push(Arc::clone(&ch));
+        ch
     }
 
     pub fn join_ws(&self, ws_id: u64, queues: Arc<ServerWsQueues>) {
@@ -325,7 +327,6 @@ pub fn drop_topic(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::chan::get_channel;
     use crate::native::ws::{WsDecodedFrame, WsFrameDecoder, WsConnState};
     use crate::vm::CancelToken;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -349,8 +350,8 @@ mod tests {
 
         let ta = get_topic(ha).unwrap();
         let tb = get_topic(hb).unwrap();
-        let ch_a = get_channel(ta.subscribe(8)).unwrap();
-        let ch_b = get_channel(tb.subscribe(8)).unwrap();
+        let ch_a = ta.subscribe(8);
+        let ch_b = tb.subscribe(8);
 
         assert_eq!(ta.publish(&Obj::str("hello-alpha"), &[]).unwrap(), 1);
         assert_eq!(ch_a.try_recv().unwrap().format_obj(), "hello-alpha");
@@ -366,7 +367,7 @@ mod tests {
         assert_ne!(ha_int, ha);
         assert!(get_topic(ha).is_none());
         let ta_int = get_topic(ha_int).unwrap();
-        let ch_int = get_channel(ta_int.subscribe(4)).unwrap();
+        let ch_int = ta_int.subscribe(4);
         assert_eq!(ta_int.publish(&Obj::boxed_int(99), &[]).unwrap(), 1);
         assert_eq!(ch_int.try_recv().unwrap().format_obj(), "99");
 
@@ -382,8 +383,8 @@ mod tests {
         let t = get_topic(h).unwrap();
 
         // Bounded slow consumer (capacity 2) and healthy consumer (capacity 16).
-        let slow_ch = get_channel(t.subscribe(2)).unwrap();
-        let fast_ch = get_channel(t.subscribe(16)).unwrap();
+        let slow_ch = t.subscribe(2);
+        let fast_ch = t.subscribe(16);
 
         // Closed WS subscriber and healthy WS subscriber.
         let (ws_closed_id, ws_closed) =
@@ -450,7 +451,7 @@ mod tests {
         let mut sub_handles = Vec::new();
         let total_received = Arc::new(AtomicUsize::new(0));
         for _ in 0..n_subs {
-            let ch = get_channel(t.subscribe(1024)).unwrap();
+            let ch = t.subscribe(1024);
             let tot = Arc::clone(&total_received);
             sub_handles.push(std::thread::spawn(move || {
                 let mut count = 0usize;

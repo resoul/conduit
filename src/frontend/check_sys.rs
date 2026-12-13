@@ -3280,6 +3280,10 @@ pub(crate) fn ensure_app_plan(
     let mut http_addr: Option<String> = None;
     let mut metrics_path: Option<String> = None;
     let mut schedule_name: Option<String> = None;
+    let mut grpc_services: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen_grpc_services: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_grpc_full_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut explicit_grpc_addr: Option<String> = None;
     let mut shutdown_ms: u64 = 5_000;
     let mut on_start_handlers = Vec::new();
     let mut on_stop_handlers = Vec::new();
@@ -3315,6 +3319,54 @@ pub(crate) fn ensure_app_plan(
                 };
                 ensure_cron_schedule_plan(checked, sched_name)?;
                 schedule_name = Some(sched_name.clone());
+            }
+            "app.grpc" => {
+                let Some(Expr { kind: ExprKind::Ident(svc_name), .. }) = ann.args.first() else {
+                    return Err(format!("Invalid grpc service in app '{}'", app_name));
+                };
+                let svc_plan = checked
+                    .grpc_services
+                    .iter()
+                    .find(|s| s.name == *svc_name)
+                    .ok_or_else(|| {
+                        format!("Unknown gRPC service '{}' in app '{}'", svc_name, app_name)
+                    })?;
+                if !seen_grpc_services.insert(svc_name.clone()) {
+                    return Err(format!(
+                        "Duplicate grpc service '{}' in app '{}'",
+                        svc_name, app_name
+                    ));
+                }
+                let full_svc = if svc_plan.package.is_empty() {
+                    svc_plan.name.clone()
+                } else {
+                    format!("{}.{}", svc_plan.package, svc_plan.name)
+                };
+                if !seen_grpc_full_names.insert(full_svc.clone()) {
+                    return Err(format!(
+                        "Duplicate gRPC full service '{}' in app '{}'",
+                        full_svc, app_name
+                    ));
+                }
+                let addr_opt = if let Some(Expr { kind: ExprKind::String(addr), .. }) = ann.args.get(1) {
+                    if addr.trim().is_empty() {
+                        return Err(format!("Empty grpc listen address in app '{}'", app_name));
+                    }
+                    if let Some(prev) = &explicit_grpc_addr {
+                        if prev != addr {
+                            return Err(format!(
+                                "Conflicting gRPC listen addresses '{}' and '{}' in app '{}' (v1 supports one listener)",
+                                prev, addr, app_name
+                            ));
+                        }
+                    } else {
+                        explicit_grpc_addr = Some(addr.clone());
+                    }
+                    Some(addr.clone())
+                } else {
+                    None
+                };
+                grpc_services.push((svc_name.clone(), addr_opt));
             }
             "app.shutdown" => {
                 let Some(Expr { kind: ExprKind::Int(ms), .. }) = ann.args.first() else {
@@ -3366,6 +3418,21 @@ pub(crate) fn ensure_app_plan(
             app_name
         ));
     }
+    if !grpc_services.is_empty() {
+        if let (Some(haddr), Some(gaddr)) = (&http_addr, &explicit_grpc_addr) {
+            if haddr != gaddr {
+                return Err(format!(
+                    "app '{}' specifies different addresses for 'http' ('{}') and 'grpc' ('{}') (v1 shares one listener)",
+                    app_name, haddr, gaddr
+                ));
+            }
+        } else if http_addr.is_none() && grpc_services.iter().any(|(_, a)| a.is_none()) && explicit_grpc_addr.is_none() {
+            return Err(format!(
+                "app '{}' declares 'grpc' without an address ('on \"...\"') and without an 'http' clause",
+                app_name
+            ));
+        }
+    }
 
     checked.app_plans.push(crate::frontend::check::AppPlanDecl {
         name: app_name.to_string(),
@@ -3374,6 +3441,7 @@ pub(crate) fn ensure_app_plan(
         http_addr,
         metrics_path,
         schedule_name,
+        grpc_services,
         shutdown_ms,
         on_start_handlers,
         on_stop_handlers,

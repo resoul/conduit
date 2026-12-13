@@ -139,6 +139,7 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
                 ("cdt.mail", "Address") => Ok(crate::vm::value::SCHEMA_MAIL_ADDRESS),
                 ("cdt.mail", "Message") => Ok(crate::vm::value::SCHEMA_MAIL_MESSAGE),
                 ("cdt.mail", "Attachment") => Ok(crate::vm::value::SCHEMA_MAIL_ATTACHMENT),
+                ("cdt.grpc", "Context") => Ok(crate::vm::value::SCHEMA_GRPC_CONTEXT),
                 ("cdt.regex", "Regex") => Ok(SCHEMA_REGEX),
                 ("cdt.regex", "Match") => Ok(SCHEMA_REGEX_MATCH),
                 ("cdt.regex", "RegexError") => Ok(SCHEMA_REGEX_ERROR),
@@ -2426,6 +2427,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             && m == "cdt.mail"
         {
             return self.lower_mail_method(&tid.name, target, method, args);
+        }
+        if let ModuleId::Native(m) = &tid.module
+            && m == "cdt.grpc"
+        {
+            return self.lower_grpc_method(&tid.name, target, method, args);
         }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.chan"

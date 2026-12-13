@@ -197,6 +197,11 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
         fns: &["open", "try_open", "drop"],
         types: &["Topic", "TopicError"],
     },
+    NativeModuleSpec {
+        name: "cdt.grpc",
+        fns: &[],
+        types: &["Context"],
+    },
 ];
 
 pub fn find_native_module(path: &str) -> Option<&'static NativeModuleSpec> {
@@ -1168,6 +1173,9 @@ impl<'a> Checker<'a> {
             }
             (ModuleId::Native(ref m), _, _) if m == "cdt.mail" => {
                 self.check_mail_method(&tid.name, method, type_args, args)
+            }
+            (ModuleId::Native(ref m), _, _) if m == "cdt.grpc" => {
+                self.check_grpc_method(&tid.name, method, type_args, args)
             }
             (ModuleId::Native(ref m), _, _) if m == "cdt.regex" => {
                 if !type_args.is_empty() {
