@@ -204,7 +204,7 @@ pub(crate) fn scheduler_loop(
                     let cancel_ref = job_cancel.clone();
                     let jname_err = jname.clone();
                     let flag_err = Arc::clone(&flag);
-                    if let Err(err) = t.spawn_task("conduit-cron-job", move |permit| {
+                    if let Err(err) = t.spawn_task("conduit-cron-job", move |mut permit| {
                         let _flag_guard = CronFlagReset(flag);
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             run_job_in_fresh_vm(&m, &jname, fid, job_cancel, &perms, Some(tracker))

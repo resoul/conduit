@@ -1543,7 +1543,7 @@ impl Vm {
 
         let guard_cancel = ws_cancel.clone();
         let ws_state_bg = Arc::clone(&ws_state);
-        if let Err(err) = tracker.spawn_task("conduit-ws-handler", move |permit| {
+        if let Err(err) = tracker.spawn_task("conduit-ws-handler", move |mut permit| {
             let _guard = WsSpawnGuard {
                 state: ws_state_bg,
                 cancel_token: guard_cancel.clone(),
@@ -1761,6 +1761,47 @@ impl Vm {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_router_request_with_peer(
+        &mut self,
+        module: &Module,
+        s_top: usize,
+        o_top: usize,
+        router_id: usize,
+        peer_ip: Option<IpAddr>,
+        req_obj: Obj,
+        allow_file_stream: bool,
+    ) -> Result<DispatchedHttpResponse, RuntimeError> {
+        let created_scope = if self.host.task_scope.is_none() {
+            let scope = crate::native::task::TaskScope::new(self.host.cancel_token.child());
+            self.host.task_scope = Some(Arc::clone(&scope));
+            Some(scope)
+        } else {
+            None
+        };
+        let mut res = self.dispatch_router_request_with_peer_impl(
+            module,
+            s_top,
+            o_top,
+            router_id,
+            peer_ip,
+            req_obj,
+            allow_file_stream,
+        );
+        if let Some(scope) = created_scope {
+            self.host.task_scope = None;
+            if let Ok(DispatchedHttpResponse::Stream { ref mut stream, .. }) = res {
+                stream.task_scope = Some(Arc::new(crate::native::task::TaskScopeGuard::new(
+                    scope,
+                    std::time::Duration::from_millis(250),
+                )));
+            } else {
+                let _ = scope.close_and_drain(std::time::Duration::from_millis(250));
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_router_request_with_peer_impl(
         &mut self,
         module: &Module,
         s_top: usize,
@@ -7698,5 +7739,84 @@ mod tests {
         srv_thread.join().unwrap();
         tracker_wait.wait_idle(Duration::from_secs(2));
         assert_eq!(tracker_wait.active_count(), 0);
+    }
+
+    #[test]
+    fn http_sse_handle_backed_producer_survives_handler_return() {
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let src = r#"
+            import * as chan from "cdt.chan"
+            import * as http from "cdt.http"
+            import * as time from "cdt.time"
+
+            export func setup() -> http.Router {
+                r := http.router()
+                r.workers(1)
+                r.get("/events", func(_req: http.Request) -> http.Response {
+                    ch := chan.open<http.SseEvent>(2)
+                    _producer := spawn {
+                        _s := time.sleep(40)
+                        ch.send(http.SseEvent("hello"))
+                        ch.close()
+                    }
+                    return http.sse(ch)
+                })
+                return r
+            }
+        "#;
+
+        let module = crate::frontend::compile_source(src).expect("compile scoped SSE test");
+        let setup_fid = module.func_id("setup").unwrap();
+        let mut init_vm = Vm::new();
+        let router_obj = init_vm.call_obj(&module, setup_fid, &[], &[]).unwrap();
+        let Obj::Record(router_sd) = router_obj else {
+            panic!("expected Router");
+        };
+        let rid = router_sd.get_scalar(0) as usize;
+        let stop_flag = Arc::clone(&init_vm.host.routers[rid].stop_flag);
+        let routers = init_vm.host.routers.clone();
+        let spawn_tracker = Arc::clone(&init_vm.host.spawn_tracker);
+        let permissions = Arc::clone(&init_vm.host.permissions);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared_mod = Arc::new(module);
+        let srv_stop = Arc::clone(&stop_flag);
+        let srv_thread = std::thread::spawn(move || {
+            serve_http_listener(
+                shared_mod,
+                routers,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_tracker,
+                None,
+                permissions,
+                None,
+                rid,
+                listener,
+                srv_stop,
+                false,
+            );
+        });
+
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        conn.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        conn.flush().unwrap();
+        let mut reader = std::io::BufReader::new(conn);
+        let (st, _) = read_chunked_head_and_first(&mut reader);
+        assert!(st.starts_with("HTTP/1.1 200"), "{st}");
+        let ev = read_next_http_chunk(&mut reader).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ev), "data: hello\n\n");
+
+        stop_flag.store(true, Ordering::Release);
+        wake_socket_addr(addr);
+        srv_thread.join().unwrap();
     }
 }

@@ -1510,5 +1510,40 @@ export func main() -> Void {
         assert!(out.lines().any(|line| line == expected), "{out}");
     }
 
+    // Sequential 1000-iteration spawn + await at CONDUIT_MAX_TASKS=1 must never hit pool_exhausted.
+    let seq_cdt = dir.join("seq_max_tasks_1.cdt");
+    fs::write(
+        &seq_cdt,
+        r#"
+export func main() -> Void {
+    var i = 0
+    while i < 1000 {
+        t := spawn { return 1 }
+        switch await t {
+            case Int(v):
+                if v != 1 {
+                    print("bad_val")
+                    return
+                }
+            case TaskError(e):
+                print("err:{e.kind}:{i}")
+                return
+        }
+        i += 1
+    }
+    print("seq_ok")
+}
+"#,
+    )
+    .unwrap();
+    let seq_out = Command::new(conduit_bin())
+        .args(["run", seq_cdt.to_str().unwrap()])
+        .env("CONDUIT_MAX_TASKS", "1")
+        .output()
+        .unwrap();
+    let seq_stdout = String::from_utf8_lossy(&seq_out.stdout);
+    assert!(seq_out.status.success(), "{}", String::from_utf8_lossy(&seq_out.stderr));
+    assert_eq!(seq_stdout.trim(), "seq_ok", "{seq_stdout}");
+
     let _ = fs::remove_dir_all(&dir);
 }

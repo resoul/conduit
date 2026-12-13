@@ -482,6 +482,12 @@ fn collect_expr_refs(
             collect_block_refs(body, checked, struct_fields, scopes, out);
             scopes.pop();
         }
+        ExprKind::Spawn(block) => {
+            scopes.push(HashSet::new());
+            collect_block_refs(block, checked, struct_fields, scopes, out);
+            scopes.pop();
+        }
+        ExprKind::Await(inner) => collect_expr_refs(inner, checked, struct_fields, scopes, out),
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::String(_)
@@ -863,6 +869,8 @@ fn expand_expr_aliases(
             }
             expand_block_aliases(body, aliases)?;
         }
+        ExprKind::Spawn(block) => expand_block_aliases(block, aliases)?,
+        ExprKind::Await(inner) => expand_expr_aliases(inner, aliases)?,
         ExprKind::IfExpr {
             condition,
             then_block,

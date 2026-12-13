@@ -1132,9 +1132,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let dst_obj = self.alloc_temp_o();
                 self.ops.push(Op::LoadConstObj { dst_obj, idx });
                 self.ops.push(Op::ReturnObj { src: dst_obj });
-            } else if self.has_jump_to_end() {
-                // Exhaustive branches/switches that all return can still leave a fallthrough jump
-                // pointing to `ops.len()`; emit an unreachable terminator so jump targets stay in bounds.
+            } else {
+                // Diverging tails (e.g. `fail(...)`) or exhaustive branches that all return
+                // still need a terminator opcode so bytecode validation and jump targets stay valid.
                 self.ops.push(Op::ReturnVoid);
             }
         }

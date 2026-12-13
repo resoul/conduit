@@ -740,6 +740,12 @@ impl<'a> Linter<'a> {
                 }
                 env.pop_scope();
             }
+            ExprKind::Spawn(body) => {
+                env.push_scope();
+                self.lint_block_stmts(&body.stmts, env);
+                env.pop_scope();
+            }
+            ExprKind::Await(inner) => self.lint_expr(inner, env),
             ExprKind::IfExpr {
                 binding,
                 condition,
@@ -1259,6 +1265,8 @@ impl<'a> Linter<'a> {
                 }
                 self.scan_raw_block(body, used);
             }
+            ExprKind::Spawn(body) => self.scan_raw_block(body, used),
+            ExprKind::Await(inner) => self.scan_raw_expr(inner, used),
             ExprKind::IfExpr {
                 condition,
                 then_block,

@@ -559,6 +559,7 @@ impl Vm {
                             Obj::Record(rec) => rec.schema_id.wrapping_sub(first_tag),
                             Obj::Regex(_) => crate::vm::value::SCHEMA_REGEX.wrapping_sub(first_tag),
                             Obj::Chan(_) => crate::vm::value::SCHEMA_CHAN_HANDLE.wrapping_sub(first_tag),
+                            Obj::Task(_) => crate::vm::value::SCHEMA_TASK_HANDLE.wrapping_sub(first_tag),
                             Obj::GrpcContext(_) => crate::vm::value::SCHEMA_GRPC_CONTEXT.wrapping_sub(first_tag),
                             _ => u32::MAX,
                         }

@@ -174,8 +174,8 @@ pub const NATIVE_MODULES: &[NativeModuleSpec] = &[
     },
     NativeModuleSpec {
         name: "cdt.chan",
-        fns: &["open"],
-        types: &["Chan"],
+        fns: &["open", "select"],
+        types: &["Chan", "SelectResult"],
     },
     NativeModuleSpec {
         name: "cdt.app",
@@ -227,6 +227,106 @@ pub(crate) fn is_chan_type_name(name: &str, checked: &CheckedProgram) -> bool {
         return sub == "Chan" && checked.native_aliases.get(alias) == Some(&"cdt.chan");
     }
     false
+}
+
+pub(crate) fn is_select_result_type_name(name: &str, checked: &CheckedProgram) -> bool {
+    if name == "SelectResult"
+        && !checked.generic_structs.contains_key("SelectResult")
+        && !checked.struct_by_name.contains_key("SelectResult")
+        && !checked.data_enums.contains_key("SelectResult")
+    {
+        return true;
+    }
+    if let Some((mod_name, ty_name)) = checked.native_direct_types.get(name) {
+        return *mod_name == "cdt.chan" && ty_name == "SelectResult";
+    }
+    if let Some((alias, sub)) = name.split_once('.') {
+        return sub == "SelectResult" && checked.native_aliases.get(alias) == Some(&"cdt.chan");
+    }
+    false
+}
+
+pub(crate) fn select_result_elem(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Generic { type_id, type_args }
+            if type_id.module == ModuleId::Native("cdt.chan".to_string())
+                && type_id.name == "SelectResult"
+                && type_args.len() == 1 =>
+        {
+            Some(&type_args[0])
+        }
+        _ => None,
+    }
+}
+
+pub(crate) type SelectFieldBinding = (String, Type, bool, u16, bool);
+
+pub(crate) fn resolve_select_result_bindings(
+    elem_ty: &Type,
+    variant_name: &str,
+    bindings: &[(Option<String>, String)],
+) -> Result<(u32, Vec<SelectFieldBinding>), String> {
+    match variant_name {
+        "Timeout" => {
+            if !bindings.is_empty() {
+                return Err("Variant 'SelectResult.Timeout' has no fields".to_string());
+            }
+            Ok((crate::vm::value::SCHEMA_SELECT_RESULT_TIMEOUT, Vec::new()))
+        }
+        "AllClosed" => {
+            if !bindings.is_empty() {
+                return Err("Variant 'SelectResult.AllClosed' has no fields".to_string());
+            }
+            Ok((crate::vm::value::SCHEMA_SELECT_RESULT_ALL_CLOSED, Vec::new()))
+        }
+        "Recv" => {
+            if bindings.len() > 2 {
+                return Err(format!(
+                    "Variant 'SelectResult.Recv' has 2 fields (index, value), got {}",
+                    bindings.len()
+                ));
+            }
+            let mut out = Vec::new();
+            let has_named = bindings.iter().any(|(k, _)| k.is_some());
+            if has_named {
+                for (k, local) in bindings {
+                    let Some(fname) = k.as_deref() else {
+                        return Err("Cannot mix positional and named fields in 'SelectResult.Recv'".to_string());
+                    };
+                    match fname {
+                        "index" => {
+                            if local != "_" {
+                                out.push((local.clone(), Type::Int, true, 0, false));
+                            }
+                        }
+                        "value" => {
+                            if local != "_" {
+                                let is_sc = elem_ty.is_scalar();
+                                out.push((local.clone(), elem_ty.clone(), is_sc, 0, is_sc));
+                            }
+                        }
+                        other => {
+                            return Err(format!("Variant 'SelectResult.Recv' has no field '{}'", other));
+                        }
+                    }
+                }
+            } else {
+                if let Some((_, local)) = bindings.first()
+                    && local != "_"
+                {
+                    out.push((local.clone(), Type::Int, true, 0, false));
+                }
+                if let Some((_, local)) = bindings.get(1)
+                    && local != "_"
+                {
+                    let is_sc = elem_ty.is_scalar();
+                    out.push((local.clone(), elem_ty.clone(), is_sc, 0, is_sc));
+                }
+            }
+            Ok((crate::vm::value::SCHEMA_SELECT_RESULT_RECV, out))
+        }
+        other => Err(format!("SelectResult has no variant '{}'", other)),
+    }
 }
 
 pub(crate) fn is_topic_type_name(name: &str, checked: &CheckedProgram) -> bool {
@@ -308,12 +408,15 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
             "Nil" => Ok(Type::Nil),
             "Void" => Ok(Type::Void),
             "Any" => Ok(Type::Any),
-            "IndexError" | "KeyError" | "ParseError" => Ok(Type::Custom(TypeId {
+            "IndexError" | "KeyError" | "ParseError" | "TaskError" => Ok(Type::Custom(TypeId {
                 module: ModuleId::Builtin,
                 name: name.to_string(),
             })),
             _ if is_chan_type_name(name, checked) => {
                 Err("Generic type 'Chan' requires 1 type argument(s)".to_string())
+            }
+            _ if is_select_result_type_name(name, checked) => {
+                Err("Generic type 'SelectResult' requires 1 type argument(s)".to_string())
             }
             _ if is_topic_type_name(name, checked) => {
                 Err("Generic type 'Topic' requires 1 type argument(s)".to_string())
@@ -344,6 +447,9 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
                 }
                 Ok(Type::Custom(TypeId::native(mod_name, sub)))
             }
+            _ if name == "Task" && !checked.struct_by_name.contains_key("Task") && !checked.generic_structs.contains_key("Task") => {
+                Err("Generic type 'Task' requires 1 type argument(s)".to_string())
+            }
             other => Err(format!("Unknown type '{}'", other)),
         },
         TypeExpr::Generic { name, type_args } => {
@@ -367,6 +473,18 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
                     type_id: TypeId::native("cdt.chan", "Chan"),
                     type_args: vec![elem],
                 })
+            } else if is_select_result_type_name(name, checked) {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'SelectResult' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr(&type_args[0], checked)?;
+                Ok(Type::Generic {
+                    type_id: TypeId::native("cdt.chan", "SelectResult"),
+                    type_args: vec![elem],
+                })
             } else if is_topic_type_name(name, checked) {
                 if type_args.len() != 1 {
                     return Err(format!(
@@ -380,6 +498,21 @@ pub fn resolve_type_expr(te: &TypeExpr, checked: &CheckedProgram) -> Result<Type
                 }
                 Ok(Type::Generic {
                     type_id: TypeId::native("cdt.topic", "Topic"),
+                    type_args: vec![elem],
+                })
+            } else if name == "Task" && !checked.generic_structs.contains_key("Task") {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'Task' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr(&type_args[0], checked)?;
+                Ok(Type::Generic {
+                    type_id: TypeId {
+                        module: ModuleId::Builtin,
+                        name: "Task".to_string(),
+                    },
                     type_args: vec![elem],
                 })
             } else if checked.generic_structs.contains_key(name) {
@@ -461,7 +594,10 @@ pub(crate) fn is_error_type(ty: &Type, checked: &CheckedProgram) -> bool {
         Type::Custom(TypeId {
             module: ModuleId::Builtin,
             name,
-        }) => matches!(name.as_str(), "IndexError" | "KeyError" | "ParseError"),
+        }) => matches!(
+            name.as_str(),
+            "IndexError" | "KeyError" | "ParseError" | "TaskError"
+        ),
         Type::Custom(TypeId {
             module: ModuleId::Native(m),
             name,
@@ -537,8 +673,10 @@ pub(crate) fn native_member_field(tid: &TypeId, field: &str) -> Result<(Type, u1
             ("IndexError", "index") => Ok((Type::Int, 0)),
             ("IndexError", "length") => Ok((Type::Int, 1)),
             ("IndexError", "message") => Ok((Type::String, 0)),
-            ("KeyError", "key") | ("ParseError", "value") => Ok((Type::String, 0)),
-            ("KeyError" | "ParseError", "message") => Ok((Type::String, 1)),
+            ("KeyError", "key") | ("ParseError", "value") | ("TaskError", "kind") => {
+                Ok((Type::String, 0))
+            }
+            ("KeyError" | "ParseError" | "TaskError", "message") => Ok((Type::String, 1)),
             _ => Err(format!("Type '{}' has no field '{}'", tid, field)),
         };
     }

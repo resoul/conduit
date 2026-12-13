@@ -179,10 +179,15 @@ func main() -> Void {
 }
 ```
 
-- **Forms**: Both block form (`spawn { ... }`) and single-expression form (`spawn send_email(id)`) are supported.
+- **Forms**: Both statement form (`spawn { ... }` / `spawn notify(...)`, detached) and expression form (`t := spawn compute(n)` / `t := spawn { return 42 }`, returning `Task<T>`) are supported.
+- **Task Handles (`Task<T>`), `await` & `join_all`**:
+  - `await task` or `task.join()` blocks until completion and returns `T | TaskError` (`TaskError { kind, message }` with `kind` in `"panicked"`, `"runtime_error"`, `"cancelled"`, `"pool_exhausted"`, `"spawn_failed"`, `"timeout"`).
+  - `task.join_timeout(ms)` waits up to `ms` milliseconds and returns `TaskError(kind: "timeout")` without cancelling `task`.
+  - `task.is_done()` checks completion without blocking; `task.cancel()` idempotently triggers cooperative cancellation.
+  - `join_all(tasks)` collects `[T | TaskError]` in input order; `join_all_timeout(tasks, ms)` shares one deadline across the group, cancels unfinished tasks, and marks their positions with `TaskError(kind: "timeout")`.
 - **Lexical captures**: Captured values are copied by value into the background VM (thread-safe shared primitives such as `cdt.cache`, `cdt.lock`, `cdt.db.Pool`, `cdt.http.Client`, and `cdt.http.Router` handles share underlying host state).
-- **Graceful draining**: Before a program exits or an `http.serve` server shuts down and runs `on stop` hooks, the runtime waits up to 5 seconds for active `spawn` tasks to finish (or up to the configured `shutdown <duration>` inside a declarative [`app`](../library/app.md) block).
-- **Compile-time isolation**: Loop control (`break`, `continue`) cannot cross a `spawn` boundary, and `return` inside `spawn` returns from the spawned task (`Void`) rather than the enclosing function.
+- **Structured Parent Scopes & Draining**: Handle-backed `spawn` tasks belong to their enclosing scope (HTTP handler, gRPC RPC including the full lifetime of streaming RPCs, cron job, worker, or `main`). Exiting the scope cancels any still-pending child tasks and waits boundedly; detached statement `spawn` continues draining up to 5 seconds (or `shutdown <duration>` in [`app`](../library/app.md)).
+- **Compile-time isolation**: Loop control (`break`, `continue`) cannot cross a `spawn` boundary. In statement `spawn`, `return` exits with `Void`; in expression `spawn`, `return` paths determine `T` in `Task<T>`.
 
 ### Passing Data Between Threads
 

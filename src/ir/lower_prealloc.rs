@@ -200,7 +200,19 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 },
                 _,
             ) => {
-                if let Ok((_, resolved)) = crate::frontend::check::resolve_data_enum_bindings(
+                if let Some(elem_ty) = crate::frontend::check_native::select_result_elem(ty)
+                    && let Ok((_, resolved)) =
+                        crate::frontend::check_native::resolve_select_result_bindings(
+                            elem_ty,
+                            variant_name,
+                            bindings,
+                        )
+                {
+                    for (local, fty, _, _, _) in resolved {
+                        let slot = self.prealloc_slot_for_ty(&fty);
+                        self.pat_slots.insert((pkey, local), slot);
+                    }
+                } else if let Ok((_, resolved)) = crate::frontend::check::resolve_data_enum_bindings(
                     self.mc.checked,
                     enum_name,
                     variant_name,
@@ -323,7 +335,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.prealloc_block(&case.body);
                 }
             }
-            ExprKind::Bool(_) | ExprKind::Nil | ExprKind::Ident(_) | ExprKind::Closure { .. } => {}
+            ExprKind::Await(inner) => self.collect_loop_consts_expr(inner),
+            ExprKind::Bool(_)
+            | ExprKind::Nil
+            | ExprKind::Ident(_)
+            | ExprKind::Closure { .. }
+            | ExprKind::Spawn(_) => {}
         }
     }
 }

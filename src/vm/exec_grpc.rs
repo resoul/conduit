@@ -1056,7 +1056,18 @@ fn invoke_grpc_vm_method(
         vm.objs[i] = obj.clone();
     }
     vm.set_call_cancellation(deadline, reset_flag.cloned());
+    let created_scope = if vm.host.task_scope.is_none() {
+        let scope = crate::native::task::TaskScope::new(vm.host.cancel_token.child());
+        vm.host.task_scope = Some(Arc::clone(&scope));
+        Some(scope)
+    } else {
+        None
+    };
     let res = vm.exec_from(module, func_id, 0, 0, usize::MAX);
+    if let Some(scope) = created_scope {
+        let _ = scope.close_and_drain(Duration::from_millis(250));
+        vm.host.task_scope = None;
+    }
     vm.clear_call_cancellation();
     vm.clear_obj_range(0, used_objs);
     vm.frame_depth = 0;
@@ -1320,6 +1331,10 @@ fn run_unary_rpc(
             }
         };
 
+    let rpc_scope = crate::native::task::TaskScope::new(cancel.child());
+    let _rpc_scope_guard =
+        crate::native::task::TaskScopeGuard::new(Arc::clone(&rpc_scope), Duration::from_millis(250));
+    vm.host.task_scope = Some(rpc_scope);
     let exec_res = invoke_grpc_vm_method(
         vm,
         module,
@@ -1329,6 +1344,7 @@ fn run_unary_rpc(
         deadline,
         Some(&call.reset),
     );
+    vm.host.task_scope = None;
     if let Some(st) = check_call_abort(&call.reset, None, deadline, cancel)
         && matches!(st.code, DEADLINE_EXCEEDED | CANCELLED)
     {
@@ -1605,6 +1621,10 @@ fn run_server_stream_rpc(
             }
         };
 
+    let rpc_scope = crate::native::task::TaskScope::new(cancel.child());
+    let _rpc_scope_guard =
+        crate::native::task::TaskScopeGuard::new(Arc::clone(&rpc_scope), Duration::from_millis(250));
+    vm.host.task_scope = Some(rpc_scope);
     let exec_res = invoke_grpc_vm_method(
         vm,
         module,
@@ -1614,6 +1634,7 @@ fn run_server_stream_rpc(
         deadline,
         Some(&call.reset),
     );
+    vm.host.task_scope = None;
     let out_chan = match exec_res {
         Ok(ExecResult::Obj(obj)) => {
             if let Some(ch) = extract_chan_from_obj(&obj) {
@@ -1714,6 +1735,10 @@ fn run_client_stream_rpc(
         return UNAVAILABLE;
     };
 
+    let rpc_scope = crate::native::task::TaskScope::new(cancel.child());
+    let _rpc_scope_guard =
+        crate::native::task::TaskScopeGuard::new(Arc::clone(&rpc_scope), Duration::from_millis(250));
+    vm.host.task_scope = Some(rpc_scope);
     let exec_res = invoke_grpc_vm_method(
         vm,
         module,
@@ -1723,6 +1748,7 @@ fn run_client_stream_rpc(
         deadline,
         Some(&reset),
     );
+    vm.host.task_scope = None;
     req_chan.close();
     let _ = pump_handle.join();
 
@@ -1823,6 +1849,10 @@ fn run_bidi_rpc(
         return UNAVAILABLE;
     };
 
+    let rpc_scope = crate::native::task::TaskScope::new(cancel.child());
+    let _rpc_scope_guard =
+        crate::native::task::TaskScopeGuard::new(Arc::clone(&rpc_scope), Duration::from_millis(250));
+    vm.host.task_scope = Some(rpc_scope);
     let exec_res = invoke_grpc_vm_method(
         vm,
         module,
@@ -1832,6 +1862,7 @@ fn run_bidi_rpc(
         deadline,
         Some(&reset),
     );
+    vm.host.task_scope = None;
     let out_chan = match exec_res {
         Ok(ExecResult::Obj(obj)) => {
             if let Some(ch) = extract_chan_from_obj(&obj) {

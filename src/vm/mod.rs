@@ -333,18 +333,36 @@ impl SpawnTracker {
         }
     }
 
-    pub(crate) fn spawn_task<F>(self: &Arc<Self>, name: &str, f: F) -> Result<(), RuntimeError>
+    pub(crate) fn spawn_task_checked<F>(
+        self: &Arc<Self>,
+        name: &str,
+        f: F,
+    ) -> Result<(), (&'static str, String)>
     where
-        F: FnOnce(&mut SpawnPermit) + Send + 'static,
+        F: FnOnce(SpawnPermit) + Send + 'static,
     {
-        let mut permit = self.try_reserve_task()?;
+        let mut permit = self
+            .try_reserve_task()
+            .map_err(|e| (crate::native::task::TASK_ERR_POOL_EXHAUSTED, e.message))?;
         self.spawn_thread(name, move || {
             permit.mark_started();
-            f(&mut permit);
-            drop(permit);
+            f(permit);
         })
         .map(|_| ())
-        .map_err(|err| RuntimeError::new(format!("spawn failed: {}", err)))
+        .map_err(|err| {
+            (
+                crate::native::task::TASK_ERR_SPAWN_FAILED,
+                format!("spawn failed: {}", err),
+            )
+        })
+    }
+
+    pub(crate) fn spawn_task<F>(self: &Arc<Self>, name: &str, f: F) -> Result<(), RuntimeError>
+    where
+        F: FnOnce(SpawnPermit) + Send + 'static,
+    {
+        self.spawn_task_checked(name, f)
+            .map_err(|(_, msg)| RuntimeError::new(msg))
     }
 
     #[allow(dead_code)]
@@ -673,6 +691,7 @@ pub(crate) struct VmHostState {
     pub(crate) cached_http_req: Option<(Arc<StructData>, Arc<StructData>)>,
     pub(crate) spawn_tracker: Arc<SpawnTracker>,
     pub(crate) cancel_token: CancelToken,
+    pub(crate) task_scope: Option<Arc<crate::native::task::TaskScope>>,
     pub(crate) shared_module: Option<Arc<Module>>,
     pub(crate) lifecycle_started: bool,
     pub(crate) lifecycle_stopped: bool,
@@ -684,6 +703,7 @@ pub(crate) struct VmHostState {
     pub(crate) fuel_remaining: Option<u64>,
     pub(crate) exec_deadline: Option<std::time::Instant>,
     pub(crate) exec_reset_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) abort_loop_on_cancel: bool,
     pub(crate) cancel_check_countdown: u16,
     pub(crate) op_pairs: Option<std::collections::HashMap<(&'static str, &'static str), u64>>,
     pub(crate) prev_op_name: Option<&'static str>,
@@ -714,6 +734,7 @@ impl Default for VmHostState {
             cached_http_req: None,
             spawn_tracker: Arc::default(),
             cancel_token: CancelToken::new(),
+            task_scope: None,
             shared_module: None,
             lifecycle_started: false,
             lifecycle_stopped: false,
@@ -725,6 +746,7 @@ impl Default for VmHostState {
             fuel_remaining: None,
             exec_deadline: None,
             exec_reset_flag: None,
+            abort_loop_on_cancel: false,
             cancel_check_countdown: 0,
             op_pairs: None,
             prev_op_name: None,
@@ -977,6 +999,9 @@ impl Vm {
         if self.host.spawn_tracker.is_force_aborted() {
             self.host.cancel_token.cancel();
             return Some("Task cancelled on shutdown");
+        }
+        if self.host.abort_loop_on_cancel && self.host.cancel_token.is_cancelled() {
+            return Some("Task cancelled");
         }
         None
     }
@@ -1318,7 +1343,18 @@ impl Vm {
         for (idx, obj) in obj_args.iter().enumerate() {
             self.objs[idx] = obj.clone();
         }
+        let created_scope = if self.host.task_scope.is_none() {
+            let scope = crate::native::task::TaskScope::new(self.host.cancel_token.child());
+            self.host.task_scope = Some(Arc::clone(&scope));
+            Some(scope)
+        } else {
+            None
+        };
         let res = self.exec_from(module, func_id, 0, 0, usize::MAX);
+        if let Some(scope) = created_scope {
+            let _ = scope.close_and_drain(std::time::Duration::from_millis(500));
+            self.host.task_scope = None;
+        }
         if drain && !is_lifecycle_hook && self.host.spawn_tracker.active_count() > 0 {
             self.host
                 .spawn_tracker

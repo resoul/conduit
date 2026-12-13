@@ -849,8 +849,62 @@ impl Checker<'_> {
         sym: &str,
         type_args: &[TypeExpr],
         args: &mut [Expr],
-        named_args: &[NamedArg],
+        named_args: &mut [NamedArg],
     ) -> Result<Type, String> {
+        if sym == "select" {
+            if !type_args.is_empty() {
+                return Err("chan.select() takes no type arguments".to_string());
+            }
+            let total_args = args.len() + named_args.len();
+            if !(1..=2).contains(&total_args) || args.is_empty() {
+                return Err(
+                    "chan.select(channels, timeout_ms?) expects 1 or 2 arguments".to_string()
+                );
+            }
+            if named_args.len() > 1
+                || (named_args.len() == 1 && named_args[0].name != "timeout_ms")
+            {
+                return Err(
+                    "chan.select() only supports optional named argument 'timeout_ms'".to_string(),
+                );
+            }
+            let (ch_slice, rest_slice) = args.split_at_mut(1);
+            self.check_expr(&mut ch_slice[0], None)?;
+            let Type::List(elem_ch) = ch_slice[0].ty.clone() else {
+                return Err(format!(
+                    "chan.select(channels) expects [Chan<T>], got {}",
+                    ch_slice[0].ty
+                ));
+            };
+            let Type::Generic {
+                type_id,
+                type_args: ch_targs,
+            } = elem_ch.as_ref()
+            else {
+                return Err(format!(
+                    "chan.select(channels) expects [Chan<T>], got {}",
+                    ch_slice[0].ty
+                ));
+            };
+            if type_id.module != ModuleId::Native("cdt.chan".to_string())
+                || type_id.name != "Chan"
+                || ch_targs.len() != 1
+            {
+                return Err(format!(
+                    "chan.select(channels) expects [Chan<T>], got {}",
+                    ch_slice[0].ty
+                ));
+            }
+            if !rest_slice.is_empty() {
+                self.expect_arg_ty(&mut rest_slice[0], &Type::Int, "chan.select timeout_ms")?;
+            } else if !named_args.is_empty() {
+                self.expect_arg_ty(&mut named_args[0].value, &Type::Int, "chan.select timeout_ms")?;
+            }
+            return Ok(Type::Generic {
+                type_id: TypeId::native("cdt.chan", "SelectResult"),
+                type_args: vec![ch_targs[0].clone()],
+            });
+        }
         if !matches!(sym, "open" | "Chan") {
             return Err(format!("Unknown cdt.chan symbol '{}'", sym));
         }

@@ -53,6 +53,7 @@ impl<'a> Checker<'a> {
         };
         let saved_ret = std::mem::replace(&mut self.current_return, ret_ty.clone());
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_spawn_rets = self.spawn_returns.take();
         self.push_scope();
         for (p, ty) in params.iter().zip(p_tys.iter()) {
             self.bind(p.name.clone(), ty.clone());
@@ -63,6 +64,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.pop_scope();
+        self.spawn_returns = saved_spawn_rets;
         self.current_return = saved_ret;
         self.loop_depth = saved_loop;
         Ok(Type::Function {
@@ -502,8 +504,38 @@ impl<'a> Checker<'a> {
                     self.expect_arg_ty(&mut args[0], &Type::Int, "backoff")?;
                     return Ok(Type::Void);
                 }
-                "IndexError" | "KeyError" | "ParseError" => {
+                "IndexError" | "KeyError" | "ParseError" | "TaskError" => {
                     return self.check_prelude_error_ctor(name, type_args, args, named_args);
+                }
+                "join_all" => {
+                    if !type_args.is_empty() || !named_args.is_empty() || args.len() != 1 {
+                        return Err("join_all(tasks) expects 1 argument".to_string());
+                    }
+                    self.check_expr(&mut args[0], None)?;
+                    let elem = extract_task_list_elem(&args[0].ty, "join_all")?;
+                    return Ok(Type::List(Box::new(Type::union(vec![
+                        elem,
+                        Type::Custom(TypeId {
+                            module: ModuleId::Builtin,
+                            name: "TaskError".to_string(),
+                        }),
+                    ]))));
+                }
+                "join_all_timeout" => {
+                    if !type_args.is_empty() || !named_args.is_empty() || args.len() != 2 {
+                        return Err("join_all_timeout(tasks, timeout_ms) expects 2 arguments".to_string());
+                    }
+                    let (list_slice, ms_slice) = args.split_at_mut(1);
+                    self.check_expr(&mut list_slice[0], None)?;
+                    let elem = extract_task_list_elem(&list_slice[0].ty, "join_all_timeout")?;
+                    self.expect_arg_ty(&mut ms_slice[0], &Type::Int, "join_all_timeout timeout_ms")?;
+                    return Ok(Type::List(Box::new(Type::union(vec![
+                        elem,
+                        Type::Custom(TypeId {
+                            module: ModuleId::Builtin,
+                            name: "TaskError".to_string(),
+                        }),
+                    ]))));
                 }
                 _ if self.checked.native_direct_fns.contains_key(name) => {
                     let (mod_name, sym) = self.checked.native_direct_fns[name].clone();
@@ -1012,6 +1044,12 @@ impl<'a> Checker<'a> {
                 let target_targs = target_targs.clone();
                 self.check_topic_method(&target_targs, m, type_args, args)
             }
+            (Type::Generic { type_id: tid, type_args: target_targs }, m)
+                if tid.module == ModuleId::Builtin && tid.name == "Task" =>
+            {
+                let target_targs = target_targs.clone();
+                self.check_task_method(&target_targs, m, type_args, args)
+            }
             (ty, m) => Err(format!("Type {} has no method '.{}()'", ty, m)),
         }
     }
@@ -1317,4 +1355,65 @@ impl<'a> Checker<'a> {
         self.check_expr(right, Some(&left.ty))?;
         Self::check_binary_types(op, &left.ty, &right.ty)
     }
+
+    fn check_task_method(
+        &mut self,
+        target_targs: &[Type],
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &mut [Expr],
+    ) -> Result<Type, String> {
+        if !type_args.is_empty() {
+            return Err(format!("Task.{}() takes no type arguments", method));
+        }
+        let elem = target_targs
+            .first()
+            .cloned()
+            .ok_or_else(|| "Task<T> missing type argument".to_string())?;
+        let task_err = Type::Custom(TypeId {
+            module: ModuleId::Builtin,
+            name: "TaskError".to_string(),
+        });
+        match method {
+            "join" => {
+                if !args.is_empty() {
+                    return Err("Task.join() takes 0 arguments".to_string());
+                }
+                Ok(Type::union(vec![elem, task_err]))
+            }
+            "join_timeout" => {
+                if args.len() != 1 {
+                    return Err("Task.join_timeout(timeout_ms) expects 1 Int argument".to_string());
+                }
+                self.expect_arg_ty(&mut args[0], &Type::Int, "Task.join_timeout timeout_ms")?;
+                Ok(Type::union(vec![elem, task_err]))
+            }
+            "is_done" => {
+                if !args.is_empty() {
+                    return Err("Task.is_done() takes 0 arguments".to_string());
+                }
+                Ok(Type::Bool)
+            }
+            "cancel" => {
+                if !args.is_empty() {
+                    return Err("Task.cancel() takes 0 arguments".to_string());
+                }
+                Ok(Type::Void)
+            }
+            other => Err(format!("Task has no method '.{}()'", other)),
+        }
+    }
+}
+
+fn extract_task_list_elem(ty: &Type, fn_name: &str) -> Result<Type, String> {
+    let Type::List(inner) = ty else {
+        return Err(format!("{} expects [Task<T>], got {}", fn_name, ty));
+    };
+    let Type::Generic { type_id, type_args } = inner.as_ref() else {
+        return Err(format!("{} expects [Task<T>], got {}", fn_name, ty));
+    };
+    if type_id.module != ModuleId::Builtin || type_id.name != "Task" || type_args.len() != 1 {
+        return Err(format!("{} expects [Task<T>], got {}", fn_name, ty));
+    }
+    Ok(type_args[0].clone())
 }

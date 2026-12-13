@@ -1060,6 +1060,30 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.patch_here(jf_miss);
                 }
                 PatternKind::Ident(name) => {
+                    if let Some(elem_ty) = crate::frontend::check_native::select_result_elem(&expr.ty)
+                        && let Some((_, vname)) = name.split_once('.')
+                    {
+                        let (expected_tag, _) =
+                            crate::frontend::check_native::resolve_select_result_bindings(
+                                elem_ty,
+                                vname,
+                                &[],
+                            )?;
+                        let cond_s = self.alloc_temp_s();
+                        self.ops.push(Op::IsTypeObj {
+                            dst_s: cond_s,
+                            src_obj: scr_reg,
+                            expected_tag,
+                        });
+                        let jf = self.ops.len();
+                        self.ops.push(Op::JumpIfFalse { cond: cond_s, target: 0 });
+                        self.lower_case_body(&case.body, out)?;
+                        let je = self.ops.len();
+                        self.ops.push(Op::Jump { target: 0 });
+                        end_jumps.push(je);
+                        self.patch_here(jf);
+                        continue;
+                    }
                     if let Type::DataEnum(ename) = &expr.ty
                         && let Some((_, vname)) = name.split_once('.')
                     {
@@ -1124,13 +1148,70 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     variant_name,
                     bindings,
                 } => {
-                    let (var, resolved) = crate::frontend::check::resolve_data_enum_bindings(
-                        self.mc.checked,
-                        enum_name,
-                        variant_name,
-                        bindings,
-                    )?;
-                    let expected_tag = var.schema_id;
+                    let (expected_tag, resolved) =
+                        if let Some(elem_ty) = crate::frontend::check_native::select_result_elem(&expr.ty)
+                        {
+                            let elem_ty = elem_ty.clone();
+                            let (tag, res) =
+                                crate::frontend::check_native::resolve_select_result_bindings(
+                                    &elem_ty,
+                                    variant_name,
+                                    bindings,
+                                )?;
+                            let cond_s = self.alloc_temp_s();
+                            self.ops.push(Op::IsTypeObj {
+                                dst_s: cond_s,
+                                src_obj: scr_reg,
+                                expected_tag: tag,
+                            });
+                            let jf = self.ops.len();
+                            self.ops.push(Op::JumpIfFalse { cond: cond_s, target: 0 });
+                            self.scopes.push(HashMap::new());
+                            let pkey = &case.pattern as *const Pattern as usize;
+                            for (local, fty, is_sc, field_idx, needs_unbox) in res {
+                                let slot = self.pat_slots[&(pkey, local.clone())];
+                                if needs_unbox {
+                                    let tmp_o = self.alloc_temp_o();
+                                    self.ops.push(Op::GetFieldObj {
+                                        dst_obj: tmp_o,
+                                        rec_obj: scr_reg,
+                                        field_idx,
+                                    });
+                                    self.ops.push(Op::UnboxScalar {
+                                        dst_s: slot.reg,
+                                        src_obj: tmp_o,
+                                    });
+                                } else if is_sc {
+                                    self.ops.push(Op::GetFieldScalar {
+                                        dst_s: slot.reg,
+                                        rec_obj: scr_reg,
+                                        field_idx,
+                                    });
+                                } else {
+                                    self.ops.push(Op::GetFieldObj {
+                                        dst_obj: slot.reg,
+                                        rec_obj: scr_reg,
+                                        field_idx,
+                                    });
+                                }
+                                self.bind_var(local, slot, fty);
+                            }
+                            self.lower_case_body(&case.body, out)?;
+                            self.scopes.pop();
+                            let je = self.ops.len();
+                            self.ops.push(Op::Jump { target: 0 });
+                            end_jumps.push(je);
+                            self.patch_here(jf);
+                            continue;
+                        } else {
+                            let (var, resolved) = crate::frontend::check::resolve_data_enum_bindings(
+                                self.mc.checked,
+                                enum_name,
+                                variant_name,
+                                bindings,
+                            )?;
+                            (var.schema_id, resolved)
+                        };
                     let cond_s = self.alloc_temp_s();
                     self.ops.push(Op::IsTypeObj {
                         dst_s: cond_s,
@@ -1634,6 +1715,12 @@ fn collect_free_expr(expr: &Expr, bound: &mut Vec<HashSet<String>>, out: &mut Ha
             collect_free_block(body, bound, out);
             bound.pop();
         }
+        ExprKind::Spawn(block) => {
+            bound.push(HashSet::new());
+            collect_free_block(block, bound, out);
+            bound.pop();
+        }
+        ExprKind::Await(inner) => collect_free_expr(inner, bound, out),
         ExprKind::IfExpr { binding, condition, then_block, else_block } => {
             collect_free_expr(condition, bound, out);
             if let Some(b) = binding {

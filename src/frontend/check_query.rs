@@ -129,6 +129,7 @@ pub(crate) fn check_and_desugar_queries(
             in_defer: false,
             in_test: false,
             errors: Vec::new(),
+            spawn_returns: None,
             source_file: source_file.clone(),
         };
         if let Some(fid) = fid {

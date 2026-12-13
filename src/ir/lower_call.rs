@@ -92,6 +92,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(name) = &callee.kind
             && self.lookup_local(name).is_none()
+            && matches!(callee.ty, Type::Any)
         {
             if let Some(sym) = self.mc.checked.native_direct_fn(name, "cdt.process") {
                 let sym = sym.to_string();
@@ -111,6 +112,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(name) = &callee.kind
             && self.lookup_local(name).is_none()
+            && matches!(callee.ty, Type::Any)
         {
             match name.as_str() {
                 "print" => {
@@ -290,7 +292,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             "cdt.redis" => self.lower_redis_call(sym, args, named_args),
             "cdt.mail" => self.lower_mail_call(sym, args, named_args),
             "cdt.grpc" => self.lower_grpc_call(sym),
-            "cdt.chan" => self.lower_chan_call(sym, args),
+            "cdt.chan" => self.lower_chan_call(sym, args, named_args),
             "cdt.app" => self.lower_app_call(sym, type_args, args, named_args),
             "cdt.metrics" => self.lower_metrics_call(sym, args, named_args),
             "cdt.ws" => self.lower_ws_call(sym, args, named_args),
@@ -317,6 +319,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(name) = &callee.kind
             && self.lookup_local(name).is_none()
+            && matches!(callee.ty, Type::Any)
             && let Some(&(mod_name, ref sym)) = self.mc.checked.native_direct_fns.get(name)
         {
             let sym = sym.clone();
@@ -324,6 +327,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && fn_name == "__cdt_worker_ok"
         {
             let dst_s = self.alloc_temp_s();
@@ -345,6 +349,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && fn_name == "mock_calls"
         {
             let target_o = self.lower_obj(&args[0])?;
@@ -360,6 +365,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && fn_name == "reduce"
         {
             return self.lower_reduce_call(&args[0], &args[1], &args[2], &expr.ty);
@@ -374,12 +380,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && (fn_name == "map" || fn_name == "filter")
         {
             return self.lower_pipeline_call(expr);
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && fn_name == "mock_calls"
         {
             let target_o = self.lower_obj(&args[0])?;
@@ -395,6 +403,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         }
         if let ExprKind::Ident(fn_name) = &callee.kind
             && self.lookup_local(fn_name).is_none()
+            && matches!(callee.ty, Type::Any)
             && fn_name == "reduce"
         {
             return self.lower_reduce_call(&args[0], &args[1], &args[2], &expr.ty);
@@ -450,6 +459,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
         if let ExprKind::Ident(name) = &callee.kind
             && self.lookup_local(name).is_none()
+            && matches!(callee.ty, Type::Any)
         {
             if let Some(&(mod_name, ref sym)) = self
                 .mc
@@ -476,10 +486,35 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 return self.lower_list_lit(&[], &expr.ty);
             }
             if name == "Chan" {
-                return self.lower_chan_call("open", args);
+                return self.lower_chan_call("open", args, named_args);
             }
-            if matches!(name.as_str(), "IndexError" | "KeyError" | "ParseError") {
+            if matches!(name.as_str(), "IndexError" | "KeyError" | "ParseError" | "TaskError") {
                 return self.lower_prelude_error_ctor(name, args, named_args);
+            }
+            if name == "join_all" {
+                let list_o = self.lower_obj(&args[0])?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 4,
+                    a: dst,
+                    b: list_o,
+                    c: 0,
+                });
+                return Ok(dst);
+            }
+            if name == "join_all_timeout" {
+                let list_o = self.lower_obj(&args[0])?;
+                let ms_s = self.lower_scalar(&args[1])?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 5,
+                    a: dst,
+                    b: list_o,
+                    c: ms_s,
+                });
+                return Ok(dst);
             }
             if self.mc.checked.struct_by_name.contains_key(name) {
                 return self.lower_struct_ctor(name, args, named_args, dest);
@@ -557,7 +592,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(())
             }
             (Type::Generic { type_id: tid, .. }, _)
-                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan" || m == "cdt.topic") =>
+                if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan" || m == "cdt.topic")
+                    || (tid.module == ModuleId::Builtin && tid.name == "Task") =>
             {
                 self.lower_native_method_obj(tid, target, method, &[], args)?;
                 Ok(())
@@ -777,6 +813,20 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ) if matches!(&tid.module, ModuleId::Native(m) if m == "cdt.chan") =>
             {
                 self.lower_chan_scalar_method(target, method, args)
+            }
+            (Type::Generic { type_id: tid, .. }, "is_done")
+                if tid.module == ModuleId::Builtin && tid.name == "Task" =>
+            {
+                let task_o = self.lower_obj(target)?;
+                let dst_s = self.alloc_temp_s();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 2,
+                    a: dst_s,
+                    b: task_o,
+                    c: 0,
+                });
+                Ok(dst_s)
             }
             (
                 Type::Generic { type_id: tid, .. },

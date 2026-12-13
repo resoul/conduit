@@ -340,3 +340,37 @@ test "mail templates and optional constructors" {
     assert_eq(msg.subject, "Welcome")
     assert_eq(msg.to.len(), 1)
 }
+
+func double_async(n: Int) -> Int {
+    return n * 2
+}
+
+test "structured concurrency: spawn handles, await, join_all, and chan.select" {
+    t1 := spawn double_async(21)
+    v1 := await t1
+    switch v1 {
+        case Int(n): assert_eq(n, 42)
+        case TaskError(e): fail(e.message)
+    }
+
+    tasks := [spawn double_async(1), spawn double_async(2), spawn double_async(3)]
+    res := join_all(tasks)
+    assert_eq(res.len(), 3)
+
+    a := chan.open<String>(2)
+    b := chan.open<String>(2)
+    b.send("from-b")
+    switch chan.select([a, b], timeout_ms: 50) {
+        case SelectResult.Recv(idx, val):
+            assert_eq(idx, 1)
+            assert_eq(val, "from-b")
+        case SelectResult.Timeout: fail("unexpected timeout")
+        case SelectResult.AllClosed: fail("unexpected close")
+    }
+    a.close()
+    b.close()
+    switch chan.select([a, b], timeout_ms: 10) {
+        case SelectResult.AllClosed: assert(true)
+        case _: fail("expected AllClosed")
+    }
+}

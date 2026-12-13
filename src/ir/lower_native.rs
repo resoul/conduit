@@ -53,7 +53,7 @@ use crate::vm::value::{
     SCHEMA_METRICS_COUNTER, SCHEMA_METRICS_ERROR, SCHEMA_METRICS_GAUGE, SCHEMA_METRICS_HISTOGRAM,
     SCHEMA_PARSE_ERROR, SCHEMA_PROCESS_ERROR, SCHEMA_PROCESS_OUTPUT, SCHEMA_REDIS_CLIENT,
     SCHEMA_REDIS_ERROR, SCHEMA_REDIS_LOCK, SCHEMA_REGEX, SCHEMA_REGEX_ERROR, SCHEMA_REGEX_MATCH,
-    SCHEMA_STR_TAG, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
+    SCHEMA_STR_TAG, SCHEMA_TASK_ERROR, SCHEMA_TIME_DURATION, SCHEMA_TIME_ERROR,
     SCHEMA_TIME_INSTANT, SCHEMA_TIME_TIMESTAMP, SCHEMA_URL, SCHEMA_URL_ERROR,
     SCHEMA_VALIDATION_ERROR, SCHEMA_VALIDATION_ISSUE, SCHEMA_VALIDATION_VIOLATION,
     SCHEMA_WS_CONN, SCHEMA_WS_ERROR, SCHEMA_WS_MESSAGE,
@@ -83,6 +83,7 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
             ModuleId::Builtin if tid.name == "IndexError" => Ok(SCHEMA_INDEX_ERROR),
             ModuleId::Builtin if tid.name == "KeyError" => Ok(SCHEMA_KEY_ERROR),
             ModuleId::Builtin if tid.name == "ParseError" => Ok(SCHEMA_PARSE_ERROR),
+            ModuleId::Builtin if tid.name == "TaskError" => Ok(SCHEMA_TASK_ERROR),
             ModuleId::Program => checked
                 .struct_by_name
                 .get(&tid.name)
@@ -164,6 +165,11 @@ pub(crate) fn type_tag_for_switch(ty: &Type, checked: &CheckedProgram) -> Result
             if tid.module == ModuleId::Native("cdt.topic".to_string()) && tid.name == "Topic" =>
         {
             Ok(crate::vm::value::SCHEMA_TOPIC_HANDLE)
+        }
+        Type::Generic { type_id: tid, .. }
+            if tid.module == ModuleId::Builtin && tid.name == "Task" =>
+        {
+            Ok(crate::vm::value::SCHEMA_TASK_HANDLE)
         }
         other => Err(format!("Unsupported type '{}' in switch pattern", other)),
     }
@@ -2383,6 +2389,11 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         type_args: &[TypeExpr],
         args: &[Expr],
     ) -> Result<u16, String> {
+        if let ModuleId::Builtin = &tid.module
+            && tid.name == "Task"
+        {
+            return self.lower_task_method(target, method, args);
+        }
         if let ModuleId::Native(m) = &tid.module
             && m == "cdt.fs"
         {
@@ -2888,6 +2899,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(dst_obj)
             }
             "KeyError" => self.lower_native_record(SCHEMA_KEY_ERROR, &["key", "message"], args, named_args),
+            "TaskError" => self.lower_native_record(SCHEMA_TASK_ERROR, &["kind", "message"], args, named_args),
             _ => self.lower_native_record(SCHEMA_PARSE_ERROR, &["value", "message"], args, named_args),
         }
     }

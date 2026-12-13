@@ -34,6 +34,7 @@ pub mod pg;
 pub mod process;
 pub mod redis;
 pub mod regex;
+pub mod task;
 pub mod time;
 pub mod tls;
 pub mod topic;

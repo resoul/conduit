@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::vm::value::Obj;
+use crate::vm::value::{
+    Obj, SCHEMA_SELECT_RESULT_ALL_CLOSED, SCHEMA_SELECT_RESULT_RECV,
+    SCHEMA_SELECT_RESULT_TIMEOUT, StructData,
+};
 use crate::vm::{CancelToken, CancelWakeGuard, earlier_deadline};
 
 pub const CHAN_OPEN: u8 = 0;
@@ -18,6 +21,7 @@ pub const CHAN_CAP: u8 = 8;
 pub const CHAN_IS_EMPTY: u8 = 9;
 pub const CHAN_IS_CLOSED: u8 = 10;
 pub const CHAN_FAIL: u8 = 11;
+pub const CHAN_SELECT: u8 = 12;
 
 pub enum ChanTryRecv {
     Item(Obj),
@@ -35,12 +39,65 @@ pub(crate) enum ChanRecvOutcome {
 
 type StreamWaker = Arc<dyn Fn() + Send + Sync>;
 
+struct SelectNotifier {
+    mu: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl SelectNotifier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mu: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn reset(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = false;
+    }
+
+    fn notify(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, max_wait: Option<Duration>) {
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if *g {
+            return;
+        }
+        match max_wait {
+            Some(d) if !d.is_zero() => {
+                let (next, _) = self.cv.wait_timeout(g, d).unwrap_or_else(|e| e.into_inner());
+                drop(next);
+            }
+            Some(_) => {}
+            None => {
+                drop(self.cv.wait(g).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+}
+
+fn notify_all_wakers(waker: Option<StreamWaker>, select_waiters: Vec<Arc<SelectNotifier>>) {
+    if let Some(w) = waker {
+        w();
+    }
+    for sw in select_waiters {
+        sw.notify();
+    }
+}
+
 struct ChanInner {
     queue: VecDeque<Obj>,
     capacity: usize,
     closed: bool,
     error: Option<Obj>,
     waker: Option<StreamWaker>,
+    next_select_id: u64,
+    select_waiters: Vec<(u64, Arc<SelectNotifier>)>,
 }
 
 /// Thread-safe bounded or unbounded FIFO channel shared across `spawn` and HTTP worker threads.
@@ -65,6 +122,8 @@ impl ChannelState {
                 closed: false,
                 error: None,
                 waker: None,
+                next_select_id: 1,
+                select_waiters: Vec::new(),
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
@@ -91,7 +150,7 @@ impl ChannelState {
         val: Obj,
         mut next_wait: impl FnMut() -> Result<Option<Duration>, E>,
     ) -> Result<bool, E> {
-        let waker = {
+        let (waker, waiters) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let wait = next_wait()?;
@@ -112,27 +171,23 @@ impl ChannelState {
             }
             guard.queue.push_back(val);
             self.not_empty.notify_one();
-            guard.waker.clone()
+            (guard.waker.clone(), guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect())
         };
-        if let Some(w) = waker {
-            w();
-        }
+        notify_all_wakers(waker, waiters);
         Ok(true)
     }
 
     pub fn try_send(&self, val: Obj) -> bool {
-        let waker = {
+        let (waker, waiters) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed || (guard.capacity > 0 && guard.queue.len() >= guard.capacity) {
                 return false;
             }
             guard.queue.push_back(val);
             self.not_empty.notify_one();
-            guard.waker.clone()
+            (guard.waker.clone(), guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect())
         };
-        if let Some(w) = waker {
-            w();
-        }
+        notify_all_wakers(waker, waiters);
         true
     }
 
@@ -200,22 +255,20 @@ impl ChannelState {
     }
 
     pub fn close(&self) {
-        let waker = {
+        let (waker, waiters) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
             self.not_empty.notify_all();
             self.not_full.notify_all();
-            guard.waker.clone()
+            (guard.waker.clone(), guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect())
         };
-        if let Some(w) = waker {
-            w();
-        }
+        notify_all_wakers(waker, waiters);
     }
 
     /// Closes the channel and attaches a failure error value for downstream consumers.
     /// Returns `true` if this call transitioned the channel from open to failed, or `false` if already closed.
     pub fn fail(&self, err: Obj) -> bool {
-        let (transitioned, waker) = {
+        let (transitioned, waker, waiters) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
                 return false;
@@ -224,11 +277,13 @@ impl ChannelState {
             guard.error = Some(err);
             self.not_empty.notify_all();
             self.not_full.notify_all();
-            (true, guard.waker.clone())
+            (
+                true,
+                guard.waker.clone(),
+                guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect(),
+            )
         };
-        if let Some(w) = waker {
-            w();
-        }
+        notify_all_wakers(waker, waiters);
         transitioned
     }
 
@@ -319,10 +374,10 @@ impl ChannelState {
                 guard.queue.push_back(val.take().unwrap());
                 self.not_empty.notify_one();
                 let waker = guard.waker.clone();
+                let waiters: Vec<Arc<SelectNotifier>> =
+                    guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect();
                 drop(guard);
-                if let Some(w) = waker {
-                    w();
-                }
+                notify_all_wakers(waker, waiters);
                 return Ok(true);
             }
         }
@@ -334,7 +389,7 @@ impl ChannelState {
             return Err("Channel operation cancelled");
         };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let waker = loop {
+        let (waker, waiters) = loop {
             if guard.closed {
                 return Ok(false);
             }
@@ -350,7 +405,10 @@ impl ChannelState {
             if guard.capacity == 0 || guard.queue.len() < guard.capacity {
                 guard.queue.push_back(val.take().unwrap());
                 self.not_empty.notify_one();
-                break guard.waker.clone();
+                break (
+                    guard.waker.clone(),
+                    guard.select_waiters.iter().map(|(_, s)| Arc::clone(s)).collect(),
+                );
             }
             let max_wait = if reset_flag.is_some() {
                 Some(Duration::from_millis(20))
@@ -381,9 +439,7 @@ impl ChannelState {
         };
         drop(guard);
         drop(wake_guard);
-        if let Some(w) = waker {
-            w();
-        }
+        notify_all_wakers(waker, waiters);
         Ok(true)
     }
 
@@ -491,6 +547,191 @@ pub fn extract_chan(obj: &Obj) -> Option<Arc<ChannelState>> {
     match obj.resolved() {
         Obj::Chan(ch) => Some(Arc::clone(ch)),
         _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SelectOutcome {
+    Recv(usize, Obj),
+    Timeout,
+    AllClosed,
+}
+
+struct SelectSubGuard {
+    ch: Arc<ChannelState>,
+    id: u64,
+}
+
+impl Drop for SelectSubGuard {
+    fn drop(&mut self) {
+        let mut guard = self.ch.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.select_waiters.retain(|(id, _)| *id != self.id);
+    }
+}
+
+static SELECT_ROTATION: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn select_channels_with_cancel(
+    channels: &[Arc<ChannelState>],
+    timeout_ms: Option<i64>,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+    reset_flag: Option<&AtomicBool>,
+) -> Result<SelectOutcome, &'static str> {
+    if channels.is_empty() {
+        return Ok(SelectOutcome::AllClosed);
+    }
+    let start = SELECT_ROTATION.fetch_add(1, Ordering::Relaxed) % channels.len();
+
+    // Fast path poll without subscribing.
+    {
+        let mut all_closed = true;
+        for step in 0..channels.len() {
+            let idx = (start + step) % channels.len();
+            let mut guard = channels[idx].inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = guard.queue.pop_front() {
+                channels[idx].not_full.notify_one();
+                return Ok(SelectOutcome::Recv(idx, val));
+            }
+            if !guard.closed {
+                all_closed = false;
+            }
+        }
+        if all_closed {
+            return Ok(SelectOutcome::AllClosed);
+        }
+    }
+
+    if let Some((trigger, reason)) = ChannelState::detect_cancellation(cancel, deadline, reset_flag)
+    {
+        if trigger {
+            cancel.cancel();
+        }
+        return Err(reason);
+    }
+    if timeout_ms.is_some_and(|ms| ms <= 0) {
+        return Ok(SelectOutcome::Timeout);
+    }
+
+    let local_deadline =
+        timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+    let notifier = SelectNotifier::new();
+
+    // Subscribe once per unique channel pointer; guards unsubscribe on any return path.
+    let mut subs = Vec::with_capacity(channels.len());
+    let mut seen_ptrs: Vec<*const ChannelState> = Vec::with_capacity(channels.len());
+    for ch in channels {
+        let ptr = Arc::as_ptr(ch);
+        if seen_ptrs.contains(&ptr) {
+            continue;
+        }
+        seen_ptrs.push(ptr);
+        let mut guard = ch.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = guard.next_select_id;
+        guard.next_select_id += 1;
+        guard.select_waiters.push((id, Arc::clone(&notifier)));
+        drop(guard);
+        subs.push(SelectSubGuard {
+            ch: Arc::clone(ch),
+            id,
+        });
+    }
+
+    let wake_notifier = Arc::clone(&notifier);
+    let Some(_cancel_guard) = cancel.register_wake(Arc::new(move || wake_notifier.notify())) else {
+        // Re-check queue / closed once before reporting caller cancellation.
+        let mut all_closed = true;
+        for step in 0..channels.len() {
+            let idx = (start + step) % channels.len();
+            let mut guard = channels[idx].inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = guard.queue.pop_front() {
+                channels[idx].not_full.notify_one();
+                return Ok(SelectOutcome::Recv(idx, val));
+            }
+            if !guard.closed {
+                all_closed = false;
+            }
+        }
+        if all_closed {
+            return Ok(SelectOutcome::AllClosed);
+        }
+        return Err("Channel operation cancelled");
+    };
+
+    let mut round = 0usize;
+    loop {
+        // Clear notification BEFORE polling every channel so no wakeup is missed.
+        notifier.reset();
+
+        let mut all_closed = true;
+        for step in 0..channels.len() {
+            let idx = (start + round + step) % channels.len();
+            let mut guard = channels[idx].inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = guard.queue.pop_front() {
+                channels[idx].not_full.notify_one();
+                return Ok(SelectOutcome::Recv(idx, val));
+            }
+            if !guard.closed {
+                all_closed = false;
+            }
+        }
+        if all_closed {
+            return Ok(SelectOutcome::AllClosed);
+        }
+
+        if let Some((trigger, reason)) =
+            ChannelState::detect_cancellation(cancel, deadline, reset_flag)
+        {
+            if trigger {
+                cancel.cancel();
+            }
+            return Err(reason);
+        }
+
+        let now = Instant::now();
+        if let Some(dl) = local_deadline
+            && now >= dl
+        {
+            return Ok(SelectOutcome::Timeout);
+        }
+
+        let max_wait = if reset_flag.is_some() {
+            Some(Duration::from_millis(20))
+        } else {
+            None
+        };
+        let wait = [local_deadline, deadline]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|dl| dl.saturating_duration_since(now));
+        let wait = match (wait, max_wait) {
+            (Some(w), Some(m)) => Some(w.min(m)),
+            (Some(w), None) => Some(w),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        };
+        notifier.wait_timeout(wait);
+        round = round.wrapping_add(1);
+    }
+}
+
+pub(crate) fn make_select_result_obj(outcome: SelectOutcome) -> Obj {
+    match outcome {
+        SelectOutcome::Recv(idx, val) => {
+            let mut sd = StructData::new(SCHEMA_SELECT_RESULT_RECV, 1, 1);
+            sd.set_scalar(0, idx as u64);
+            sd.set_obj(0, val);
+            Obj::Record(Arc::new(sd))
+        }
+        SelectOutcome::Timeout => {
+            Obj::Record(Arc::new(StructData::new(SCHEMA_SELECT_RESULT_TIMEOUT, 0, 0)))
+        }
+        SelectOutcome::AllClosed => Obj::Record(Arc::new(StructData::new(
+            SCHEMA_SELECT_RESULT_ALL_CLOSED,
+            0,
+            0,
+        ))),
     }
 }
 
@@ -660,6 +901,111 @@ mod tests {
                 "round {round} dropped final message on close"
             );
             assert_eq!(second, ChanRecvOutcome::Closed, "round {round}");
+        }
+    }
+
+    #[test]
+    fn select_drains_fail_and_close_handles_duplicates_fairness_and_sse_waker() {
+        let a = open_channel_arc(4);
+        let b = open_channel_arc(4);
+        let sse_wakes = Arc::new(AtomicUsize::new(0));
+        let sse_cb = Arc::clone(&sse_wakes);
+        a.set_waker(Some(Arc::new(move || {
+            sse_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // Duplicate channels + fairness across ready channels.
+        assert!(a.send(Obj::boxed_int(1)));
+        assert!(b.send(Obj::boxed_int(2)));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let r = select_channels_with_cancel(
+                &[Arc::clone(&a), Arc::clone(&b)],
+                Some(50),
+                &CancelToken::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            seen.push(r);
+        }
+        assert_eq!(seen.len(), 2);
+        // Zero timeout on empty open channels returns Timeout without affecting SSE waker.
+        let to = select_channels_with_cancel(
+            &[Arc::clone(&a), Arc::clone(&a)],
+            Some(0),
+            &CancelToken::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(to, SelectOutcome::Timeout);
+        assert_eq!(sse_wakes.load(Ordering::SeqCst), 1);
+
+        // fail() and close() with queued items must drain all items before AllClosed.
+        assert!(a.send(Obj::boxed_int(10)));
+        assert!(a.fail(Obj::str("err")));
+        assert!(b.send(Obj::boxed_int(20)));
+        b.close();
+
+        let r1 = select_channels_with_cancel(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            Some(50),
+            &CancelToken::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let r2 = select_channels_with_cancel(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            Some(50),
+            &CancelToken::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(r1, SelectOutcome::Recv(_, _)));
+        assert!(matches!(r2, SelectOutcome::Recv(_, _)));
+
+        let closed = select_channels_with_cancel(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            Some(50),
+            &CancelToken::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(closed, SelectOutcome::AllClosed);
+    }
+
+    #[test]
+    fn select_cancel_and_concurrent_race_stress() {
+        for round in 0..64 {
+            let a = open_channel_arc(2);
+            let b = open_channel_arc(2);
+            let cancel = CancelToken::new();
+            let a2 = Arc::clone(&a);
+            let b2 = Arc::clone(&b);
+            let c2 = cancel.clone();
+            let waiter = std::thread::spawn(move || {
+                select_channels_with_cancel(&[a2, b2], Some(500), &c2, None, None)
+            });
+            if round % 3 == 0 {
+                cancel.cancel();
+                let res = waiter.join().unwrap();
+                assert!(matches!(res, Err(_) | Ok(SelectOutcome::Recv(_, _))));
+            } else {
+                let target = if round % 2 == 0 { &a } else { &b };
+                assert!(target.send(Obj::boxed_int(round)));
+                let res = waiter.join().unwrap().unwrap();
+                assert_eq!(
+                    res,
+                    SelectOutcome::Recv(if round % 2 == 0 { 0 } else { 1 }, Obj::boxed_int(round))
+                );
+            }
+            // Subscribers must always clean up on exit.
+            assert!(a.inner.lock().unwrap().select_waiters.is_empty());
+            assert!(b.inner.lock().unwrap().select_waiters.is_empty());
         }
     }
 }

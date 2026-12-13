@@ -180,6 +180,7 @@ pub fn encode_obj(val: &Obj, schemas: &[StructSchema], out: &mut Vec<u8>) -> Res
         | Obj::DbQuery(_)
         | Obj::Regex(_)
         | Obj::Chan(_)
+        | Obj::Task(_)
         | Obj::GrpcContext(_) => {
             return Err(JsonError::root(
                 "Value of type 'Function' is not JSON-serializable",

@@ -50,6 +50,24 @@ func main() -> Void {
 | `is_empty` | `() -> Bool` | `true` if `len() == 0` |
 | `is_closed` | `() -> Bool` | `true` after `close()` has been called |
 
+## Selecting Across Channels (`chan.select`)
+
+```conduit
+r := chan.select([a, b], timeout_ms: 100)
+switch r {
+    case SelectResult.Recv(idx, val):
+        print("channel {idx}: {val}")
+    case SelectResult.Timeout:
+        print("timed out")
+    case SelectResult.AllClosed:
+        print("all channels drained and closed")
+}
+```
+
+* `chan.select<T>(channels: [Chan<T>], timeout_ms?: Int) -> SelectResult<T>` waits across same-typed channels and returns `SelectResult.Recv(index: Int, value: T)`, `SelectResult.Timeout`, or `SelectResult.AllClosed`.
+* Queued items are drained completely even after `close()` or `fail(err)` before a channel is treated as closed.
+* `chan.select` uses dedicated channel subscribers separate from the HTTP/SSE reactor waker, so SSE streams and `select` never interfere.
+
 ## Iterating with `for`
 
 Use `for item in ch { ... }` (or `for _ in ch` / `for in ch`) to receive every item in order until the channel is closed and drained:

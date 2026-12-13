@@ -305,6 +305,11 @@ pub const SCHEMA_MAIL_ADDRESS: u32 = 0xFFFF_006C;
 pub const SCHEMA_MAIL_MESSAGE: u32 = 0xFFFF_006D;
 pub const SCHEMA_MAIL_ATTACHMENT: u32 = 0xFFFF_006E;
 pub const SCHEMA_GRPC_CONTEXT: u32 = 0xFFFF_006F;
+pub const SCHEMA_TASK_HANDLE: u32 = 0xFFFF_0070;
+pub const SCHEMA_TASK_ERROR: u32 = 0xFFFF_0071;
+pub const SCHEMA_SELECT_RESULT_RECV: u32 = 0xFFFF_0072;
+pub const SCHEMA_SELECT_RESULT_TIMEOUT: u32 = 0xFFFF_0073;
+pub const SCHEMA_SELECT_RESULT_ALL_CLOSED: u32 = 0xFFFF_0074;
 
 #[inline]
 pub fn is_builtin_error_schema(schema_id: u32) -> bool {
@@ -338,6 +343,7 @@ pub fn is_builtin_error_schema(schema_id: u32) -> bool {
             | SCHEMA_WS_ERROR
             | SCHEMA_TOPIC_ERROR
             | SCHEMA_MAIL_ERROR
+            | SCHEMA_TASK_ERROR
     )
 }
 
@@ -975,6 +981,7 @@ pub enum Obj {
     DbQuery(Arc<crate::native::db_query::DbQueryBuilder>),
     Regex(Arc<crate::native::regex::CompiledRegex>),
     Chan(Arc<crate::native::chan::ChannelState>),
+    Task(Arc<crate::native::task::TaskState>),
     GrpcContext(Arc<crate::vm::exec_grpc::GrpcContextData>),
     Func(u32),
 }
@@ -1081,12 +1088,14 @@ impl Obj {
                 | SCHEMA_APP_ERROR
                 | SCHEMA_TOPIC_ERROR
                 | SCHEMA_MAIL_ERROR
+                | SCHEMA_TASK_ERROR
                     if rec.inline_objs.len() >= 2 =>
                 {
                     rec.inline_objs[1].format_obj()
                 }
                 SCHEMA_FS_ERROR if rec.obj_len >= 3 => rec.get_obj(2).format_obj(),
                 SCHEMA_CHAN_HANDLE => "<chan>".to_string(),
+                SCHEMA_TASK_HANDLE => "<task>".to_string(),
                 SCHEMA_TOPIC_HANDLE => "<topic>".to_string(),
                 SCHEMA_APP_HANDLE => "<app>".to_string(),
                 _ if !rec.inline_objs.is_empty() && matches!(&rec.inline_objs[0], Obj::Str(_)) => {
@@ -1110,6 +1119,7 @@ impl Obj {
             Obj::DbQuery(_) => "<query>".to_string(),
             Obj::Regex(_) => "<regex>".to_string(),
             Obj::Chan(_) => "<chan>".to_string(),
+            Obj::Task(_) => "<task>".to_string(),
             Obj::GrpcContext(_) => "<grpc.Context>".to_string(),
             Obj::Closure(_) | Obj::Func(_) => "<func>".to_string(),
         }
@@ -1134,6 +1144,7 @@ impl PartialEq for Obj {
             (Obj::DbQuery(a), Obj::DbQuery(b)) => Arc::ptr_eq(a, b),
             (Obj::Regex(a), Obj::Regex(b)) => Arc::ptr_eq(a, b),
             (Obj::Chan(a), Obj::Chan(b)) => Arc::ptr_eq(a, b),
+            (Obj::Task(a), Obj::Task(b)) => Arc::ptr_eq(a, b),
             (Obj::GrpcContext(a), Obj::GrpcContext(b)) => Arc::ptr_eq(a, b),
             (Obj::Func(a), Obj::Func(b)) => a == b,
             _ => false,

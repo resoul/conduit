@@ -1663,6 +1663,7 @@ pub enum HttpStreamKind {
 pub struct HttpStreamSpec {
     pub channel: Arc<ChannelState>,
     pub kind: HttpStreamKind,
+    pub(crate) task_scope: Option<Arc<crate::native::task::TaskScopeGuard>>,
 }
 
 impl HttpStreamSpec {
@@ -1737,7 +1738,11 @@ pub fn extract_response_stream_spec(obj: &Obj) -> Option<HttpStreamSpec> {
     } else {
         HttpStreamKind::Raw
     };
-    Some(HttpStreamSpec { channel, kind })
+    Some(HttpStreamSpec {
+        channel,
+        kind,
+        task_scope: None,
+    })
 }
 
 pub fn map_from_pairs(pairs: Vec<(String, String)>) -> Obj {
@@ -4097,6 +4102,7 @@ mod tests {
         let stream = || HttpStreamSpec {
             channel: crate::native::chan::open_channel_arc(1),
             kind: HttpStreamKind::Raw,
+            task_scope: None,
         };
         let detached = stream();
         drop(detached.close_on_shutdown(&server).unwrap());

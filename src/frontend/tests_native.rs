@@ -5869,3 +5869,339 @@ fn cdt_mail_templates_bundle_spawn_and_loopback_e2e() {
         }
     "#).is_err());
 }
+
+#[test]
+fn cdt_task_handles_await_join_all_select_and_bundle_e2e() {
+    let src = r#"
+import * as chan from "cdt.chan"
+import * as time from "cdt.time"
+
+struct Task {
+    label: String
+}
+
+error AppErr {
+    message: String
+}
+
+func compute_val(n: Int) -> Int {
+    return n * 10
+}
+
+func maybe_str(flag: Bool) -> String? {
+    if flag {
+        return "present"
+    }
+    return nil
+}
+
+func fallible(ok: Bool) -> String | AppErr {
+    if ok {
+        return "fine"
+    }
+    return AppErr(message: "boom")
+}
+
+func slow_cancel(ch: chan.Chan<String>) -> String {
+    _s := time.sleep(2000)
+    ch.try_send("slept")
+    return "finished"
+}
+
+func slow_first(ms: Int, val: Int) -> Int {
+    _s := time.sleep(ms)
+    return val
+}
+
+func await(a: Int) -> Int {
+    return a
+}
+
+func spin_compute(c: chan.Chan<Int>) -> Int {
+    var i = 0
+    var acc = 0
+    while i < 2000000 {
+        acc += 1
+        i += 1
+    }
+    c.try_send(acc)
+    return acc
+}
+
+func launch_fail(flag: Bool) -> Task<Int> {
+    return spawn {
+        if flag {
+            return 42
+        }
+        fail("oops")
+    }
+}
+
+func void_or_err(ok: Bool) -> Void | AppErr {
+    if ok {
+        return
+    }
+    return AppErr(message: "ve_err")
+}
+
+export func run_all() -> String {
+    // 1. Existing struct Task + contextual variable/function 'await' + newline after 'await'.
+    item := Task(label: "kept")
+    await_fn := await(9)
+    await := 7
+    x_nl := await
+    assert_eq(x_nl, 7)
+    assert_eq(item.label, "kept")
+    assert_eq(await_fn, 9)
+    assert_eq(await - 3, 4)
+    assert_eq(await + 3, 10)
+
+    // 2. spawn f(x), spawn { return ... }, Task<Void>, repeated join(), await.
+    t_int := spawn compute_val(4)
+    t_copy := t_int
+    r1 := await t_int
+    r2 := t_copy.join()
+    switch r1 {
+        case Int(v): assert_eq(v, 40)
+        case TaskError(e): fail(e.message)
+    }
+    switch r2 {
+        case Int(v): assert_eq(v, 40)
+        case TaskError(e): fail(e.message)
+    }
+    assert(t_int.is_done())
+
+    t_void := spawn {
+        _x := 1 + 1
+        return
+    }
+    switch await t_void {
+        case Nil: assert(true)
+        case TaskError(e): fail(e.message)
+    }
+
+    // 3. Optional Task<String?> vs TaskError(kind: "timeout").
+    t_opt := spawn maybe_str(false)
+    switch t_opt.join_timeout(200) {
+        case Nil: assert(true)
+        case String(s): fail("unexpected string {s}")
+        case TaskError(e): fail("unexpected task error: {e.kind}")
+    }
+
+    // 4. Error union Task<String | AppErr> + join_timeout preserves running task.
+    t_err := spawn fallible(false)
+    switch await t_err {
+        case AppErr(ae): assert_eq(ae.message, "boom")
+        case String(_): fail("expected AppErr")
+        case TaskError(te): fail(te.message)
+    }
+
+    // 5. Runtime error inside task -> TaskError(kind: "runtime_error") without crashing parent.
+    t_div := spawn {
+        x := 1 / 0
+        return x
+    }
+    switch await t_div {
+        case Int(_): fail("expected runtime_error")
+        case TaskError(te): assert_eq(te.kind, "runtime_error")
+    }
+
+    // 6. join_timeout does NOT cancel, explicit cancel() is idempotent.
+    ch_mark := chan.open<String>(1)
+    t_slow := spawn slow_cancel(ch_mark)
+    switch t_slow.join_timeout(10) {
+        case TaskError(te): assert_eq(te.kind, "timeout")
+        case String(_): fail("expected timeout")
+    }
+    assert(!t_slow.is_done())
+    t_slow.cancel()
+    t_slow.cancel()
+    switch await t_slow {
+        case TaskError(te): assert_eq(te.kind, "cancelled")
+        case String(_): fail("expected cancelled")
+    }
+
+    // 7. join_all (empty, duplicates, order) & join_all_timeout (slow first + fast subsequent).
+    empty_tasks := List<Task<Int>>()
+    assert_eq(join_all(empty_tasks).len(), 0)
+    assert_eq(join_all_timeout(empty_tasks, 0).len(), 0)
+
+    t_dup := spawn compute_val(5)
+    dup_res := join_all([t_dup, t_dup])
+    assert_eq(dup_res.len(), 2)
+
+    t_s0 := spawn slow_first(500, 1)
+    t_f1 := spawn compute_val(2)
+    t_f2 := spawn compute_val(3)
+    // Ensure fast ones finish before timeout checks.
+    _w := time.sleep(25)
+    grp := join_all_timeout([t_s0, t_f1, t_f2], 15)
+    assert_eq(grp.len(), 3)
+    switch grp[0] {
+        case TaskError(te): assert_eq(te.kind, "timeout")
+        case _: fail("expected grp[0] timeout")
+    }
+    switch grp[1] {
+        case Int(v): assert_eq(v, 20)
+        case _: fail("expected grp[1] == 20")
+    }
+    switch grp[2] {
+        case Int(v): assert_eq(v, 30)
+        case _: fail("expected grp[2] == 30")
+    }
+
+    // 8. chan.select with scalar Int channels + fail() draining.
+    c1 := chan.open<Int>(4)
+    c2 := chan.open<Int>(4)
+    c2.send(99)
+    c2.fail(AppErr(message: "done"))
+    c1.close()
+    switch chan.select([c1, c2], timeout_ms: 50) {
+        case SelectResult.Recv(idx, val):
+            assert_eq(idx, 1)
+            assert_eq(val, 99)
+        case SelectResult.Timeout: fail("unexpected timeout")
+        case SelectResult.AllClosed: fail("expected queued 99 before AllClosed")
+    }
+    switch chan.select([c1, c2], 10) {
+        case SelectResult.AllClosed: assert(true)
+        case _: fail("expected AllClosed")
+    }
+
+    // 9. task.cancel() stops compute loops and prevents post-loop side effects.
+    spin_ch := chan.open<Int>(1)
+    t_spin := spawn spin_compute(spin_ch)
+    _w2 := time.sleep(5)
+    t_spin.cancel()
+    switch await t_spin {
+        case TaskError(te): assert_eq(te.kind, "cancelled")
+        case Int(_): fail("expected cancelled spin")
+    }
+    assert(spin_ch.is_empty())
+
+    // 10. 200 duplicate handles in join_all_timeout(tasks, 0) all return timeout.
+    t_dup_slow := spawn slow_first(500, 1)
+    var dup200: [Task<Int>] = []
+    var k = 0
+    while k < 200 {
+        dup200.append(t_dup_slow)
+        k += 1
+    }
+    res200 := join_all_timeout(dup200, 0)
+    assert_eq(res200.len(), 200)
+    var j = 0
+    while j < 200 {
+        switch res200[j] {
+            case TaskError(te): assert_eq(te.kind, "timeout")
+            case Int(_): fail("expected timeout at {j}")
+        }
+        j += 1
+    }
+    _ignore := await t_dup_slow
+
+    // 11. fail() as diverging tail in non-Void spawn produces valid bytecode.
+    switch await launch_fail(true) {
+        case Int(v): assert_eq(v, 42)
+        case TaskError(te): fail(te.message)
+    }
+    switch await launch_fail(false) {
+        case Int(_): fail("expected runtime_error from fail()")
+        case TaskError(te): assert_eq(te.kind, "runtime_error")
+    }
+
+    // 12. Void | Error inside spawn (with and without explicit return).
+    t_ve1 := spawn {
+        void_or_err(false)?
+        return
+    }
+    switch await t_ve1 {
+        case AppErr(ae): assert_eq(ae.message, "ve_err")
+        case _: fail("expected AppErr from t_ve1")
+    }
+    t_ve2 := spawn {
+        void_or_err(true)?
+    }
+    switch await t_ve2 {
+        case Nil: assert(true)
+        case _: fail("expected Nil/Void from t_ve2")
+    }
+
+    return "ok"
+}
+"#;
+
+    let module = compile_source(src).expect("compile task handles E2E");
+    let fid = module.func_id("run_all").unwrap();
+
+    // Direct VM run
+    let mut vm = Vm::new();
+    let res = vm.call_obj(&module, fid, &[], &[]).unwrap();
+    assert_eq!(res, Obj::str("ok"));
+
+    // .cdtb bundle roundtrip
+    let bundle = crate::ir::bundle::encode_bundle(&module, fid, 0).unwrap();
+    let (decoded, _, _) = crate::ir::bundle::decode_bundle(&bundle).unwrap();
+    let mut bvm = Vm::new();
+    let bfid = decoded.func_id("run_all").unwrap();
+    let bres = bvm.call_obj(&decoded, bfid, &[], &[]).unwrap();
+    assert_eq!(bres, Obj::str("ok"));
+
+    // Negative compile check: non-Void spawn expression missing return on a branch.
+    assert!(compile_source(r#"
+        func launch(flag: Bool) -> Task<Int> {
+            return spawn {
+                if flag {
+                    return 42
+                }
+            }
+        }
+    "#).is_err());
+
+    // Negative compile check: user-defined `fail` does not count as diverging builtin.
+    assert!(compile_source(r#"
+        func fail(n: Int) -> Int { return n }
+        func launch(flag: Bool) -> Task<Int> {
+            return spawn {
+                if flag { return 42 }
+                fail(1)
+            }
+        }
+    "#).is_err());
+}
+
+#[test]
+fn cdt_user_defined_fail_does_not_lower_as_builtin() {
+    let m0 = compile_source(r#"
+        func fail() -> Void {
+            return
+        }
+        export func main() -> String {
+            fail()
+            return "ok"
+        }
+    "#).expect("compile 0-arg user fail");
+    let mut vm0 = Vm::new();
+    let fid0 = m0.func_id("main").unwrap();
+    assert_eq!(vm0.call_obj(&m0, fid0, &[], &[]).unwrap(), Obj::str("ok"));
+
+    let m1 = compile_source(r#"
+        func fail(msg: String) -> Void {
+            _ignore := msg
+            return
+        }
+        export func main() -> Int {
+            fail("direct")
+            t := spawn {
+                fail("inside-spawn")
+                return 42
+            }
+            switch await t {
+                case Int(v): return v
+                case TaskError(_): return -1
+            }
+        }
+    "#).expect("compile 1-arg user fail");
+    let mut vm1 = Vm::new();
+    let fid1 = m1.func_id("main").unwrap();
+    assert_eq!(vm1.call_scalar(&m1, fid1, &[], &[]).unwrap(), 42);
+}

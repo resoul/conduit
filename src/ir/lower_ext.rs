@@ -873,7 +873,32 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
     // ── cdt.chan ────────────────────────────────────────────────────────────
 
-    pub(crate) fn lower_chan_call(&mut self, sym: &str, args: &[Expr]) -> Result<u16, String> {
+    pub(crate) fn lower_chan_call(
+        &mut self,
+        sym: &str,
+        args: &[Expr],
+        named_args: &[NamedArg],
+    ) -> Result<u16, String> {
+        if sym == "select" {
+            let list_o = self.lower_obj(&args[0])?;
+            let timeout_reg = if let Some(t_expr) = args
+                .get(1)
+                .or_else(|| named_args.iter().find(|n| n.name == "timeout_ms").map(|n| &n.value))
+            {
+                self.lower_scalar(t_expr)?
+            } else {
+                u16::MAX
+            };
+            let dst = self.alloc_temp_o();
+            self.ops.push(Op::ExtOp {
+                kind: EXT_CHAN_OP,
+                aux: crate::native::chan::CHAN_SELECT,
+                a: dst,
+                b: list_o,
+                c: timeout_reg,
+            });
+            return Ok(dst);
+        }
         if !matches!(sym, "open" | "Chan") {
             return Err(format!("Unsupported cdt.chan symbol '{}'", sym));
         }
@@ -1001,6 +1026,51 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(0)
             }
             _ => Err(format!("Unsupported chan.Chan method '.{}()'", method)),
+        }
+    }
+
+    pub(crate) fn lower_task_method(
+        &mut self,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<u16, String> {
+        let task_o = self.lower_obj(target)?;
+        match method {
+            "join" => {
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 0,
+                    a: dst,
+                    b: task_o,
+                    c: 0,
+                });
+                Ok(dst)
+            }
+            "join_timeout" => {
+                let ms_s = self.lower_scalar(&args[0])?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 1,
+                    a: dst,
+                    b: task_o,
+                    c: ms_s,
+                });
+                Ok(dst)
+            }
+            "cancel" => {
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 3,
+                    a: 0,
+                    b: task_o,
+                    c: 0,
+                });
+                Ok(0)
+            }
+            _ => Err(format!("Unsupported Task method '.{}()'", method)),
         }
     }
 

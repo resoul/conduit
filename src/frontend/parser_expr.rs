@@ -199,7 +199,28 @@ impl Parser {
         )
     }
 
+    fn can_start_await_operand(&self) -> bool {
+        let cur = self.peek();
+        let next = self.peek_ahead(1);
+        if next.span.line != cur.span.line {
+            return false;
+        }
+        match &next.kind {
+            TokenKind::Ident(_) | TokenKind::KwSpawn | TokenKind::KwIf | TokenKind::KwSwitch => true,
+            // Treat `await(x)` as a call, but `await (expr)` with whitespace as await.
+            TokenKind::LParen => next.span.col > cur.span.col + 5,
+            _ => false,
+        }
+    }
+
     fn parse_unary(&mut self) -> Result<Expr, ParserError> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "await")
+            && self.can_start_await_operand()
+        {
+            let span = self.bump().span;
+            let expr = self.parse_unary()?;
+            return Ok(Expr::new(ExprKind::Await(Box::new(expr)), span));
+        }
         if self.match_token(&TokenKind::Minus) {
             let span = self.peek().span;
             if self.check(&TokenKind::IntMinMagnitude) {
@@ -395,6 +416,20 @@ impl Parser {
             TokenKind::KwNil => {
                 self.bump();
                 Ok(Expr::new(ExprKind::Nil, tok.span))
+            }
+            TokenKind::KwSpawn => {
+                self.bump();
+                let block = if self.check(&TokenKind::LBrace) {
+                    self.parse_block()?
+                } else {
+                    let expr = self.parse_expr()?;
+                    let expr_span = expr.span;
+                    Block {
+                        stmts: vec![Stmt::new(StmtKind::Return(Some(expr)), expr_span)],
+                        span: tok.span,
+                    }
+                };
+                Ok(Expr::new(ExprKind::Spawn(block), tok.span))
             }
             TokenKind::KwFunc => {
                 self.bump();
@@ -762,6 +797,20 @@ impl Parser {
             TokenKind::KwNil => {
                 self.bump();
                 Ok(Expr::new(ExprKind::Nil, tok.span))
+            }
+            TokenKind::KwSpawn => {
+                self.bump();
+                let block = if self.check(&TokenKind::LBrace) {
+                    self.parse_block()?
+                } else {
+                    let expr = self.parse_expr()?;
+                    let expr_span = expr.span;
+                    Block {
+                        stmts: vec![Stmt::new(StmtKind::Return(Some(expr)), expr_span)],
+                        span: tok.span,
+                    }
+                };
+                Ok(Expr::new(ExprKind::Spawn(block), tok.span))
             }
             TokenKind::Ident(ref id) => {
                 let id_val = id.clone();

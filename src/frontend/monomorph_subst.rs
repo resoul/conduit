@@ -94,6 +94,35 @@ pub(crate) fn resolve_type_expr_with_scope(
                     type_args: vec![elem],
                 });
             }
+            if name == "Task" && !checked.generic_structs.contains_key("Task") {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'Task' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr_with_scope(&type_args[0], checked, type_params)?;
+                return Ok(Type::Generic {
+                    type_id: TypeId {
+                        module: ModuleId::Builtin,
+                        name: "Task".to_string(),
+                    },
+                    type_args: vec![elem],
+                });
+            }
+            if crate::frontend::check_native::is_select_result_type_name(name, checked) {
+                if type_args.len() != 1 {
+                    return Err(format!(
+                        "Generic type 'SelectResult' expects 1 type argument(s), got {}",
+                        type_args.len()
+                    ));
+                }
+                let elem = resolve_type_expr_with_scope(&type_args[0], checked, type_params)?;
+                return Ok(Type::Generic {
+                    type_id: TypeId::native("cdt.chan", "SelectResult"),
+                    type_args: vec![elem],
+                });
+            }
             let expected_arity = checked
                 .generic_structs
                 .get(name)
@@ -569,6 +598,8 @@ fn subst_expr(expr: &mut Expr, subst: &HashMap<String, TypeExpr>) {
             }
             subst_block(body, subst);
         }
+        ExprKind::Spawn(block) => subst_block(block, subst),
+        ExprKind::Await(inner) => subst_expr(inner, subst),
         ExprKind::IfExpr { condition, then_block, else_block, .. } => {
             subst_expr(condition, subst);
             subst_block(then_block, subst);

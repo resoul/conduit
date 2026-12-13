@@ -298,6 +298,7 @@ pub fn check_program_with_roots(
                     in_defer: false,
                     in_test: false,
                     errors: Vec::new(),
+                    spawn_returns: None,
                     source_file: source_file.clone(),
                 };
                 tc.bind("db".to_string(), db_conn_ty.clone());
@@ -384,6 +385,7 @@ pub fn check_program_with_roots(
                 in_defer: false,
                 in_test: true,
                 errors: Vec::new(),
+                spawn_returns: None,
                 source_file,
             };
             let _ = tc.check_block(body);
@@ -564,6 +566,7 @@ fn check_concrete_func_at(
         in_defer: false,
         in_test,
         errors: Vec::new(),
+        spawn_returns: None,
         source_file,
     };
     for (param, ty) in params.iter().zip(sig.params.iter()) {
@@ -617,6 +620,7 @@ fn check_param_defaults(
                 in_defer: false,
                 in_test: false,
                 errors: Vec::new(),
+                spawn_returns: None,
                 source_file: source_file.clone(),
             };
             let res = tc.check_expr(def_expr, Some(&expected));
@@ -660,6 +664,7 @@ fn check_default_exprs(
                             in_defer: false,
                             in_test: false,
                             errors: Vec::new(),
+                    spawn_returns: None,
                             source_file: source_file.clone(),
                         };
                         let res = tc.check_expr(def_expr, Some(&expected));
@@ -707,6 +712,7 @@ fn check_default_exprs(
                                     in_defer: false,
                                     in_test: false,
                                     errors: Vec::new(),
+                    spawn_returns: None,
                                     source_file: source_file.clone(),
                                 };
                                 let res = tc.check_expr(def_expr, Some(&expected));
@@ -887,6 +893,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) in_defer: bool,
     pub(crate) in_test: bool,
     pub(crate) errors: Vec<String>,
+    pub(crate) spawn_returns: Option<Vec<Type>>,
     pub(crate) source_file: Option<String>,
 }
 
@@ -1190,11 +1197,19 @@ impl<'a> Checker<'a> {
                             self.current_return, expr.ty
                         ));
                     }
-                } else if !Type::Void.is_assignable_to(&self.current_return) {
-                    return Err(format!(
-                        "Empty return in function returning {}",
-                        self.current_return
-                    ));
+                    if let Some(ref mut rets) = self.spawn_returns {
+                        rets.push(expr.ty.clone());
+                    }
+                } else {
+                    if !Type::Void.is_assignable_to(&self.current_return) {
+                        return Err(format!(
+                            "Empty return in function returning {}",
+                            self.current_return
+                        ));
+                    }
+                    if let Some(ref mut rets) = self.spawn_returns {
+                        rets.push(Type::Void);
+                    }
                 }
             }
             StmtKind::If {
@@ -1335,9 +1350,11 @@ impl<'a> Checker<'a> {
                 let prev_loop = self.loop_depth;
                 let prev_defer = self.in_defer;
                 let prev_ret = std::mem::replace(&mut self.current_return, Type::Void);
+                let prev_spawn_rets = self.spawn_returns.take();
                 self.loop_depth = 0;
                 self.in_defer = false;
                 let _ = self.check_block(block);
+                self.spawn_returns = prev_spawn_rets;
                 self.current_return = prev_ret;
                 self.in_defer = prev_defer;
                 self.loop_depth = prev_loop;
@@ -1451,6 +1468,23 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(());
             }
+            if let Some(elem_ty) = crate::frontend::check_native::select_result_elem(scrutinee_ty) {
+                let (lhs, rhs) = pat_name.rsplit_once('.').unwrap();
+                if !crate::frontend::check_native::is_select_result_type_name(lhs, self.checked) {
+                    return Err(format!(
+                        "Enum pattern '{}' does not match type '{}'",
+                        pat_name, scrutinee_ty
+                    ));
+                }
+                let (_, resolved) =
+                    crate::frontend::check_native::resolve_select_result_bindings(elem_ty, rhs, &[])?;
+                if rhs == "Recv" && resolved.is_empty() {
+                    return Err(
+                        "Variant 'SelectResult.Recv' has payload fields; match with 'case SelectResult.Recv(idx, val):' or 'case SelectResult.Recv(_, _):'".to_string()
+                    );
+                }
+                return Ok(());
+            }
             if let Type::DataEnum(ename) = scrutinee_ty {
                 if lhs != ename {
                     return Err(format!(
@@ -1505,6 +1539,27 @@ impl<'a> Checker<'a> {
             bindings,
         } = &pat.kind
         {
+            if let Some(elem_ty) = crate::frontend::check_native::select_result_elem(scrutinee_ty) {
+                if !crate::frontend::check_native::is_select_result_type_name(
+                    enum_name,
+                    self.checked,
+                ) {
+                    return Err(format!(
+                        "Enum pattern '{}.{}' does not match type '{}'",
+                        enum_name, variant_name, scrutinee_ty
+                    ));
+                }
+                let elem_ty = elem_ty.clone();
+                let (_, resolved) = crate::frontend::check_native::resolve_select_result_bindings(
+                    &elem_ty,
+                    variant_name,
+                    bindings,
+                )?;
+                for (local, ty, _, _, _) in resolved {
+                    self.bind(local, ty);
+                }
+                return Ok(());
+            }
             let Type::DataEnum(ename) = scrutinee_ty else {
                 return Err(format!(
                     "Variant pattern '{}.{}' requires enum type, got {}",
@@ -1688,6 +1743,13 @@ impl<'a> Checker<'a> {
                 self.check_expr(inner, None)?;
                 match &inner.ty {
                     Type::Union(vars) => {
+                        if let Some(ref mut rets) = self.spawn_returns {
+                            for v in vars {
+                                if is_error_type(v, self.checked) {
+                                    rets.push(v.clone());
+                                }
+                            }
+                        }
                         let non_err: Vec<Type> = vars
                             .iter()
                             .filter(|v| !is_error_type(v, self.checked))
@@ -1837,6 +1899,85 @@ impl<'a> Checker<'a> {
                 return_type,
                 body,
             } => self.check_closure(params, return_type, body, expected)?,
+            ExprKind::Spawn(block) => {
+                let expected_inner = match expected {
+                    Some(Type::Generic { type_id, type_args })
+                        if type_id.module == ModuleId::Builtin
+                            && type_id.name == "Task"
+                            && type_args.len() == 1 =>
+                    {
+                        type_args[0].clone()
+                    }
+                    _ => Type::Any,
+                };
+                let prev_loop = self.loop_depth;
+                let prev_defer = self.in_defer;
+                let prev_ret = std::mem::replace(&mut self.current_return, expected_inner);
+                let prev_spawn_rets = self.spawn_returns.replace(Vec::new());
+                self.loop_depth = 0;
+                self.in_defer = false;
+                let _ = self.check_block(block);
+                let collected = self.spawn_returns.take().unwrap_or_default();
+                self.spawn_returns = prev_spawn_rets;
+                self.current_return = prev_ret;
+                self.in_defer = prev_defer;
+                self.loop_depth = prev_loop;
+
+                let ret_ty = if collected.is_empty() || collected.iter().all(|t| *t == Type::Void) {
+                    Type::Void
+                } else if collected.contains(&Type::Void) {
+                    let non_void_all_err = collected
+                        .iter()
+                        .filter(|t| **t != Type::Void)
+                        .all(|t| is_error_type(t, self.checked));
+                    if !non_void_all_err {
+                        return Err(
+                            "Cannot mix Void and non-Void return in spawn expression".to_string(),
+                        );
+                    }
+                    Type::union(collected)
+                } else if collected.iter().all(|t| is_error_type(t, self.checked))
+                    && !block_diverges(block)
+                {
+                    let mut all = collected;
+                    all.push(Type::Void);
+                    Type::union(all)
+                } else {
+                    if !block_diverges(block) {
+                        return Err(
+                            "Not all code paths in non-Void spawn expression return a value"
+                                .to_string(),
+                        );
+                    }
+                    Type::union(collected)
+                };
+                Type::Generic {
+                    type_id: TypeId {
+                        module: ModuleId::Builtin,
+                        name: "Task".to_string(),
+                    },
+                    type_args: vec![ret_ty],
+                }
+            }
+            ExprKind::Await(inner) => {
+                self.check_expr(inner, None)?;
+                let Type::Generic { type_id, type_args } = &inner.ty else {
+                    return Err(format!("'await' expects Task<T>, got {}", inner.ty));
+                };
+                if type_id.module != ModuleId::Builtin
+                    || type_id.name != "Task"
+                    || type_args.len() != 1
+                {
+                    return Err(format!("'await' expects Task<T>, got {}", inner.ty));
+                }
+                Type::union(vec![
+                    type_args[0].clone(),
+                    Type::Custom(TypeId {
+                        module: ModuleId::Builtin,
+                        name: "TaskError".to_string(),
+                    }),
+                ])
+            }
             ExprKind::Call {
                 callee,
                 type_args,
@@ -2046,6 +2187,18 @@ impl<'a> Checker<'a> {
 
         if !cov.has_catch_all {
             match &expr.ty {
+                Type::Generic { type_id, .. }
+                    if type_id.module == ModuleId::Native("cdt.chan".to_string())
+                        && type_id.name == "SelectResult" =>
+                {
+                    let missing = select_result_missing_variants(&cov);
+                    if !missing.is_empty() {
+                        return Err(format!(
+                            "Non-exhaustive switch on SelectResult: missing variant(s) {}",
+                            missing.join(", ")
+                        ));
+                    }
+                }
                 Type::DataEnum(ename) => {
                     if let Some(dvars) = self.checked.data_enums.get(ename) {
                         let missing: Vec<&str> = dvars
@@ -2060,6 +2213,18 @@ impl<'a> Checker<'a> {
                                 missing.join(", ")
                             ));
                         }
+                    }
+                }
+                Type::Generic { type_id, .. }
+                    if type_id.module == ModuleId::Native("cdt.chan".to_string())
+                        && type_id.name == "SelectResult" =>
+                {
+                    let missing = select_result_missing_variants(&cov);
+                    if !missing.is_empty() {
+                        return Err(format!(
+                            "Non-exhaustive switch on SelectResult: missing variant(s) {}",
+                            missing.join(", ")
+                        ));
                     }
                 }
                 Type::Enum(ename) => {
@@ -2105,6 +2270,13 @@ impl<'a> Checker<'a> {
                 Type::Union(variants) if is_expr => {
                     let all_covered = variants.iter().all(|v| match v {
                         Type::Nil => cov.covered_nil,
+                        Type::Generic { type_id, .. }
+                            if type_id.module == ModuleId::Native("cdt.chan".to_string())
+                                && type_id.name == "SelectResult" =>
+                        {
+                            cov.covered_types.iter().any(|t| t == v)
+                                || select_result_missing_variants(&cov).is_empty()
+                        }
                         Type::DataEnum(ename) => {
                             cov.covered_types.iter().any(|t| t == v)
                                 || self.checked.data_enums.get(ename).is_some_and(|dvars| {
@@ -2193,6 +2365,7 @@ impl<'a> Checker<'a> {
         let schema: &[(&str, Type)] = match name {
             "IndexError" => &[("index", Type::Int), ("length", Type::Int), ("message", Type::String)],
             "KeyError" => &[("key", Type::String), ("message", Type::String)],
+            "TaskError" => &[("kind", Type::String), ("message", Type::String)],
             _ => &[("value", Type::String), ("message", Type::String)],
         };
         if !named_args.is_empty() {
@@ -2242,6 +2415,13 @@ struct SwitchCoverage {
     covered_false: bool,
     covered_nil: bool,
     covered_types: Vec<Type>,
+}
+
+fn select_result_missing_variants(cov: &SwitchCoverage) -> Vec<&'static str> {
+    ["Recv", "Timeout", "AllClosed"]
+        .into_iter()
+        .filter(|v| !cov.covered_variants.contains(*v))
+        .collect()
 }
 
 fn unify_branch_types(
@@ -2427,6 +2607,8 @@ fn expr_diverges(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Call { callee, .. } => {
             matches!(&callee.kind, ExprKind::Ident(name) if name == "fail")
+                && matches!(callee.ty, Type::Any)
+                && expr.ty == Type::Void
         }
         ExprKind::IfExpr {
             then_block,

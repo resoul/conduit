@@ -54,7 +54,7 @@ use crate::vm::opcode::{
     EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET, EXT_MAP_VALUES,
     EXT_MATH_OP, EXT_METRICS_OP, EXT_PATH_OP, EXT_PIPELINE_REDUCE, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_PROCESS_OP,
     EXT_REDIS_OP, EXT_MAIL_OP, EXT_GRPC_OP, EXT_REGEX_OP, EXT_SPAWN, EXT_STR_IS_EMPTY, EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT,
-    EXT_STR_TO_INT, EXT_TIME_OP, EXT_TOPIC_OP, EXT_URL_OP, EXT_WS_OP, EXT_APP_OP, EXT_ENV_LOAD_DOTENV,
+    EXT_STR_TO_INT, EXT_TASK_OP, EXT_TIME_OP, EXT_TOPIC_OP, EXT_URL_OP, EXT_WS_OP, EXT_APP_OP, EXT_ENV_LOAD_DOTENV,
 };
 use crate::vm::value::{
     ListStorage, MapKey, MapVal, Obj, OrderedMap, SCHEMA_BOXED_BOOL, SCHEMA_BOXED_FLOAT,
@@ -406,6 +406,9 @@ impl Vm {
             EXT_CHAN_OP => {
                 self.exec_chan_op(s_base, o_base, aux, a, b, c)?;
             }
+            EXT_TASK_OP => {
+                self.exec_task_op(s_base, o_base, aux, a, b, c)?;
+            }
             EXT_REGEX_OP => {
                 self.exec_regex_op(s_base, o_base, aux, a, b, c)?;
             }
@@ -419,6 +422,8 @@ impl Vm {
                 self.exec_topic_op(module, s_base, o_base, aux, a, b, c)?;
             }
             EXT_SPAWN => {
+                let is_handle = aux != 0;
+                let ret_tag = c;
                 let callee = self.objs[o_base + a as usize].clone();
                 let mod_arc = self
                     .host
@@ -433,10 +438,42 @@ impl Vm {
                         .map(|app| &app.tasks)
                 }).unwrap_or(&self.host.spawn_tracker);
                 let child_tracker = Arc::clone(tracker);
-                let cancel_token = self.host.cancel_token.child();
+                let cancel_token = if is_handle {
+                    self.host
+                        .task_scope
+                        .as_ref()
+                        .map(|s| s.cancel_token().child())
+                        .unwrap_or_else(|| self.host.cancel_token.child())
+                } else {
+                    self.host.cancel_token.child()
+                };
                 let abort_child = cancel_token.clone();
-                let abort_guard = tracker.force_abort.register_wake(Arc::new(move || abort_child.cancel()))
-                    .ok_or_else(|| err_msg("Task cancelled on shutdown"))?;
+                let Some(abort_guard) = tracker
+                    .force_abort
+                    .register_wake(Arc::new(move || abort_child.cancel()))
+                else {
+                    if is_handle {
+                        let st = crate::native::task::TaskState::new_failed(
+                            cancel_token,
+                            crate::native::task::TASK_ERR_CANCELLED,
+                            "Task cancelled on shutdown".to_string(),
+                        );
+                        self.objs[o_base + b as usize] =
+                            crate::native::task::make_task_handle(st);
+                        return Ok(());
+                    }
+                    return Err(err_msg("Task cancelled on shutdown"));
+                };
+                let task_state = if is_handle {
+                    let st = crate::native::task::TaskState::new(cancel_token.clone());
+                    if let Some(scope) = &self.host.task_scope {
+                        scope.register(&st);
+                    }
+                    Some(st)
+                } else {
+                    None
+                };
+                let task_bg = task_state.clone();
                 let script_args = self.script_args.clone();
                 let routers = self.host.routers.clone();
                 let http_clients = self.host.http_clients.clone();
@@ -447,9 +484,12 @@ impl Vm {
                 let exec_deadline = crate::vm::earlier_deadline(self.host.exec_deadline, None);
                 let exec_reset_flag = self.host.exec_reset_flag.clone();
                 flush_stdout();
-                tracker.spawn_task("conduit-task", move |permit| {
+                let spawn_res = tracker.spawn_task_checked("conduit-task", move |mut permit| {
                     let _abort_guard = abort_guard;
                     let cancel_ref = cancel_token.clone();
+                    if let Some(ref st) = task_bg {
+                        st.set_worker_thread(std::thread::current().id());
+                    }
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut child_vm = Vm::new();
                         child_vm.script_args = script_args;
@@ -458,37 +498,94 @@ impl Vm {
                         child_vm.host.db_pools = db_pools;
                         child_vm.host.db_pool_free = db_pool_free;
                         child_vm.host.spawn_tracker = child_tracker;
-                        child_vm.host.cancel_token = cancel_token;
+                        child_vm.host.cancel_token = cancel_token.clone();
+                        child_vm.host.abort_loop_on_cancel = is_handle;
+                        let child_scope = crate::native::task::TaskScope::new(cancel_token.child());
+                        child_vm.host.task_scope = Some(Arc::clone(&child_scope));
                         child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                         child_vm.host.permissions = permissions;
                         child_vm.host.password_hash_gate = password_hash_gate;
                         child_vm.set_call_cancellation(exec_deadline, exec_reset_flag);
                         let call_res =
-                            child_vm.invoke_zero_arg_cb(&mod_arc, 0, 0, &callee, 0);
+                            child_vm.invoke_zero_arg_cb(&mod_arc, 0, 0, &callee, ret_tag as u8);
+                        let _ = child_scope.close_and_drain(std::time::Duration::from_millis(500));
+                        child_vm.host.task_scope = None;
                         let was_cancelled = child_vm.check_call_cancelled().is_some();
-                        if let Err(ref e) = call_res
+                        if !is_handle
+                            && let Err(ref e) = call_res
                             && !was_cancelled
                         {
                             eprintln!("[spawn] {}", e.message);
                         }
                         flush_stdout();
-                        was_cancelled
+                        (call_res, was_cancelled)
                     }));
+                    drop(_abort_guard);
                     match res {
-                        Ok(was_cancelled) => {
-                            if was_cancelled || cancel_ref.is_cancelled() {
+                        Ok((call_res, was_cancelled)) => {
+                            let cancelled =
+                                was_cancelled || (call_res.is_err() && cancel_ref.is_cancelled());
+                            if cancelled {
                                 permit.mark_cancelled();
                             }
+                            // Release SpawnTracker slot BEFORE notifying `await` / `join` waiters
+                            // so sequential `await t; spawn ...` at CONDUIT_MAX_TASKS=1 never races.
+                            drop(permit);
+                            if let Some(st) = task_bg {
+                                if cancelled {
+                                    st.complete_error(
+                                        crate::native::task::TASK_ERR_CANCELLED,
+                                        "Task cancelled",
+                                    );
+                                } else {
+                                    match call_res {
+                                        Ok(val) => st.complete_value(val),
+                                        Err(e) => st.complete_error(
+                                            crate::native::task::TASK_ERR_RUNTIME,
+                                            e.message,
+                                        ),
+                                    }
+                                }
+                            }
                         }
-                        Err(_) => {
+                        Err(panic_payload) => {
                             if cancel_ref.is_cancelled() {
                                 permit.mark_cancelled();
                             }
-                            eprintln!("[spawn] background task panicked");
+                            drop(permit);
+                            if let Some(st) = task_bg {
+                                let raw = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                                    (*s).to_string()
+                                } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                                    s.clone()
+                                } else {
+                                    "Task panicked".to_string()
+                                };
+                                let bounded: String = raw.chars().take(256).collect();
+                                st.complete_error(
+                                    crate::native::task::TASK_ERR_PANICKED,
+                                    bounded,
+                                );
+                            } else {
+                                eprintln!("[spawn] background task panicked");
+                            }
                             flush_stdout();
                         }
                     }
-                })?;
+                });
+                match (spawn_res, task_state) {
+                    (Ok(()), Some(st)) => {
+                        self.objs[o_base + b as usize] =
+                            crate::native::task::make_task_handle(st);
+                    }
+                    (Err((kind, msg)), Some(st)) => {
+                        st.complete_error(kind, msg);
+                        self.objs[o_base + b as usize] =
+                            crate::native::task::make_task_handle(st);
+                    }
+                    (Ok(()), None) => {}
+                    (Err((_, msg)), None) => return Err(err_msg(&msg)),
+                }
             }
             EXT_STR_TO_INT => {
                 let Obj::Str(s) = &self.objs[o_base + b as usize] else {

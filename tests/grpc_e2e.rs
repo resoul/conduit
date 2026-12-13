@@ -1712,3 +1712,142 @@ export func main() -> Void {{
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grpc_streaming_rpc_child_task_scope_and_cancel_on_rst() {
+    let port = free_port();
+    let src = format!(
+        r#"
+import * as app from "cdt.app"
+import * as cache from "cdt.cache"
+import * as chan from "cdt.chan"
+import * as grpc from "cdt.grpc"
+import * as http from "cdt.http"
+import * as time from "cdt.time"
+
+struct StreamReq {{
+    @proto.tag(1) count: Int
+}}
+
+struct StreamItem {{
+    @proto.tag(1) seq: Int
+}}
+
+@proto.package("scope.v1")
+service ScopedSvc {{
+    rpc StreamWithTask(req: StreamReq) -> stream StreamItem {{
+        out := chan.open<StreamItem>(4)
+        // Handle-backed child task must stay alive for the full lifetime of the stream!
+        _producer := spawn {{
+            var i = 0
+            while i < req.count {{
+                _s := time.sleep(5)
+                out.send(StreamItem(seq: i))
+                i += 1
+            }}
+            out.close()
+        }}
+        return out
+    }}
+
+    rpc SlowCancel(req: StreamReq, ctx: grpc.Context) -> stream StreamItem {{
+        out := chan.open<StreamItem>(2)
+        c := cache.open("scope_test")
+        _worker := spawn {{
+            out.send(StreamItem(seq: 1))
+            _s := time.sleep(5000)
+            c.set("finished", "yes")
+            out.close()
+        }}
+        return out
+    }}
+}}
+
+func health_ok(_req: http.Request) -> http.Response {{
+    return http.text("ok")
+}}
+
+router ScopeApi {{
+    get "/health" => health_ok
+}}
+
+app ScopedApp {{
+    http ScopeApi on "127.0.0.1:{port}"
+    grpc ScopedSvc
+    metrics "/metrics"
+    shutdown 1s
+}}
+
+export func main() -> Void {{
+    _r := app.run<ScopedApp>()
+}}
+"#
+    );
+
+    let dir = std::env::temp_dir().join(format!("conduit_grpc_scope_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cdt_path = dir.join("scoped.cdt");
+    std::fs::write(&cdt_path, src).unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_conduit"))
+        .args(["run", cdt_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "server failed to bind");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut cli = TestH2Client::connect(port, false, None);
+    // 1. Server stream with handle-backed child task produces all 4 items before closing.
+    let sid1 = cli.start_grpc_stream("/scope.v1.ScopedSvc/StreamWithTask", &[], false);
+    cli.send_grpc_message(sid1, &proto_encode_int(1, 4), true);
+    cli.pump_until(Duration::from_secs(3), |c| c.streams[&sid1].ended);
+    assert_eq!(cli.streams[&sid1].grpc_status(), Some(0));
+    assert_eq!(
+        cli.streams[&sid1].messages().len(),
+        4,
+        "child spawn producer in RPC must stay alive for full stream"
+    );
+
+    // 2. Client RST_STREAM cancels SlowCancel RPC scope and its child task immediately.
+    let sid2 = cli.start_grpc_stream("/scope.v1.ScopedSvc/SlowCancel", &[], false);
+    cli.send_grpc_message(sid2, &proto_encode_int(1, 1), true);
+    cli.pump_until(Duration::from_secs(2), |c| !c.streams[&sid2].data_bytes.is_empty());
+    cli.send_rst(sid2, 8);
+
+    // Poll /metrics over HTTP/1.1 on the shared port to verify the child task actually exited and cancelled.
+    let poll_dl = Instant::now() + Duration::from_secs(3);
+    let mut metrics_ok = false;
+    let mut last_body = String::new();
+    while Instant::now() < poll_dl {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut body);
+        if body.contains("conduit_tasks_cancelled_total ")
+            && !body.contains("conduit_tasks_cancelled_total 0\n")
+            && body.contains("conduit_tasks_active 0\n")
+            && body.contains("conduit_grpc_requests_total{service=\"ScopedSvc\",method=\"SlowCancel\",status=\"CANCELLED\"} 1\n")
+        {
+            metrics_ok = true;
+            break;
+        }
+        last_body = body;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        metrics_ok,
+        "expected child task inside cancelled RPC to cancel and exit; last /metrics:\n{last_body}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

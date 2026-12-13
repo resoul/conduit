@@ -586,6 +586,46 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ExprKind::Closure { params, return_type, body } => {
                 self.lower_closure(params, return_type, body, &expr.ty)
             }
+            ExprKind::Spawn(block) => {
+                let inner_ty = match &expr.ty {
+                    Type::Generic { type_args, .. } if type_args.len() == 1 => {
+                        type_args[0].clone()
+                    }
+                    _ => Type::Void,
+                };
+                let ret_tag: u16 = match &inner_ty {
+                    Type::Int | Type::Enum(_) => 1,
+                    Type::Float => 2,
+                    Type::Bool => 3,
+                    _ => 0,
+                };
+                let closure_ty = Type::Function {
+                    params: Vec::new(),
+                    return_type: Box::new(inner_ty),
+                };
+                let closure_obj = self.lower_closure(&[], &None, block, &closure_ty)?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_SPAWN,
+                    aux: 1,
+                    a: closure_obj,
+                    b: dst,
+                    c: ret_tag,
+                });
+                Ok(dst)
+            }
+            ExprKind::Await(inner) => {
+                let task_o = self.lower_obj(inner)?;
+                let dst = self.alloc_temp_o();
+                self.ops.push(Op::ExtOp {
+                    kind: crate::vm::opcode::EXT_TASK_OP,
+                    aux: 0,
+                    a: dst,
+                    b: task_o,
+                    c: 0,
+                });
+                Ok(dst)
+            }
             ExprKind::Call { .. } => self.lower_call_obj(expr, dest),
             ExprKind::IfExpr {
                 binding,

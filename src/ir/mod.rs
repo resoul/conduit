@@ -17,7 +17,7 @@ use crate::vm::opcode::{
     EXT_LIST_LAST, EXT_LIST_SORT, EXT_LOCK_OP, EXT_MAP_CONTAINS_KEY, EXT_MAP_ENTRIES,
     EXT_MAP_FROM, EXT_MAP_GET, EXT_MAP_INDEX, EXT_MAP_KEYS, EXT_MAP_REMOVE, EXT_MAP_SET,
     EXT_MAP_VALUES, EXT_PRINT_OBJ, EXT_PRINT_SCALAR, EXT_REDIS_OP, EXT_MAIL_OP, EXT_GRPC_OP, EXT_STR_IS_EMPTY,
-    EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TIME_OP, Op,
+    EXT_STR_PRED, EXT_STR_SPLIT, EXT_STR_TO_FLOAT, EXT_STR_TO_INT, EXT_TASK_OP, EXT_TIME_OP, Op,
 };
 use crate::vm::value::Obj;
 
@@ -1444,7 +1444,29 @@ impl Module {
                             },
                             crate::vm::opcode::EXT_SPAWN => {
                                 check_o(a, &ctx)?;
+                                if aux != 0 {
+                                    check_o(b, &ctx)?;
+                                }
                             }
+                            EXT_TASK_OP => match aux {
+                                0 | 4 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                1 | 5 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    check_s(c, &ctx)?;
+                                }
+                                2 => {
+                                    check_s(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                }
+                                3 => {
+                                    check_o(b, &ctx)?;
+                                }
+                                _ => return Err(format!("Invalid task aux {}", aux)),
+                            },
                             EXT_CHAN_OP => match aux {
                                 0 => {
                                     check_o(a, &ctx)?;
@@ -1474,6 +1496,13 @@ impl Module {
                                 11 => {
                                     check_o(b, &ctx)?;
                                     check_o(c, &ctx)?;
+                                }
+                                12 => {
+                                    check_o(a, &ctx)?;
+                                    check_o(b, &ctx)?;
+                                    if c != u16::MAX {
+                                        check_s(c, &ctx)?;
+                                    }
                                 }
                                 _ => return Err(format!("Invalid chan aux {}", aux)),
                             },

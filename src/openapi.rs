@@ -466,7 +466,10 @@ fn visit_expr_for_responses(
                 visit_expr_for_responses(v, checked, out);
             }
         }
-        ExprKind::Closure { body, .. } => visit_block_for_responses(body, checked, out),
+        ExprKind::Closure { body, .. } | ExprKind::Spawn(body) => {
+            visit_block_for_responses(body, checked, out);
+        }
+        ExprKind::Await(inner) => visit_expr_for_responses(inner, checked, out),
         ExprKind::IfExpr {
             condition,
             then_block,

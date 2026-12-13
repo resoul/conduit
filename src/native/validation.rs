@@ -884,6 +884,7 @@ pub fn is_type_tag_match(obj: &Obj, expected_tag: u32) -> bool {
         SCHEMA_MAP_TAG => matches!(obj, Obj::Map(_)),
         crate::vm::value::SCHEMA_REGEX => matches!(obj, Obj::Regex(_)),
         crate::vm::value::SCHEMA_CHAN_HANDLE => matches!(obj, Obj::Chan(_)),
+        crate::vm::value::SCHEMA_TASK_HANDLE => matches!(obj, Obj::Task(_)),
         crate::vm::value::SCHEMA_GRPC_CONTEXT => matches!(obj, Obj::GrpcContext(_)),
         id => matches!(obj, Obj::Record(r) if r.schema_id == id),
     }

@@ -1060,6 +1060,12 @@ fn rewrite_expr(
             rewrite_block_stmts(body, env, scopes)?;
             scopes.pop();
         }
+        ExprKind::Spawn(block) => {
+            scopes.push(std::collections::HashSet::new());
+            rewrite_block_stmts(block, env, scopes)?;
+            scopes.pop();
+        }
+        ExprKind::Await(inner) => rewrite_expr(inner, env, scopes)?,
         ExprKind::IfExpr {
             binding,
             condition,

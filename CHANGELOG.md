@@ -7,6 +7,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-13
+
+### Added & Changed
+
+* **Structured Concurrency, Task Handles (`Task<T>`), `await`, `join_all` & `chan.select`**:
+  * Added `spawn` expression returning `Task<T>` (`src/frontend/{ast,parser_expr,check,check_native,check_call,linker,reachability,monomorph_subst}.rs`, `src/ir/{lower_expr,lower_call,lower_ext,lower_native,mod}.rs`), preserving detached statement `spawn` and existing user `struct Task` compatibility.
+  * Added contextual `await` prefix operator, `Task.join()`, `Task.join_timeout(ms)`, `Task.is_done()`, `Task.cancel()`, `join_all(tasks)`, and `join_all_timeout(tasks, ms)` returning `T | TaskError` (`kind` in `"panicked"`, `"runtime_error"`, `"cancelled"`, `"pool_exhausted"`, `"spawn_failed"`, `"timeout"`).
+  * Implemented `Obj::Task(Arc<TaskState>)` and `TaskScope` (`src/native/task.rs`, `src/vm/{value,mod,exec_map,exec_chan,exec_http,exec_grpc}.rs`) with single terminal state transition, self-join detection, panic/error capture, automatic cleanup of completed unreferenced handles, and parent scope draining across `main`/tests, HTTP requests, cron jobs, and full gRPC streaming RPC lifetimes.
+  * Added `chan.select(channels, timeout_ms?) -> SelectResult<T>` (`SelectResult.Recv(index, value)`, `SelectResult.Timeout`, `SelectResult.AllClosed`) with dedicated per-channel `SelectNotifier` subscribers (`src/native/chan.rs`) separate from HTTP/SSE reactor wakers, full queue draining after `close()`/`fail()`, fair rotation, and `switch` exhaustiveness checking.
+  * Updated LSP hover/completion (`src/lsp_docs.rs`), TextMate grammar (`editors/textmate/conduit.tmLanguage.json`), `docs/src/language/control-flow.md`, `docs/src/library/chan.md`, `examples/testing/service_test.cdt`, and bumped version to `0.5.2`.
+
+### Tests
+
+* Added unit, race-stress, and E2E/bundle tests in `src/native/task.rs`, `src/native/chan.rs`, `src/frontend/tests_native.rs`, and `tests/grpc_e2e.rs` (`grpc_streaming_rpc_child_task_scope_and_cancel_on_rst`).
+
 ## [0.5.1] - 2026-12-13
 
 ### Added & Changed

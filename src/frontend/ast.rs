@@ -137,6 +137,8 @@ pub enum ExprKind {
         expr: Box<Expr>,
         cases: Vec<SwitchCase>,
     },
+    Spawn(Block),
+    Await(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
