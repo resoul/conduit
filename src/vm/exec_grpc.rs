@@ -770,7 +770,12 @@ fn execute_grpc_call(srv: &Arc<GrpcServerState>, vm: &mut Vm, mut call: H2Call, 
     }
 }
 
-fn check_call_abort(call_reset: &AtomicBool, call_shutdown: &AtomicBool, deadline: Option<Instant>, cancel: &CancelToken) -> Option<GrpcStatus> {
+fn check_call_abort(
+    call_reset: &AtomicBool,
+    stream_shutdown: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    cancel: &CancelToken,
+) -> Option<GrpcStatus> {
     if call_reset.load(Ordering::Acquire) {
         cancel.cancel();
         return Some(GrpcStatus::new(CANCELLED, "client cancelled stream"));
@@ -779,7 +784,7 @@ fn check_call_abort(call_reset: &AtomicBool, call_shutdown: &AtomicBool, deadlin
         cancel.cancel();
         return Some(GrpcStatus::new(DEADLINE_EXCEEDED, "deadline exceeded"));
     }
-    if call_shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
+    if stream_shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) || cancel.is_cancelled() {
         cancel.cancel();
         return Some(GrpcStatus::new(UNAVAILABLE, "server shutting down"));
     }
@@ -789,14 +794,14 @@ fn check_call_abort(call_reset: &AtomicBool, call_shutdown: &AtomicBool, deadlin
 fn read_single_grpc_message(
     body: &mut H2Body,
     call_reset: &AtomicBool,
-    call_shutdown: &AtomicBool,
+    stream_shutdown: Option<&AtomicBool>,
     deadline: Option<Instant>,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, GrpcStatus> {
     let mut reader = MessageReader::new(DEFAULT_MAX_MESSAGE_SIZE);
     let mut msg: Option<Vec<u8>> = None;
     loop {
-        if let Some(st) = check_call_abort(call_reset, call_shutdown, deadline, cancel) {
+        if let Some(st) = check_call_abort(call_reset, stream_shutdown, deadline, cancel) {
             return Err(st);
         }
         let wait = match deadline {
@@ -1122,13 +1127,9 @@ fn run_unary_rpc(
     deadline: Option<Instant>,
     cancel: &CancelToken,
 ) {
-    let req_bytes = match read_single_grpc_message(
-        &mut call.body,
-        &call.reset,
-        &call.shutdown,
-        deadline,
-        cancel,
-    ) {
+    // Accepted unary calls may finish during GOAWAY. The transport resets
+    // outstanding calls when the grace period expires.
+    let req_bytes = match read_single_grpc_message(&mut call.body, &call.reset, None, deadline, cancel) {
         Ok(b) => b,
         Err(st) => {
             let _ = send_trailers_only(&call.response, &st);
@@ -1173,7 +1174,7 @@ fn run_unary_rpc(
         deadline,
         Some(&call.reset),
     );
-    if let Some(st) = check_call_abort(&call.reset, &call.shutdown, deadline, cancel)
+    if let Some(st) = check_call_abort(&call.reset, None, deadline, cancel)
         && matches!(st.code, DEADLINE_EXCEEDED | CANCELLED)
     {
         let _ = send_trailers_only(&call.response, &st);
@@ -1303,7 +1304,7 @@ fn spawn_request_pump(
         };
 
         let next_wait = || {
-            if let Some(st) = check_call_abort(&call_reset, &call_shutdown, deadline, &cancel) {
+            if let Some(st) = check_call_abort(&call_reset, Some(&call_shutdown), deadline, &cancel) {
                 return Err(st);
             }
             let poll = Duration::from_millis(20);
@@ -1394,7 +1395,7 @@ fn run_server_stream_rpc(
     let req_bytes = match read_single_grpc_message(
         &mut call.body,
         &call.reset,
-        &call.shutdown,
+        Some(&call.shutdown),
         deadline,
         cancel,
     ) {
@@ -1547,7 +1548,7 @@ fn run_client_stream_rpc(
         response.finish();
         return;
     }
-    if let Some(st) = check_call_abort(&reset, &shutdown, deadline, cancel)
+    if let Some(st) = check_call_abort(&reset, Some(&shutdown), deadline, cancel)
         && matches!(st.code, DEADLINE_EXCEEDED | CANCELLED)
     {
         let _ = send_trailers_only(&response, &st);
@@ -1785,7 +1786,7 @@ fn stream_chan_responses_parts(
             response.finish();
             return;
         }
-        if let Some(st) = check_call_abort(call_reset, call_shutdown, deadline, cancel) {
+        if let Some(st) = check_call_abort(call_reset, Some(call_shutdown), deadline, cancel) {
             out_chan.close();
             if headers_sent {
                 let _ = send_trailers(response, &st);

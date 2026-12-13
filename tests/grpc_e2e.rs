@@ -133,6 +133,7 @@ struct TestH2Client {
     streams: HashMap<u32, StreamResponse>,
     pending_headers: HashMap<u32, (Vec<u8>, bool)>,
     goaways: Vec<(u32, u32)>,
+    ping_ack: Option<[u8; 8]>,
     closed: bool,
 }
 
@@ -171,6 +172,7 @@ impl TestH2Client {
             streams: HashMap::new(),
             pending_headers: HashMap::new(),
             goaways: Vec::new(),
+            ping_ack: None,
             closed: false,
         };
         cli.pump_until(Duration::from_millis(120), |_| false);
@@ -242,7 +244,9 @@ impl TestH2Client {
                         }
                     }
                     PING => {
-                        if frame.flags & ACK == 0 && frame.payload.len() == 8 {
+                        if frame.flags & ACK != 0 {
+                            self.ping_ack = frame.payload.as_slice().try_into().ok();
+                        } else if frame.payload.len() == 8 {
                             let _ = self
                                 .stream
                                 .write_all(&frame_bytes(PING, ACK, 0, &frame.payload));
@@ -330,7 +334,9 @@ impl TestH2Client {
                         if frame.flags & END_STREAM != 0 {
                             entry.ended = true;
                         }
-                        if len > 0 {
+                        // The small shutdown response fits in the initial window.
+                        // Avoid writing back to a closing socket before reading its trailers.
+                        if len > 0 && self.goaways.is_empty() {
                             let inc = len as u32;
                             let _ = self.stream.write_all(&frame_bytes(
                                 WINDOW_UPDATE,
@@ -1200,8 +1206,26 @@ fn grpc_only_port_shutdown_goaway_limits_bundle_and_cli() {
     // 2. Start Slow RPC, then trigger graceful shutdown -> observe two-phase GOAWAY + completed RPC!
     let mut cli = TestH2Client::connect(port, false, None);
     let slow_sid = cli.start_grpc_stream("/echo.v1.Echo/Slow", &[], false);
-    cli.send_grpc_message(slow_sid, &proto_encode_string(1, "grace"), true);
-    std::thread::sleep(Duration::from_millis(15));
+    // The ACK proves the server processed HEADERS before shutdown.
+    // Hold the body until GOAWAY so the RPC cannot finish before stop_srv.
+    let marker = *b"accepted";
+    cli.stream.write_all(&frame_bytes(PING, 0, 0, &marker)).unwrap();
+    cli.pump_until(Duration::from_secs(3), |c| c.ping_ack == Some(marker));
+    assert_eq!(cli.ping_ack, Some(marker), "server did not acknowledge request barrier");
+    assert!(!cli.streams[&slow_sid].ended, "{:?}", cli.streams[&slow_sid]);
+
+    // Keep servicing the shutdown PING while stop_srv waits for active calls.
+    let client = std::thread::spawn(move || {
+        cli.pump_until(Duration::from_secs(3), |c| c.goaways.len() >= 2);
+        assert_eq!(
+            cli.goaways,
+            [(0x7fff_ffff, http2::NO_ERROR), (slow_sid, http2::NO_ERROR)],
+            "unexpected GOAWAY sequence, response={:?}", cli.streams[&slow_sid]
+        );
+        cli.send_grpc_message(slow_sid, &proto_encode_string(1, "grace"), true);
+        cli.pump_until(Duration::from_secs(3), |c| c.streams[&slow_sid].ended);
+        cli.streams.remove(&slow_sid).unwrap()
+    });
 
     let stop_id = decoded_mod
         .functions
@@ -1218,13 +1242,10 @@ fn grpc_only_port_shutdown_goaway_limits_bundle_and_cli() {
             | conduit::vm::ExecResult::Obj(conduit::vm::value::Obj::Empty)
     ));
 
-    cli.pump_until(Duration::from_secs(3), |c| {
-        c.streams.get(&slow_sid).is_some_and(|s| s.ended) && !c.goaways.is_empty()
-    });
-    assert_eq!(cli.streams[&slow_sid].grpc_status(), Some(0));
-    let dec = proto_decode_fields(&cli.streams[&slow_sid].messages()[0]);
+    let response = client.join().unwrap();
+    assert_eq!(response.grpc_status(), Some(0), "{response:?}");
+    let dec = proto_decode_fields(&response.messages()[0]);
     assert!(dec.iter().any(|(t, _, b)| *t == 1 && b == b"done:grace"));
-    assert!(!cli.goaways.is_empty(), "expected two-phase GOAWAY frames");
 
     // 3. CLI `conduit proto`, `conduit routes`, and `conduit test`
     let dir = std::env::temp_dir().join(format!("conduit_grpc_cli_{}", std::process::id()));
