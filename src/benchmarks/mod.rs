@@ -2,8 +2,10 @@ pub mod builder;
 pub mod workloads_calls;
 pub mod workloads_collections;
 pub mod workloads_compute;
+pub mod workloads_grpc;
 pub mod workloads_json;
 pub mod workloads_pipelines;
+pub mod workloads_spawn;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -221,6 +223,21 @@ pub fn run_all(filter: Option<&str>) -> Result<bool, String> {
 }
 
 pub fn run_all_with_options(filter: Option<&str>, op_pairs: bool) -> Result<bool, String> {
+    if let Some(pat) = filter {
+        let matched_grpc = pat.contains("grpc");
+        let matched_spawn = pat.contains("spawn") || pat.contains("chan") || pat.contains("cancel");
+        if matched_grpc || matched_spawn {
+            let mut ok = true;
+            if matched_grpc {
+                ok &= workloads_grpc::run_grpc_benchmarks(pat)?;
+            }
+            if matched_spawn {
+                ok &= workloads_spawn::run_spawn_benchmarks(pat)?;
+            }
+            return Ok(ok);
+        }
+    }
+
     let workloads = all_workloads();
     println!(
         "{:<30} {:>5} {:>10} {:>8} {:>9} {:>6} {:>9} {:>9} {:>9}",

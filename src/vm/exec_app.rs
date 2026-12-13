@@ -3,8 +3,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ir::{AppPlan, Module};
 use crate::native::cron::CronSchedulerState;
@@ -21,21 +20,37 @@ use crate::vm::exec_http::{
 use crate::vm::value::{
     Obj, SCHEMA_APP_ERROR, SCHEMA_APP_HANDLE, SCHEMA_ENV_ERROR, SCHEMA_HTTP_ROUTER, StructData,
 };
-use crate::vm::{CancelToken, RuntimeError, Vm};
+use crate::vm::{BoundedJoinHandle, CancelToken, RuntimeError, SpawnTracker, Vm};
 
 pub const APP_RUN: u8 = 0;
 pub const APP_START: u8 = 1;
 pub const APP_STOP: u8 = 2;
 pub const APP_IS_RUNNING: u8 = 3;
 
+/// Grace cleanup reserve appended after the app shutdown deadline so remaining tasks and
+/// workers have a bounded window to observe cancellation before unfinished counts are recorded.
+pub(crate) const APP_SHUTDOWN_CLEANUP_RESERVE: Duration = Duration::from_millis(200);
+
+// A failed hook, bind or permission check must also cancel tasks started by earlier hooks.
+struct PendingAppTasks(Option<Arc<SpawnTracker>>);
+
+impl Drop for PendingAppTasks {
+    fn drop(&mut self) {
+        if let Some(tasks) = &self.0 {
+            tasks.trigger_force_abort();
+        }
+    }
+}
+
 pub(crate) struct AppHandleState {
-    pub http_stop: Option<(usize, Arc<AtomicBool>, Option<JoinHandle<()>>)>,
-    pub grpc_stop: Option<(Arc<GrpcServerHandle>, Option<JoinHandle<()>>)>,
+    pub http_stop: Option<(usize, Arc<AtomicBool>, Option<BoundedJoinHandle>)>,
+    pub grpc_stop: Option<(Arc<GrpcServerHandle>, Option<BoundedJoinHandle>)>,
     pub cron: Option<CronSchedulerState>,
     pub shutdown_ms: u64,
     pub on_stop_funcs: Vec<u32>,
     pub running: Arc<AtomicBool>,
     pub cancel_token: CancelToken,
+    pub tasks: Arc<SpawnTracker>,
 }
 
 pub fn make_app_error(kind: &str, message: &str) -> Obj {
@@ -206,19 +221,32 @@ impl Vm {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_app_shutdown(
         &mut self,
         module: &Module,
         rid: Option<usize>,
-        shutdown_ms: u64,
+        shutdown_deadline: Instant,
+        tasks: &SpawnTracker,
         on_stop_funcs: &[u32],
         s_top: usize,
         o_top: usize,
     ) -> Option<String> {
-        if self.host.spawn_tracker.active_count() > 0 {
-            self.host
-                .spawn_tracker
-                .wait_idle(Duration::from_millis(shutdown_ms));
+        let rem = shutdown_deadline.saturating_duration_since(Instant::now());
+        if tasks.wait_idle(rem) > 0 {
+            tasks.trigger_force_abort();
+            let cleanup = shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE;
+            let remaining_tasks = tasks.wait_idle(cleanup.saturating_duration_since(Instant::now()));
+            if remaining_tasks > 0 {
+                crate::native::metrics::app_shutdown_unfinished_add(remaining_tasks);
+                crate::native::log::emit_log(
+                    crate::native::log::LOG_WARN,
+                    &format!(
+                        "App shutdown deadline exceeded (+{:?} cleanup reserve); {} background task(s) still active",
+                        APP_SHUTDOWN_CLEANUP_RESERVE, remaining_tasks
+                    ),
+                );
+            }
         }
         let mut stop_err: Option<String> = None;
         if let Some(r_id) = rid {
@@ -289,7 +317,12 @@ impl Vm {
                     self.objs[o_base + a as usize] = make_app_error("config_error", &msg);
                     return Ok(());
                 }
-                if let Some(msg) = self.run_app_startup_hooks(module, &plan, rid, s_top, o_top) {
+                let tasks = self.host.spawn_tracker.app_scope();
+                let mut pending = PendingAppTasks(Some(Arc::clone(&tasks)));
+                let previous = self.host.startup_tasks.replace(Arc::clone(&tasks));
+                let startup_error = self.run_app_startup_hooks(module, &plan, rid, s_top, o_top);
+                self.host.startup_tasks = previous;
+                if let Some(msg) = startup_error {
                     self.objs[o_base + a as usize] = make_app_error("startup_error", &msg);
                     return Ok(());
                 }
@@ -323,7 +356,7 @@ impl Vm {
                     match start_cron_scheduler(
                         Arc::clone(&shared_mod),
                         sched,
-                        Some(Arc::clone(&self.host.spawn_tracker)),
+                        Some(Arc::clone(&tasks)),
                         app_cancel.child(),
                         Arc::clone(&perms),
                     ) {
@@ -343,7 +376,10 @@ impl Vm {
                         Ok(l) => Some(l),
                         Err(e) => {
                             if let Some(st) = cron_state {
-                                stop_cron_scheduler(st);
+                                let _ = stop_cron_scheduler(
+                                    st,
+                                    Instant::now() + APP_SHUTDOWN_CLEANUP_RESERVE,
+                                );
                             }
                             self.objs[o_base + a as usize] =
                                 make_app_error("bind_error", &e.to_string());
@@ -356,7 +392,8 @@ impl Vm {
                 let grpc_setup = if !plan.grpc_service_indices.is_empty() {
                     let svc_indices: Vec<usize> =
                         plan.grpc_service_indices.iter().map(|&i| i as usize).collect();
-                    let template = GrpcVmTemplate::from_vm(self, module);
+                    let mut template = GrpcVmTemplate::from_vm(self, module);
+                    template.spawn_tracker = Arc::clone(&tasks);
                     let (grpc_state, grpc_handle) = match GrpcServerState::new(
                         template,
                         &svc_indices,
@@ -365,7 +402,10 @@ impl Vm {
                         Ok(pair) => pair,
                         Err(msg) => {
                             if let Some(st) = cron_state {
-                                stop_cron_scheduler(st);
+                                let _ = stop_cron_scheduler(
+                                    st,
+                                    Instant::now() + APP_SHUTDOWN_CLEANUP_RESERVE,
+                                );
                             }
                             self.objs[o_base + a as usize] = make_app_error("config_error", &msg);
                             return Ok(());
@@ -381,7 +421,10 @@ impl Vm {
                                 Err(e) => {
                                     grpc_handle.shutdown(Duration::from_millis(100));
                                     if let Some(st) = cron_state {
-                                        stop_cron_scheduler(st);
+                                        let _ = stop_cron_scheduler(
+                                            st,
+                                            Instant::now() + APP_SHUTDOWN_CLEANUP_RESERVE,
+                                        );
                                     }
                                     self.objs[o_base + a as usize] =
                                         make_app_error("bind_error", &e.to_string());
@@ -399,23 +442,34 @@ impl Vm {
                     None
                 };
 
-                if aux == APP_RUN {
-                    let (http_grpc_state, separate_grpc) = match grpc_setup {
-                        Some((state, handle, true, _)) => (Some((state, handle)), None),
-                        Some((state, handle, false, sep)) => (None, sep.map(|l| (state, handle, l))),
-                        None => (None, None),
-                    };
-                    if let (Some(r_id), Some(l)) = (rid, listener) {
-                        let (sep_ghandle, sep_join) = match separate_grpc {
-                            Some((gstate, ghandle, gl)) => {
-                                let gs = Arc::clone(&gstate);
-                                let jh = std::thread::spawn(move || {
-                                    serve_grpc_only_listener(gl, gs, false);
-                                });
-                                (Some(ghandle), Some(jh))
+                let (http_grpc_state, mut separate_grpc) = match grpc_setup {
+                    Some((state, handle, true, _)) => (Some((state, handle)), None),
+                    Some((state, handle, false, sep)) => (None, sep.map(|l| (state, handle, l))),
+                    None => (None, None),
+                };
+                // A gRPC-only app.run serves on this thread. All other separate
+                // listeners must start successfully before we publish an app handle.
+                let mut grpc_background = None;
+                if (aux == APP_START || listener.is_some())
+                    && let Some((state, handle, socket)) = separate_grpc.take()
+                {
+                    match BoundedJoinHandle::spawn("conduit-grpc-accept", move || {
+                        serve_grpc_only_listener(socket, state, false);
+                    }) {
+                        Ok(join) => grpc_background = Some((handle, Some(join))),
+                        Err(err) => {
+                            handle.shutdown(Duration::ZERO);
+                            if let Some(st) = cron_state {
+                                let _ = stop_cron_scheduler(st, Instant::now() + APP_SHUTDOWN_CLEANUP_RESERVE);
                             }
-                            None => (None, None),
-                        };
+                            self.objs[o_base + a as usize] = make_app_error("startup_error", &err.to_string());
+                            return Ok(());
+                        }
+                    }
+                }
+                if aux == APP_RUN {
+                    pending.0 = None;
+                    if let (Some(r_id), Some(l)) = (rid, listener) {
                         let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
                         serve_http_listener_with_grpc(
@@ -424,7 +478,7 @@ impl Vm {
                             self.host.http_clients.clone(),
                             self.host.db_pools.clone(),
                             self.host.db_pool_free.clone(),
-                            Arc::clone(&self.host.spawn_tracker),
+                            Arc::clone(&tasks),
                             self.script_args.clone(),
                             Arc::clone(&perms),
                             self.host.password_hash_gate.clone(),
@@ -434,49 +488,94 @@ impl Vm {
                             true,
                             http_grpc_state.as_ref().map(|(s, _)| Arc::clone(s)),
                         );
+                        let shutdown_deadline =
+                            Instant::now() + Duration::from_millis(plan.shutdown_ms);
                         self.host.routers[r_id].cancel_active();
                         if let Some((_, ghandle)) = http_grpc_state {
-                            ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
+                            ghandle.shutdown_until(shutdown_deadline);
                         }
-                        if let Some(ghandle) = sep_ghandle {
-                            ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
+                        if let Some((ghandle, Some(mut join))) = grpc_background {
+                            ghandle.shutdown_until(shutdown_deadline);
+                            let _ = join.join_until(shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE);
                         }
-                        if let Some(j) = sep_join {
-                            let _ = j.join();
+                        app_cancel.cancel();
+                        if let Some(st) = cron_state {
+                            let _ = stop_cron_scheduler(
+                                st,
+                                shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE,
+                            );
                         }
+                        let stop_err = self.finish_app_shutdown(
+                            module,
+                            rid,
+                            shutdown_deadline,
+                            &tasks,
+                            &plan.on_stop_funcs,
+                            s_top,
+                            o_top,
+                        );
+                        self.objs[o_base + a as usize] = match stop_err {
+                            Some(msg) => make_app_error("shutdown_error", &msg),
+                            None => Obj::Empty,
+                        };
                     } else if let Some((gstate, ghandle, gl)) = separate_grpc {
                         serve_grpc_only_listener(gl, Arc::clone(&gstate), true);
-                        ghandle.shutdown(Duration::from_millis(plan.shutdown_ms));
+                        let shutdown_deadline =
+                            Instant::now() + Duration::from_millis(plan.shutdown_ms);
+                        ghandle.shutdown_until(shutdown_deadline);
+                        app_cancel.cancel();
+                        if let Some(st) = cron_state {
+                            let _ = stop_cron_scheduler(
+                                st,
+                                shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE,
+                            );
+                        }
+                        let stop_err = self.finish_app_shutdown(
+                            module,
+                            rid,
+                            shutdown_deadline,
+                            &tasks,
+                            &plan.on_stop_funcs,
+                            s_top,
+                            o_top,
+                        );
+                        self.objs[o_base + a as usize] = match stop_err {
+                            Some(msg) => make_app_error("shutdown_error", &msg),
+                            None => Obj::Empty,
+                        };
                     } else {
                         SIGNAL_STOP.store(false, Ordering::Release);
                         install_signal_handlers();
                         while !SIGNAL_STOP.load(Ordering::Acquire) {
                             std::thread::sleep(Duration::from_millis(50));
                         }
+                        let shutdown_deadline =
+                            Instant::now() + Duration::from_millis(plan.shutdown_ms);
+                        app_cancel.cancel();
+                        if let Some(st) = cron_state {
+                            let _ = stop_cron_scheduler(
+                                st,
+                                shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE,
+                            );
+                        }
+                        let stop_err = self.finish_app_shutdown(
+                            module,
+                            rid,
+                            shutdown_deadline,
+                            &tasks,
+                            &plan.on_stop_funcs,
+                            s_top,
+                            o_top,
+                        );
+                        self.objs[o_base + a as usize] = match stop_err {
+                            Some(msg) => make_app_error("shutdown_error", &msg),
+                            None => Obj::Empty,
+                        };
                     }
-                    app_cancel.cancel();
-
-                    if let Some(st) = cron_state {
-                        stop_cron_scheduler(st);
-                    }
-                    let stop_err = self.finish_app_shutdown(
-                        module,
-                        rid,
-                        plan.shutdown_ms,
-                        &plan.on_stop_funcs,
-                        s_top,
-                        o_top,
-                    );
-                    self.objs[o_base + a as usize] = match stop_err {
-                        Some(msg) => make_app_error("shutdown_error", &msg),
-                        None => Obj::Empty,
-                    };
                 } else {
-                    let (http_grpc_state, separate_grpc) = match grpc_setup {
-                        Some((state, handle, true, _)) => (Some((state, handle)), None),
-                        Some((state, handle, false, sep)) => (None, sep.map(|l| (state, handle, l))),
-                        None => (None, None),
-                    };
+                    let grpc_stop = http_grpc_state.as_ref()
+                        .map(|(_, handle)| (Arc::clone(handle), None))
+                        .or(grpc_background);
                     let http_stop = if let (Some(r_id), Some(l)) = (rid, listener) {
                         let _ = self.host.routers[r_id].reset_cancel_token();
                         let stop_flag = Arc::clone(&self.host.routers[r_id].stop_flag);
@@ -485,13 +584,13 @@ impl Vm {
                         let http_clients = self.host.http_clients.clone();
                         let db_pools = self.host.db_pools.clone();
                         let db_pool_free = self.host.db_pool_free.clone();
-                        let spawn_tracker = Arc::clone(&self.host.spawn_tracker);
+                        let spawn_tracker = Arc::clone(&tasks);
                         let script_args = self.script_args.clone();
                         let perms_bg = Arc::clone(&perms);
                         let password_gate_bg = self.host.password_hash_gate.clone();
                         let mod_bg = Arc::clone(&shared_mod);
                         let grpc_bg = http_grpc_state.as_ref().map(|(s, _)| Arc::clone(s));
-                        let handle = std::thread::spawn(move || {
+                        let handle = BoundedJoinHandle::spawn("conduit-http-accept", move || {
                             serve_http_listener_with_grpc(
                                 mod_bg,
                                 routers,
@@ -509,22 +608,28 @@ impl Vm {
                                 grpc_bg,
                             );
                         });
-                        Some((r_id, stop_flag, Some(handle)))
-                    } else {
-                        None
-                    };
-                    let grpc_stop = if let Some((_, ghandle)) = http_grpc_state {
-                        Some((ghandle, None))
-                    } else if let Some((gstate, ghandle, gl)) = separate_grpc {
-                        let gs = Arc::clone(&gstate);
-                        let jh = std::thread::spawn(move || {
-                            serve_grpc_only_listener(gl, gs, false);
-                        });
-                        Some((ghandle, Some(jh)))
+                        match handle {
+                            Ok(join) => Some((r_id, stop_flag, Some(join))),
+                            Err(err) => {
+                                let deadline = Instant::now() + APP_SHUTDOWN_CLEANUP_RESERVE;
+                                if let Some((ghandle, join)) = grpc_stop {
+                                    ghandle.shutdown(Duration::ZERO);
+                                    if let Some(mut join) = join {
+                                        let _ = join.join_until(deadline);
+                                    }
+                                }
+                                if let Some(st) = cron_state {
+                                    let _ = stop_cron_scheduler(st, deadline);
+                                }
+                                self.objs[o_base + a as usize] = make_app_error("startup_error", &err.to_string());
+                                return Ok(());
+                            }
+                        }
                     } else {
                         None
                     };
 
+                    pending.0 = None;
                     let id = self.host.app_handles.len();
                     self.host.app_handles.push(Some(AppHandleState {
                         http_stop,
@@ -534,6 +639,7 @@ impl Vm {
                         on_stop_funcs: plan.on_stop_funcs,
                         running: Arc::new(AtomicBool::new(true)),
                         cancel_token: app_cancel,
+                        tasks,
                     }));
                     self.objs[o_base + a as usize] = make_app_handle(id as i64);
                 }
@@ -550,7 +656,7 @@ impl Vm {
                         let shutdown_ms = state.shutdown_ms;
                         let on_stop_funcs = state.on_stop_funcs.clone();
                         let cancel_token = state.cancel_token.clone();
-                        Some((http_stop, grpc_stop, cron, shutdown_ms, on_stop_funcs, cancel_token))
+                        Some((http_stop, grpc_stop, cron, shutdown_ms, on_stop_funcs, cancel_token, Arc::clone(&state.tasks)))
                     }
                 } else {
                     None
@@ -563,8 +669,11 @@ impl Vm {
                     shutdown_ms,
                     on_stop_funcs,
                     cancel_token,
+                    tasks,
                 )) = stop_plan
                 {
+                    let shutdown_deadline =
+                        Instant::now() + Duration::from_millis(shutdown_ms);
                     cancel_token.cancel();
                     let mut rid_opt = None;
                     let mut http_handle = None;
@@ -576,21 +685,25 @@ impl Vm {
                         http_handle = handle;
                     }
                     if let Some((ghandle, gthread)) = grpc_stop {
-                        ghandle.shutdown(Duration::from_millis(shutdown_ms));
-                        if let Some(gh) = gthread {
-                            let _ = gh.join();
+                        ghandle.shutdown_until(shutdown_deadline);
+                        if let Some(mut gh) = gthread {
+                            let _ = gh.join_until(shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE);
                         }
                     }
-                    if let Some(h) = http_handle {
-                        let _ = h.join();
+                    if let Some(mut h) = http_handle {
+                        let _ = h.join_until(shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE);
                     }
                     if let Some(st) = cron {
-                        stop_cron_scheduler(st);
+                        let _ = stop_cron_scheduler(
+                            st,
+                            shutdown_deadline + APP_SHUTDOWN_CLEANUP_RESERVE,
+                        );
                     }
                     self.finish_app_shutdown(
                         module,
                         rid_opt,
-                        shutdown_ms,
+                        shutdown_deadline,
+                        &tasks,
                         &on_stop_funcs,
                         s_top,
                         o_top,

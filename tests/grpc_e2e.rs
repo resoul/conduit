@@ -453,6 +453,14 @@ fn run_bg_app_source(src: &str) -> (Vm, Arc<conduit::ir::Module>, conduit::vm::v
 
 #[test]
 fn grpc_compiler_negative_diagnostics() {
+    let conflict = compile_source(r#"
+        enum Shape { @proto.tag(1) Rect(@proto.tag(1) label: String) }
+        struct ShapeRectPayload { @proto.tag(1) label: String }
+        struct Req { @proto.tag(1) shape: Shape }
+        service Svc { rpc Ping(req: Req) -> Req { return req } }
+    "#).expect_err("payload must not shadow a user type");
+    assert!(conflict.contains("ShapeRectPayload") && conflict.contains("collides"), "{conflict}");
+
     let cases: &[(&str, &str)] = &[
         (
             "missing tag",
@@ -609,6 +617,24 @@ fn grpc_all_modes_shared_port_features_and_dos() {
 
         @proto.package("demo.v1")
         service Demo {{
+            rpc EchoText(value: String) -> String {{ return value }}
+            rpc EchoBytes(value: Bytes) -> Bytes {{ return value }}
+            rpc StreamText(value: String) -> stream String {{
+                ch := chan.open<String>(2)
+                spawn {{
+                    ch.send(value)
+                    ch.close()
+                }}
+                return ch
+            }}
+            rpc StreamBytes(value: Bytes) -> stream Bytes {{
+                ch := chan.open<Bytes>(2)
+                spawn {{
+                    ch.send(value)
+                    ch.close()
+                }}
+                return ch
+            }}
             rpc SayHello(req: HelloReq, ctx: grpc.Context) -> HelloResp | NotFoundErr {{
                 if req.name == "missing" {{
                     return NotFoundErr(message: "no such user")
@@ -784,6 +810,21 @@ fn grpc_all_modes_shared_port_features_and_dos() {
 
     // 2. Connect H2 client with split 24-byte preface across writes!
     let mut cli = TestH2Client::connect(port, true, None);
+
+    for (kind, value) in [("Text", "Привет".as_bytes()), ("Bytes", &b"\xff\x00\x80"[..])] {
+        for data in [value, &[]] {
+            let mut payload = Vec::new();
+            if !data.is_empty() {
+                encode_bytes(&mut payload, 1, data);
+            }
+            for mode in ["Echo", "Stream"] {
+                let path = format!("/demo.v1.Demo/{mode}{kind}");
+                let r = cli.unary_call(&path, &[], &payload);
+                assert_eq!(r.grpc_status(), Some(0), "{path}");
+                assert_eq!(r.messages(), [payload.clone()], "{path}");
+            }
+        }
+    }
 
     // 3. Unary OK + metadata + enum + list + map.
     let mut req = proto_encode_string(1, "world");
@@ -1344,6 +1385,16 @@ fn grpc_multi_package_proto_out_dir_and_validation() {
     let single_err = String::from_utf8_lossy(&single_res.stderr);
     assert!(single_err.contains("--out-dir"), "{}", single_err);
 
+    // Detect normalized filename collisions before writing any package.
+    let collision = dir.join("collision.cdt");
+    std::fs::write(&collision, src.replace("beta.v1", "alpha_v1")).unwrap();
+    let result = std::process::Command::new(exe)
+        .arg("proto").arg(&collision).arg("--out-dir").arg(&out_dir)
+        .output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("collide"));
+    assert!(!out_dir.join("alpha_v1.proto").exists());
+
     // Exporting with --out-dir produces valid per-package .proto files.
     let dir_res = std::process::Command::new(exe)
         .args([
@@ -1360,8 +1411,8 @@ fn grpc_multi_package_proto_out_dir_and_validation() {
         String::from_utf8_lossy(&dir_res.stderr)
     );
 
-    let alpha_proto = out_dir.join("alpha.v1.proto");
-    let beta_proto = out_dir.join("beta.v1.proto");
+    let alpha_proto = out_dir.join("alpha_v1.proto");
+    let beta_proto = out_dir.join("beta_v1.proto");
     let alpha_txt = std::fs::read_to_string(&alpha_proto).unwrap();
     let beta_txt = std::fs::read_to_string(&beta_proto).unwrap();
     assert!(alpha_txt.contains("package alpha.v1;"), "{}", alpha_txt);
@@ -1387,5 +1438,277 @@ fn grpc_multi_package_proto_out_dir_and_validation() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grpc_max_message_bytes_all_modes_and_metrics_observability() {
+    let port = free_port();
+    let src = format!(
+        r#"
+import * as app from "cdt.app"
+import * as chan from "cdt.chan"
+import * as grpc from "cdt.grpc"
+import * as http from "cdt.http"
+import * as metrics from "cdt.metrics"
+import * as time from "cdt.time"
+
+struct Msg {{
+    @proto.tag(1) text: String
+}}
+
+@proto.package("limits.v1")
+service Limits {{
+    rpc EchoUnary(req: Msg) -> Msg {{
+        return Msg(text: req.text)
+    }}
+
+    rpc EchoServer(req: Msg) -> stream Msg {{
+        ch := chan.open<Msg>(2)
+        spawn {{
+            ch.send(Msg(text: req.text))
+            ch.close()
+        }}
+        return ch
+    }}
+
+    rpc EchoClient(reqs: stream Msg) -> Msg {{
+        var count = 0
+        for _item in reqs {{
+            count += 1
+        }}
+        return Msg(text: "n={{count}}")
+    }}
+
+    rpc EchoBidi(reqs: stream Msg) -> stream Msg {{
+        ch := chan.open<Msg>(4)
+        spawn {{
+            for item in reqs {{
+                ch.send(item)
+            }}
+            ch.close()
+        }}
+        return ch
+    }}
+
+    rpc KeepStreamOpen(_req: Msg) -> stream Msg {{
+        ch := chan.open<Msg>(2)
+        spawn {{
+            ch.send(Msg(text: "open"))
+            _s := time.sleep(5000)
+            ch.close()
+        }}
+        return ch
+    }}
+}}
+
+func health(_req: http.Request) -> http.Response {{
+    return http.text("ok")
+}}
+
+router Api {{
+    get "/health" => health
+}}
+
+app Svc {{
+    http Api on "127.0.0.1:{port}"
+    grpc Limits
+    metrics "/metrics"
+    shutdown 300ms
+}}
+
+export func main() -> Void {{
+    h := app.start<Svc>()
+    switch h {{
+        case app.AppError(err):
+            fail("start failed: {{err.message}}")
+        case app.App(handle):
+            _ = http.get("http://127.0.0.1:{port}/ready-noop")
+            _s := time.sleep(60000)
+            _ = handle.stop()
+    }}
+}}
+"#
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "conduit_grpc_limits_e2e_{}_{}",
+        std::process::id(),
+        port
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cdt_path = dir.join("svc.cdt");
+    std::fs::write(&cdt_path, &src).unwrap();
+
+    // Run inside a short-lived conduit child process with CONDUIT_GRPC_MAX_MESSAGE_BYTES=256.
+    // Replace main() with deterministic script harness running in a single VM process so we can invoke
+    // app.start / app.stop directly with custom env var CONDUIT_GRPC_MAX_MESSAGE_BYTES=256.
+    let self_test_src = format!(
+        r#"
+import * as app from "cdt.app"
+import * as chan from "cdt.chan"
+import * as grpc from "cdt.grpc"
+import * as http from "cdt.http"
+import * as metrics from "cdt.metrics"
+import * as time from "cdt.time"
+
+struct Msg {{
+    @proto.tag(1) text: String
+}}
+
+@proto.package("limits.v1")
+service Limits {{
+    rpc EchoUnary(req: Msg) -> Msg {{
+        return Msg(text: req.text)
+    }}
+    rpc EchoServer(req: Msg) -> stream Msg {{
+        ch := chan.open<Msg>(2)
+        spawn {{
+            ch.send(Msg(text: req.text))
+            ch.close()
+        }}
+        return ch
+    }}
+    rpc EchoClient(reqs: stream Msg) -> Msg {{
+        var count = 0
+        for _item in reqs {{
+            count += 1
+        }}
+        return Msg(text: "n={{count}}")
+    }}
+    rpc EchoBidi(reqs: stream Msg) -> stream Msg {{
+        ch := chan.open<Msg>(4)
+        spawn {{
+            for item in reqs {{
+                ch.send(item)
+            }}
+            ch.close()
+        }}
+        return ch
+    }}
+}}
+
+func health(_req: http.Request) -> http.Response {{
+    return http.text("ok")
+}}
+
+router Api {{
+    get "/health" => health
+}}
+
+app Svc {{
+    http Api on "127.0.0.1:{port}"
+    grpc Limits
+    metrics "/metrics"
+    shutdown 300ms
+}}
+
+export func main() -> Void {{
+    _r := app.run<Svc>()
+}}
+"#
+    );
+    std::fs::write(&cdt_path, self_test_src).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_conduit");
+    let mut child = std::process::Command::new(exe)
+        .args(["run", cdt_path.to_str().unwrap()])
+        .env("CONDUIT_GRPC_MAX_MESSAGE_BYTES", "256")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for server listener ready.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "server exited early ({status}): stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "server failed to bind port {port}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let ok_payload = proto_encode_string(1, "hello");
+    let big_payload = proto_encode_string(1, &"x".repeat(300));
+
+    let mut cli = TestH2Client::connect(port, false, None);
+    // 1. All 4 modes accept <= 256B messages.
+    let s1 = cli.start_grpc_stream("/limits.v1.Limits/EchoUnary", &[], false);
+    cli.send_grpc_message(s1, &ok_payload, true);
+    let s2 = cli.start_grpc_stream("/limits.v1.Limits/EchoServer", &[], false);
+    cli.send_grpc_message(s2, &ok_payload, true);
+    let s3 = cli.start_grpc_stream("/limits.v1.Limits/EchoClient", &[], false);
+    cli.send_grpc_message(s3, &ok_payload, true);
+    let s4 = cli.start_grpc_stream("/limits.v1.Limits/EchoBidi", &[], false);
+    cli.send_grpc_message(s4, &ok_payload, true);
+    cli.pump_until(Duration::from_secs(3), |c| {
+        [s1, s2, s3, s4].iter().all(|id| c.streams[id].ended)
+    });
+    for id in [s1, s2, s3, s4] {
+        assert_eq!(cli.streams[&id].grpc_status(), Some(0), "id={id} {:?}", cli.streams[&id]);
+    }
+
+    // 2. All 4 modes reject > 256B inbound messages with RESOURCE_EXHAUSTED (8).
+    let b1 = cli.start_grpc_stream("/limits.v1.Limits/EchoUnary", &[], false);
+    cli.send_grpc_message(b1, &big_payload, true);
+    let b2 = cli.start_grpc_stream("/limits.v1.Limits/EchoServer", &[], false);
+    cli.send_grpc_message(b2, &big_payload, true);
+    let b3 = cli.start_grpc_stream("/limits.v1.Limits/EchoClient", &[], false);
+    cli.send_grpc_message(b3, &big_payload, true);
+    let b4 = cli.start_grpc_stream("/limits.v1.Limits/EchoBidi", &[], false);
+    cli.send_grpc_message(b4, &big_payload, true);
+    cli.pump_until(Duration::from_secs(3), |c| {
+        [b1, b2, b3, b4].iter().all(|id| c.streams[id].ended)
+    });
+    for id in [b1, b2, b3, b4] {
+        assert_eq!(cli.streams[&id].grpc_status(), Some(8), "expected RESOURCE_EXHAUSTED for {id}: {:?}", cli.streams[&id]);
+    }
+    drop(cli);
+
+    // Give H2 connection teardown a moment, then scrape /metrics over HTTP/1.1.
+    std::thread::sleep(Duration::from_millis(40));
+    let mut http_s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    http_s
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut metrics_resp = String::new();
+    http_s.read_to_string(&mut metrics_resp).unwrap();
+    assert!(metrics_resp.contains("200 OK"), "{metrics_resp}");
+    assert!(
+        metrics_resp.contains("conduit_grpc_requests_total{service=\"Limits\",method=\"EchoUnary\",status=\"OK\"} 1"),
+        "{metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("conduit_grpc_requests_total{service=\"Limits\",method=\"EchoBidi\",status=\"RESOURCE_EXHAUSTED\"} 1"),
+        "{metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("conduit_grpc_request_duration_seconds_count{service=\"Limits\",method=\"EchoServer\"} 2"),
+        "{metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("conduit_grpc_connections_active 0\n"),
+        "{metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("conduit_grpc_streams_active 0\n"),
+        "{metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("conduit_tasks_completed_total "),
+        "{metrics_resp}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

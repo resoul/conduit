@@ -102,3 +102,55 @@ jobs:
             native::tls::asn1 \
             native::tls::crypto::gcm \
             native::tls::crypto::chacha_poly
+
+  grpc-soak:
+    name: gRPC soak and task lifecycle
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CONDUIT_SOAK_SECS: ${{ startsWith(github.ref, 'refs/tags/v') && '900' || '60' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release --test grpc_soak -- --ignored --nocapture
+
+  grpc-interop:
+    name: gRPC Multi-Client Interop (grpcurl / Go / Python)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.4"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install protoc, grpcurl, and Go/Python gRPC toolchains
+        run: |
+          set -euo pipefail
+          PROTOC_VER="29.1"
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VER}/protoc-${PROTOC_VER}-linux-x86_64.zip" -o /tmp/protoc.zip
+          sudo unzip -oq /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          GRPCURL_VER="1.9.2"
+          curl -fsSL "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VER}/grpcurl_${GRPCURL_VER}_linux_x86_64.tar.gz" | sudo tar -xz -C /usr/local/bin grpcurl
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.35.2
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python -m pip install --no-cache-dir -r tests/grpc_interop/py/requirements.txt
+
+      - name: Pre-fetch Go interop module dependencies
+        working-directory: tests/grpc_interop/go
+        run: go mod download
+
+      - name: Run gRPC multi-client interop suite
+        env:
+          CONDUIT_REQUIRE_INTEROP: "1"
+        run: cargo test --locked --test grpc_interop_cli -- --nocapture

@@ -601,7 +601,7 @@ impl Vm {
         if (self.exec_hooks & 16) != 0 {
             if self.host.cancel_check_countdown == 0 {
                 self.host.cancel_check_countdown = 1024;
-                if let Some(reason) = self.check_call_cancelled() {
+                if let Some(reason) = self.check_loop_aborted() {
                     return Err(err_msg(reason));
                 }
             } else {

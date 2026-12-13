@@ -72,6 +72,9 @@ fn encode_root_field(
 ) -> Result<(), ProtoError> {
     let resolved = val.resolved();
     match &field.ty {
+        ProtoFieldType::Scalar(ProtoScalarKind::String | ProtoScalarKind::Bytes) => {
+            encode_obj_field_value(schema, field, resolved, out, depth)
+        }
         ProtoFieldType::Scalar(sk) => {
             let scalar = unbox_scalar(*sk, resolved)?;
             encode_scalar_tagged(field.tag, *sk, scalar, !field.optional, out)

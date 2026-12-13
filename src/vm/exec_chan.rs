@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::native::chan::{
     CHAN_CAP, CHAN_CLOSE, CHAN_FAIL, CHAN_IS_CLOSED, CHAN_IS_EMPTY, CHAN_LEN, CHAN_OPEN, CHAN_RECV,
-    CHAN_RECV_TIMEOUT, CHAN_SEND, CHAN_TRY_RECV, CHAN_TRY_SEND, ChanTryRecv, ChannelState,
+    CHAN_RECV_TIMEOUT, CHAN_SEND, CHAN_TRY_RECV, CHAN_TRY_SEND, ChanRecvOutcome, ChannelState,
     extract_chan, make_chan_handle, open_channel_arc,
 };
 use crate::vm::exec_cold::err_msg;
@@ -21,38 +21,21 @@ impl Vm {
             .ok_or_else(|| err_msg(&format!("Expected Chan in {}", ctx)))
     }
 
-    fn channel_wait(&self) -> Result<Duration, RuntimeError> {
-        if let Some(reason) = self.check_call_cancelled() {
-            return Err(err_msg(reason));
-        }
-        let poll = Duration::from_millis(20);
-        Ok(self.host.exec_deadline.map_or(poll, |dl| {
-            dl.saturating_duration_since(Instant::now()).min(poll)
-        }))
-    }
-
     fn recv_cancellable(
         &self,
-        ch: &ChannelState,
+        ch: &Arc<ChannelState>,
         timeout: Option<Duration>,
     ) -> Result<Obj, RuntimeError> {
-        let start = Instant::now();
-        loop {
-            let mut wait = self.channel_wait()?;
-            match ch.try_recv_stream() {
-                ChanTryRecv::Item(val) => return Ok(val),
-                ChanTryRecv::Closed => return Ok(Obj::Empty),
-                ChanTryRecv::Empty => {}
-            }
-            if let Some(limit) = timeout {
-                let remaining = limit.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Ok(Obj::Empty);
-                }
-                wait = wait.min(remaining);
-            }
-            if let Some(val) = ch.recv_timeout(wait.as_millis().max(1) as i64) {
-                return Ok(val);
+        match ch.recv_with_cancel(
+            timeout,
+            self.host.exec_deadline,
+            &self.host.cancel_token,
+            self.host.exec_reset_flag.as_deref(),
+        ) {
+            ChanRecvOutcome::Item(val) => Ok(val),
+            ChanRecvOutcome::Closed | ChanRecvOutcome::TimedOut => Ok(Obj::Empty),
+            ChanRecvOutcome::Cancelled(fallback) => {
+                Err(err_msg(self.check_call_cancelled().unwrap_or(fallback)))
             }
         }
     }
@@ -75,8 +58,18 @@ impl Vm {
             CHAN_SEND => {
                 let ch = self.extract_channel(o_base, b, "Chan.send()")?;
                 let val = self.objs[o_base + c as usize].clone();
-                let sent = if (self.exec_hooks & 16) != 0 {
-                    ch.send_with_wait(val, || self.channel_wait().map(Some))?
+                let sent = if (self.exec_hooks & 16) != 0
+                    || self.host.exec_deadline.is_some()
+                    || self.host.exec_reset_flag.is_some()
+                    || self.host.cancel_token.is_cancelled()
+                {
+                    ch.send_with_cancel(
+                        val,
+                        self.host.exec_deadline,
+                        &self.host.cancel_token,
+                        self.host.exec_reset_flag.as_deref(),
+                    )
+                    .map_err(|fallback| err_msg(self.check_call_cancelled().unwrap_or(fallback)))?
                 } else {
                     ch.send(val)
                 };
@@ -90,7 +83,11 @@ impl Vm {
             }
             CHAN_RECV => {
                 let ch = self.extract_channel(o_base, b, "Chan.recv()")?;
-                self.objs[o_base + a as usize] = if (self.exec_hooks & 16) != 0 {
+                self.objs[o_base + a as usize] = if (self.exec_hooks & 16) != 0
+                    || self.host.exec_deadline.is_some()
+                    || self.host.exec_reset_flag.is_some()
+                    || self.host.cancel_token.is_cancelled()
+                {
                     self.recv_cancellable(&ch, None)?
                 } else {
                     ch.recv().unwrap_or(Obj::Empty)
@@ -103,7 +100,11 @@ impl Vm {
             CHAN_RECV_TIMEOUT => {
                 let ch = self.extract_channel(o_base, b, "Chan.recv_timeout()")?;
                 let timeout_ms = self.scalars[s_base + c as usize] as i64;
-                self.objs[o_base + a as usize] = if (self.exec_hooks & 16) != 0 {
+                self.objs[o_base + a as usize] = if (self.exec_hooks & 16) != 0
+                    || self.host.exec_deadline.is_some()
+                    || self.host.exec_reset_flag.is_some()
+                    || self.host.cancel_token.is_cancelled()
+                {
                     self.recv_cancellable(
                         &ch,
                         Some(Duration::from_millis(timeout_ms.max(0) as u64)),
@@ -146,6 +147,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn rpc_deadline_interrupts_full_send_and_long_receive() {

@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::vm::value::Obj;
+use crate::vm::{CancelToken, CancelWakeGuard, earlier_deadline};
 
 pub const CHAN_OPEN: u8 = 0;
 pub const CHAN_SEND: u8 = 1;
@@ -21,6 +23,14 @@ pub enum ChanTryRecv {
     Item(Obj),
     Empty,
     Closed,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ChanRecvOutcome {
+    Item(Obj),
+    Closed,
+    TimedOut,
+    Cancelled(&'static str),
 }
 
 type StreamWaker = Arc<dyn Fn() + Send + Sync>;
@@ -250,6 +260,220 @@ impl ChannelState {
     pub fn is_closed(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
+
+    fn cancel_wake_guard(self: &Arc<Self>, cancel: &CancelToken) -> Option<CancelWakeGuard> {
+        let weak = Arc::downgrade(self);
+        cancel.register_wake(Arc::new(move || {
+            if let Some(ch) = weak.upgrade() {
+                {
+                    let _g = ch.inner.lock().unwrap_or_else(|e| e.into_inner());
+                }
+                ch.not_empty.notify_all();
+                ch.not_full.notify_all();
+            }
+        }))
+    }
+
+    #[inline]
+    fn detect_cancellation(
+        cancel: &CancelToken,
+        deadline: Option<Instant>,
+        reset_flag: Option<&AtomicBool>,
+    ) -> Option<(bool, &'static str)> {
+        if reset_flag.is_some_and(|r| r.load(Ordering::Acquire)) {
+            return Some((true, "Channel operation cancelled"));
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Some((true, "Channel operation deadline exceeded"));
+        }
+        if cancel.is_cancelled() {
+            return Some((false, "Channel operation cancelled"));
+        }
+        None
+    }
+
+    pub(crate) fn send_with_cancel(
+        self: &Arc<Self>,
+        val: Obj,
+        deadline: Option<Instant>,
+        cancel: &CancelToken,
+        reset_flag: Option<&AtomicBool>,
+    ) -> Result<bool, &'static str> {
+        // Fast path: an already-closed channel always reports `false` cleanly so
+        // shutdown-driven producer loops (`while ch.send(...)`) can finish cleanup.
+        let mut val = Some(val);
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Ok(false);
+            }
+            if let Some((trigger, reason)) = Self::detect_cancellation(cancel, deadline, reset_flag)
+            {
+                drop(guard);
+                if trigger {
+                    cancel.cancel();
+                }
+                return Err(reason);
+            }
+            if guard.capacity == 0 || guard.queue.len() < guard.capacity {
+                guard.queue.push_back(val.take().unwrap());
+                self.not_empty.notify_one();
+                let waker = guard.waker.clone();
+                drop(guard);
+                if let Some(w) = waker {
+                    w();
+                }
+                return Ok(true);
+            }
+        }
+        let Some(wake_guard) = self.cancel_wake_guard(cancel) else {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Ok(false);
+            }
+            return Err("Channel operation cancelled");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let waker = loop {
+            if guard.closed {
+                return Ok(false);
+            }
+            if let Some((trigger, reason)) = Self::detect_cancellation(cancel, deadline, reset_flag)
+            {
+                drop(guard);
+                drop(wake_guard);
+                if trigger {
+                    cancel.cancel();
+                }
+                return Err(reason);
+            }
+            if guard.capacity == 0 || guard.queue.len() < guard.capacity {
+                guard.queue.push_back(val.take().unwrap());
+                self.not_empty.notify_one();
+                break guard.waker.clone();
+            }
+            let max_wait = if reset_flag.is_some() {
+                Some(Duration::from_millis(20))
+            } else {
+                None
+            };
+            let wait = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        drop(guard);
+                        drop(wake_guard);
+                        cancel.cancel();
+                        return Err("Channel operation deadline exceeded");
+                    }
+                    Some(max_wait.map_or(rem, |cap| rem.min(cap)))
+                }
+                None => max_wait,
+            };
+            guard = match wait {
+                Some(d) => self
+                    .not_full
+                    .wait_timeout(guard, d)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0,
+                None => self.not_full.wait(guard).unwrap_or_else(|e| e.into_inner()),
+            };
+        };
+        drop(guard);
+        drop(wake_guard);
+        if let Some(w) = waker {
+            w();
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn recv_with_cancel(
+        self: &Arc<Self>,
+        timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        cancel: &CancelToken,
+        reset_flag: Option<&AtomicBool>,
+    ) -> ChanRecvOutcome {
+        if let Some((trigger, reason)) = Self::detect_cancellation(cancel, deadline, reset_flag) {
+            if trigger {
+                cancel.cancel();
+            }
+            return ChanRecvOutcome::Cancelled(reason);
+        }
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = guard.queue.pop_front() {
+                self.not_full.notify_one();
+                return ChanRecvOutcome::Item(val);
+            }
+            if guard.closed {
+                return ChanRecvOutcome::Closed;
+            }
+            if matches!(timeout, Some(d) if d.is_zero()) {
+                return ChanRecvOutcome::TimedOut;
+            }
+        }
+        let timeout_deadline = timeout.map(|d| Instant::now() + d);
+        let Some(wake_guard) = self.cancel_wake_guard(cancel) else {
+            return ChanRecvOutcome::Cancelled("Channel operation cancelled");
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(val) = guard.queue.pop_front() {
+                self.not_full.notify_one();
+                return ChanRecvOutcome::Item(val);
+            }
+            if guard.closed {
+                return ChanRecvOutcome::Closed;
+            }
+            if let Some((trigger, reason)) = Self::detect_cancellation(cancel, deadline, reset_flag) {
+                drop(guard);
+                drop(wake_guard);
+                if trigger {
+                    cancel.cancel();
+                }
+                return ChanRecvOutcome::Cancelled(reason);
+            }
+            let effective_dl = earlier_deadline(deadline, timeout_deadline);
+            let wait = match effective_dl {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        if deadline.is_some_and(|rpc_dl| now >= rpc_dl) {
+                            drop(guard);
+                            drop(wake_guard);
+                            cancel.cancel();
+                            return ChanRecvOutcome::Cancelled(
+                                "Channel operation deadline exceeded",
+                            );
+                        }
+                        return ChanRecvOutcome::TimedOut;
+                    }
+                    let rem = dl - now;
+                    Some(if reset_flag.is_some() {
+                        rem.min(Duration::from_millis(20))
+                    } else {
+                        rem
+                    })
+                }
+                None => {
+                    if reset_flag.is_some() {
+                        Some(Duration::from_millis(20))
+                    } else {
+                        None
+                    }
+                }
+            };
+            guard = match wait {
+                Some(d) => self
+                    .not_empty
+                    .wait_timeout(guard, d)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0,
+                None => self.not_empty.wait(guard).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
 }
 
 pub fn open_channel_arc(capacity: i64) -> Arc<ChannelState> {
@@ -361,5 +585,81 @@ mod tests {
         assert!(extract_chan(&handle).is_some());
         drop(handle);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn cancelling_one_waiter_keeps_shared_channel_open() {
+        let ch = open_channel_arc(2);
+        let cancel_a = CancelToken::new();
+        let cancel_b = CancelToken::new();
+
+        let ch_a = Arc::clone(&ch);
+        let tok_a = cancel_a.clone();
+        let h_a = std::thread::spawn(move || ch_a.recv_with_cancel(None, None, &tok_a, None));
+
+        let ch_b = Arc::clone(&ch);
+        let tok_b = cancel_b.clone();
+        let h_b = std::thread::spawn(move || ch_b.recv_with_cancel(None, None, &tok_b, None));
+
+        std::thread::sleep(Duration::from_millis(15));
+        let t0 = Instant::now();
+        cancel_a.cancel();
+        let res_a = h_a.join().unwrap();
+        assert!(matches!(res_a, ChanRecvOutcome::Cancelled(_)), "{res_a:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "waiter wakeup was slow: {:?}",
+            t0.elapsed()
+        );
+        assert!(!ch.is_closed(), "cancelling a waiter must keep shared channel open");
+
+        assert!(ch.send(Obj::str("for_b")));
+        let res_b = h_b.join().unwrap();
+        assert_eq!(res_b, ChanRecvOutcome::Item(Obj::str("for_b")));
+
+        // Cancelling a blocked sender on a full channel also keeps the channel open.
+        assert!(ch.try_send(Obj::str("slot1")));
+        assert!(ch.try_send(Obj::str("slot2")));
+        let cancel_send = CancelToken::new();
+        let ch_s = Arc::clone(&ch);
+        let tok_s = cancel_send.clone();
+        let h_s = std::thread::spawn(move || {
+            ch_s.send_with_cancel(Obj::str("cancelled"), None, &tok_s, None)
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_send.cancel();
+        assert!(h_s.join().unwrap().is_err());
+        assert!(!ch.is_closed());
+        assert_eq!(ch.recv(), Some(Obj::str("slot1")));
+        assert_eq!(ch.recv(), Some(Obj::str("slot2")));
+    }
+
+    #[test]
+    fn last_message_delivered_before_close_under_concurrent_race() {
+        for round in 0..200 {
+            let ch = open_channel_arc(1);
+            let cancel = CancelToken::new();
+            let ch_c = Arc::clone(&ch);
+            let tok_c = cancel.clone();
+            let consumer = std::thread::spawn(move || {
+                let first = ch_c.recv_with_cancel(Some(Duration::from_secs(2)), None, &tok_c, None);
+                let second = ch_c.recv_with_cancel(Some(Duration::from_secs(2)), None, &tok_c, None);
+                (first, second)
+            });
+
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            assert!(ch.send(Obj::boxed_int(round)));
+            ch.close();
+
+            let (first, second) = consumer.join().unwrap();
+            assert_eq!(
+                first,
+                ChanRecvOutcome::Item(Obj::boxed_int(round)),
+                "round {round} dropped final message on close"
+            );
+            assert_eq!(second, ChanRecvOutcome::Closed, "round {round}");
+        }
     }
 }

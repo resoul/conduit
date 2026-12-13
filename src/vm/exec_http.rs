@@ -1496,7 +1496,6 @@ impl Vm {
         ws_cancel: crate::vm::CancelToken,
     ) -> Result<(), RuntimeError> {
         struct WsSpawnGuard {
-            tracker: Arc<crate::vm::SpawnTracker>,
             state: Arc<WsConnState>,
             cancel_token: crate::vm::CancelToken,
         }
@@ -1504,7 +1503,6 @@ impl Vm {
             fn drop(&mut self) {
                 let _ = self.state.close(Some(1000), "");
                 self.cancel_token.cancel();
-                self.tracker.on_finish();
             }
         }
 
@@ -1533,6 +1531,7 @@ impl Vm {
             .get_or_insert_with(|| Arc::new(module.clone()))
             .clone();
         let tracker = Arc::clone(&self.host.spawn_tracker);
+        let spawn_tracker_bg = Arc::clone(&tracker);
         let script_args = self.script_args.clone();
         let routers = self.host.routers.clone();
         let http_clients = self.host.http_clients.clone();
@@ -1542,37 +1541,55 @@ impl Vm {
         let password_hash_gate = self.host.password_hash_gate.clone();
         let handler_clone = handler.clone();
 
-        tracker.on_spawn();
         let guard_cancel = ws_cancel.clone();
-        std::thread::spawn(move || {
+        let ws_state_bg = Arc::clone(&ws_state);
+        if let Err(err) = tracker.spawn_task("conduit-ws-handler", move |permit| {
             let _guard = WsSpawnGuard {
-                tracker: Arc::clone(&tracker),
-                state: ws_state,
-                cancel_token: guard_cancel,
+                state: ws_state_bg,
+                cancel_token: guard_cancel.clone(),
             };
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut child_vm = Vm::new();
                 child_vm.script_args = script_args;
                 child_vm.host.routers = routers;
                 child_vm.host.http_clients = http_clients;
                 child_vm.host.db_pools = db_pools;
                 child_vm.host.db_pool_free = db_pool_free;
-                child_vm.host.spawn_tracker = tracker;
+                child_vm.host.spawn_tracker = spawn_tracker_bg;
                 child_vm.host.cancel_token = ws_cancel;
                 child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                 child_vm.host.permissions = permissions;
                 child_vm.host.password_hash_gate = password_hash_gate;
-                if let Err(e) = child_vm.invoke_http_fn_raw(&mod_arc, 0, 0, &handler_clone, &call_args) {
+                child_vm.set_call_cancellation(None, None);
+                let call_res =
+                    child_vm.invoke_http_fn_raw(&mod_arc, 0, 0, &handler_clone, &call_args);
+                let was_cancelled = child_vm.check_call_cancelled().is_some();
+                if let Err(ref e) = call_res
+                    && !was_cancelled
+                {
                     eprintln!("[ws] handler error: {}", e.message);
                 }
                 crate::vm::exec_map::flush_stdout();
-            }))
-            .is_err();
-            if panicked {
-                eprintln!("[ws] handler task panicked");
-                crate::vm::exec_map::flush_stdout();
+                was_cancelled
+            }));
+            match res {
+                Ok(was_cancelled) => {
+                    if was_cancelled || guard_cancel.is_cancelled() {
+                        permit.mark_cancelled();
+                    }
+                }
+                Err(_) => {
+                    if guard_cancel.is_cancelled() {
+                        permit.mark_cancelled();
+                    }
+                    eprintln!("[ws] handler task panicked");
+                    crate::vm::exec_map::flush_stdout();
+                }
             }
-        });
+        }) {
+            let _ = ws_state.close(Some(1011), "task limit or spawn failure");
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -4198,25 +4215,19 @@ fn serve_connection(
                         }
                         if let Ok(ws_tcp) = writer.get_ref().try_clone() {
                             struct WsDriverGuard {
-                                tracker: Arc<crate::vm::SpawnTracker>,
+                                _permit_task: crate::vm::SpawnPermit,
                                 _permit: Option<IpConnPermit>,
-                            }
-                            impl Drop for WsDriverGuard {
-                                fn drop(&mut self) {
-                                    self.tracker.on_finish();
-                                }
                             }
 
                             let ws_stop = Arc::clone(&vm.host.routers[rid].stop_flag);
-                            let ws_tracker = Arc::clone(&vm.host.spawn_tracker);
+                            let ws_permit_task = vm.host.spawn_tracker.reserve_transport();
                             let ws_state = Arc::clone(&state);
                             let ws_permit = permit.take();
-                            ws_tracker.on_spawn();
                             let spawn_res = std::thread::Builder::new()
                                 .name("conduit-ws-io".into())
                                 .spawn(move || {
                                     let _guard = WsDriverGuard {
-                                        tracker: ws_tracker,
+                                        _permit_task: ws_permit_task,
                                         _permit: ws_permit,
                                     };
                                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -4232,7 +4243,6 @@ fn serve_connection(
                             if spawn_res.is_ok() {
                                 return;
                             }
-                            vm.host.spawn_tracker.on_finish();
                             state.mark_closed();
                             break;
                         } else {

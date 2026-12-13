@@ -861,6 +861,133 @@ pub(crate) fn record_http_rejected(reason: &str) {
     }
 }
 
+pub(crate) fn task_active_add(delta: f64) {
+    if let Some(entry) = ensure_entry(
+        "conduit_tasks_active",
+        "Current number of active spawned VM tasks",
+        MetricKind::Gauge,
+    ) {
+        let _ = entry.record_scalar_add(delta, None);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn task_transport_add(delta: f64) {
+    if let Some(entry) = ensure_entry(
+        "conduit_tasks_transport_active",
+        "Current number of active transport driver threads tracked separately from task limits",
+        MetricKind::Gauge,
+    ) {
+        let _ = entry.record_scalar_add(delta, None);
+    }
+}
+
+pub(crate) fn task_completed_inc() {
+    if let Some(entry) = ensure_entry(
+        "conduit_tasks_completed_total",
+        "Total spawned VM tasks completed normally",
+        MetricKind::Counter,
+    ) {
+        let _ = entry.record_scalar_add(1.0, None);
+    }
+}
+
+pub(crate) fn task_cancelled_inc() {
+    if let Some(entry) = ensure_entry(
+        "conduit_tasks_cancelled_total",
+        "Total spawned VM tasks terminated after cancellation",
+        MetricKind::Counter,
+    ) {
+        let _ = entry.record_scalar_add(1.0, None);
+    }
+}
+
+pub(crate) fn task_rejected_inc(reason: &str) {
+    if let Some(entry) = ensure_entry(
+        "conduit_tasks_rejected_total",
+        "Total VM task spawns rejected before running",
+        MetricKind::Counter,
+    ) {
+        let labels = vec![("reason".to_string(), reason.to_string())];
+        let _ = entry.record_scalar_add(1.0, Some(&labels));
+    }
+}
+
+pub(crate) fn app_shutdown_unfinished_add(count: usize) {
+    if count > 0
+        && let Some(entry) = ensure_entry(
+            "conduit_app_shutdown_tasks_unfinished_total",
+            "Spawned tasks still active after app shutdown deadline and cleanup reserve",
+            MetricKind::Counter,
+        )
+    {
+        let _ = entry.record_scalar_add(count as f64, None);
+    }
+}
+
+pub(crate) fn grpc_connections_add(delta: f64) {
+    if let Some(entry) = ensure_entry(
+        "conduit_grpc_connections_active",
+        "Current number of active HTTP/2 gRPC connections",
+        MetricKind::Gauge,
+    ) {
+        let _ = entry.record_scalar_add(delta, None);
+    }
+}
+
+pub(crate) fn grpc_streams_add(delta: f64) {
+    if let Some(entry) = ensure_entry(
+        "conduit_grpc_streams_active",
+        "Current number of active gRPC RPC streams in execution",
+        MetricKind::Gauge,
+    ) {
+        let _ = entry.record_scalar_add(delta, None);
+    }
+}
+
+pub(crate) fn record_grpc_rpc(service: &str, method: &str, status: &str, duration_secs: f64) {
+    let req_labels = vec![
+        ("service".to_string(), service.to_string()),
+        ("method".to_string(), method.to_string()),
+        ("status".to_string(), status.to_string()),
+    ];
+    if let Some(entry) = ensure_entry(
+        "conduit_grpc_requests_total",
+        "Total gRPC RPCs processed",
+        MetricKind::Counter,
+    ) {
+        let _ = entry.record_scalar_add(1.0, Some(&req_labels));
+    }
+    if duration_secs.is_finite()
+        && duration_secs >= 0.0
+        && let Some(entry) = ensure_entry(
+            "conduit_grpc_request_duration_seconds",
+            "gRPC RPC latency in seconds",
+            MetricKind::Histogram {
+                buckets: DEFAULT_HTTP_BUCKETS.to_vec(),
+            },
+        )
+    {
+        let hist_labels = vec![
+            ("service".to_string(), service.to_string()),
+            ("method".to_string(), method.to_string()),
+        ];
+        let _ = entry.record_histogram(duration_secs, Some(&hist_labels));
+    }
+}
+
+pub(crate) fn grpc_shutdown_unfinished_add(count: usize) {
+    if count > 0
+        && let Some(entry) = ensure_entry(
+            "conduit_grpc_shutdown_workers_unfinished_total",
+            "gRPC workers still active at the shutdown deadline",
+            MetricKind::Counter,
+        )
+    {
+        let _ = entry.record_scalar_add(count as f64, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -92,24 +92,20 @@ func test_all() -> String {
         other => panic!("expected Str, got {:?}", other),
     }
 
-    // Wrong generic arity
     assert!(
         check_source("struct Box<T> { v: T }\nfunc f() -> Box<Int, String> { return Box(1) }")
             .is_err()
     );
-    // Conflicting inferred T
     assert!(
         check_source(
             "func same<T>(a: T, b: T) -> T { return a }\nfunc f() -> Int { return same(1, \"x\") }"
         )
         .is_err()
     );
-    // Cannot infer unmentioned T
     assert!(
         check_source("func empty<T>() -> [T] { return [] }\nfunc f() -> [Int] { return empty() }")
             .is_err()
     );
-    // First-class reference to uninstantiated generic func
     assert!(
         check_source("func id<T>(x: T) -> T { return x }\nfunc f() -> Int {\n g := id\n return 0\n}")
             .is_err()
@@ -236,7 +232,6 @@ func test_explicit_case_and_json() -> String {
         "Ada"
     );
 
-    // Ambiguous bare `case Page(p):` when two distinct instantiations exist in union
     let ambig = r#"
 struct Page<T> { x: T }
 func g(b: Bool) -> Page<Int> | Page<String> {
@@ -385,11 +380,9 @@ func run_try() -> Int {
     assert!(matches!(ok, Obj::Str(ref st) if st.as_ref() == "6"));
     assert_eq!(tr, (-77i64) as u64);
 
-    // Reject index assignment arr[0] = v
     let err_idx = check_source("func f() -> Int {\n xs := [1, 2]\n xs[0] = 3\n return 0\n}")
         .expect_err("index assign should fail");
     assert!(err_idx.contains("assign") || err_idx.contains("Index") || err_idx.contains("Cannot"), "got: {}", err_idx);
-    // Reject .join on non-string list
     assert!(check_source("func f() -> String { return [1, 2].join(\",\") }").is_err());
 }
 
@@ -486,7 +479,6 @@ export func test_parse(si: String, sf: String) -> String {
     assert!(matches!(p_bad_int, Obj::Str(ref st) if st.starts_with("err:abc:")));
     assert!(matches!(p_bad_float, Obj::Str(ref st) if st.starts_with("err:NaN:")));
 
-    // Reject printing Void
     assert!(check_source("func f() -> Void {} func g() -> Void { print(f()) }").is_err());
 }
 
@@ -595,7 +587,6 @@ export func test_bool_float_and_int_str_maps() -> String {
         "1.5:2.5:1:ten:twenty:true:-9:7"
     );
 
-    // Reject invalid Map key types
     assert!(check_source("func f() -> Map<Float, Int> { return Map<Float, Int>() }").is_err());
     assert!(check_source("func f() { m := Map.from([(1.5, 2)]) }").is_err());
     assert!(check_source("func f() -> Map<[Int], Int> { return Map<[Int], Int>() }").is_err());
@@ -720,7 +711,6 @@ func run_strings() -> String {
     let m = compile_source(src).expect("compound assignments should compile");
     let mut vm = Vm::new();
 
-    // (((10+5)-3)*4)/6 % 5 = 3, then + (0+1+2+3) = 9
     let i_res = vm
         .call_scalar(&m, m.func_id("run_ints").unwrap(), &[], &[])
         .unwrap();
@@ -836,13 +826,11 @@ func test_map_literals() -> String {
         other => panic!("expected String after bundle roundtrip, got {:?}", other),
     }
 
-    // Reject unannotated empty map, invalid keys, and mismatched entries
     assert!(check_source("func f() { m := [:] }").is_err());
     assert!(check_source("func f() { m := [[1]: \"x\"] }").is_err());
     assert!(check_source("func f() { m := [\"a\": 1, \"b\": \"two\"] }").is_err());
     assert!(check_source("func f() { m := [\"a\": 1, 2: 3] }").is_err());
 
-    // Non-regression for lists & typed constructors
     compile_source(
         "func ok() -> Int { a := [Int]()\n b := [String: Int]()\n c := [1, 2,]\n return a.len() + b.len() + c.len() }",
     )
@@ -921,14 +909,12 @@ func run_loop_guard() -> String {
     let m = compile_source(src).expect("optional binding program should compile");
     let mut vm = Vm::new();
 
-    // guard none paths and all-some path
     let empty_obj = vm.call_obj(&m, m.func_id("use_guard").unwrap(), &[], &[Obj::Empty, Obj::str("hi"), Obj::Empty]).unwrap();
     assert_eq!(empty_obj, Obj::str("no_a"));
 
     let mid_obj = vm.call_obj(&m, m.func_id("use_guard").unwrap(), &[], &[Obj::boxed_int(7), Obj::Empty, Obj::Empty]).unwrap();
     assert_eq!(mid_obj, Obj::str("no_b:7"));
 
-    // if := then / else-if / else
     assert_eq!(
         vm.call_scalar(&m, m.func_id("use_if_let").unwrap(), &[], &[Obj::boxed_int(5), Obj::boxed_int(2)]).unwrap() as i64,
         5
@@ -947,7 +933,6 @@ func run_loop_guard() -> String {
         Obj::str("17:yes|-100:yes")
     );
 
-    // Negative compile checks
     let non_opt_g = check_source("func f() -> Int {\n guard x := 42 else { return 0 }\n return x\n}").expect_err("guard on non-optional must fail");
     assert!(non_opt_g.contains("optional"), "got: {non_opt_g}");
 
@@ -959,7 +944,6 @@ func run_loop_guard() -> String {
     let non_div_bool_g = check_source("func f(b: Bool) -> Int {\n guard b else { print(\"oops\") }\n return 1\n}").expect_err("non-diverging bool guard else must fail");
     assert!(non_div_bool_g.contains("exit"), "got: {non_div_bool_g}");
 
-    // Bound variable must not be visible in else block or outside `if x := opt`
     assert!(check_source("func f(opt: Int?) -> Int {\n guard x := opt else { return x }\n return 0\n}").is_err());
     assert!(check_source("func f(opt: Int?) -> Int {\n if x := opt { return 1 } else { return x }\n return 0\n}").is_err());
     assert!(check_source("func f(opt: Int?) -> Int {\n if x := opt { print(x) }\n return x\n}").is_err());
@@ -1053,7 +1037,6 @@ func both_diverge(flag: Bool) -> Int {
         100
     );
 
-    // Negative checks
     assert!(check_source("func f(c: Bool) -> Int { return if c { 1 } }").is_err());
     assert!(check_source("func f(c: Bool) -> Int { x := if c { 1 } else { \"bad\" }\n return 0 }").is_err());
     assert!(check_source("func f(c: Bool) -> Int { return if c { x := 1 } else { 2 } }").is_err());
@@ -1139,7 +1122,6 @@ func run_bundle(n: Int, c: Color) -> String {
     let r2 = vm.call_obj(&m, fid, &[(-1i64) as u64, 1], &[]).unwrap();
     assert_eq!(r2, Obj::str("neg:neg"));
 
-    // .cdtb bundle roundtrip
     let bytes = crate::ir::bundle::encode_bundle(&m, fid, 0).expect("bundle encode");
     let (loaded, loaded_fid, _) =
         crate::ir::bundle::decode_bundle(&bytes).expect("bundle decode");
@@ -1149,7 +1131,6 @@ func run_bundle(n: Int, c: Color) -> String {
         Obj::str("70:high:write:1:rb:shape")
     );
 
-    // Exhaustiveness & pattern validation failures
     assert!(check_source("func f(n: Int) -> Int { switch n { case 1: return 1 }\n return 0 }").is_err());
     assert!(check_source("func f(s: String) -> Int { switch s { case \"a\": return 1 }\n return 0 }").is_err());
     assert!(check_source("func f(b: Bool) -> Int { switch b { case true: return 1 }\n return 0 }").is_err());
@@ -1300,7 +1281,6 @@ export func main() -> String {
     let out = vm.call_obj(&m, fid, &[], &[]).unwrap();
     assert_eq!(out, Obj::str("(3,7)#100|Box((7,1))|Box(7)|red|1:12"));
 
-    // .cdtb bundle roundtrip
     let bytes = crate::ir::bundle::encode_bundle(&m, fid, 0).expect("bundle encode");
     let (loaded, loaded_fid, _) =
         crate::ir::bundle::decode_bundle(&bytes).expect("bundle decode");
@@ -1310,7 +1290,6 @@ export func main() -> String {
         Obj::str("(3,7)#100|Box((7,1))|Box(7)|red|1:12")
     );
 
-    // Cross-module export interface & struct + impl
     let mut modules = HashMap::new();
     modules.insert(
         "./shapes",
@@ -1350,7 +1329,6 @@ export func main() -> Int {
         50
     );
 
-    // Negative rejections
     assert!(check_source(
         "interface I { func f(self) -> Int }\nstruct S { x: Int }\nimpl I for S {}"
     ).is_err());

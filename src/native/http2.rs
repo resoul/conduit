@@ -217,11 +217,15 @@ impl H2Response {
     }
 
     pub fn send_headers(&self, headers: &[(&str, &str)], end_stream: bool) -> Result<(), Cancelled> {
-        self.check()?;
         let block = hpack::encode(headers);
+        self.send_preencoded_headers(&block, end_stream)
+    }
+
+    pub fn send_preencoded_headers(&self, block: &[u8], end_stream: bool) -> Result<(), Cancelled> {
+        self.check()?;
         let max = self.conn.peer_max_frame();
         self.conn.push_blocking(
-            header_frames(self.id, &block, end_stream, max),
+            header_frames(self.id, block, end_stream, max),
             &self.reset,
             None,
         )?;
@@ -233,6 +237,49 @@ impl H2Response {
 
     pub fn send_trailers(&self, trailers: &[(&str, &str)]) -> Result<(), Cancelled> {
         self.send_headers(trailers, true)
+    }
+
+    pub fn send_preencoded_trailers(&self, block: &[u8]) -> Result<(), Cancelled> {
+        self.send_preencoded_headers(block, true)
+    }
+
+    /// Attempts to coalesce HEADERS + 5-byte gRPC framed payload + trailing HEADERS into a single
+    /// HTTP/2 write when the frame fits `peer_max_frame` and flow-control windows, falling back
+    /// to standard chunked DATA streaming otherwise. Returns `Err(headers_sent)`.
+    pub fn send_preencoded_unary_grpc(
+        &self,
+        initial_headers_block: &[u8],
+        payload: &[u8],
+        trailers_block: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), bool> {
+        self.check().map_err(|_| false)?;
+        let framed_len = 5usize.saturating_add(payload.len());
+        let coalesced = self
+            .conn
+            .try_coalesced_unary_grpc(
+                self.id,
+                &self.reset,
+                initial_headers_block,
+                payload,
+                trailers_block,
+                framed_len,
+                deadline,
+            )
+            .map_err(|_| false)?;
+        if coalesced {
+            return Ok(());
+        }
+        self.send_preencoded_headers(initial_headers_block, false)
+            .map_err(|_| false)?;
+        let mut framed = Vec::with_capacity(framed_len);
+        framed.push(0);
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(payload);
+        self.send_data_with_deadline(&framed, deadline)
+            .map_err(|_| true)?;
+        self.send_preencoded_trailers(trailers_block)
+            .map_err(|_| true)
     }
 
     pub fn send_data(&self, data: &[u8]) -> Result<(), Cancelled> {
@@ -445,6 +492,8 @@ struct H2State {
     streams: HashMap<u32, StreamState>,
     closed: bool,
     completed_streams: usize,
+    // Non-accumulating allowance for one bandwidth-probe PING per 16 KiB of DATA.
+    data_since_ping: usize,
     retry_credit: bool,
     data_waiting: bool,
 }
@@ -466,6 +515,7 @@ impl H2Conn {
                 streams: HashMap::new(),
                 closed: false,
                 completed_streams: 0,
+                data_since_ping: 0,
                 retry_credit: false,
                 data_waiting: false,
             }),
@@ -629,6 +679,7 @@ impl H2Conn {
                     Ok(()) => {
                         stream.send_window -= take as i64;
                         state.send_window -= take as i64;
+                        state.data_since_ping = state.data_since_ping.saturating_add(take);
                         return Ok(take);
                     }
                     Err(TrySendError::Full(Out::Bytes(frame))) => {
@@ -653,6 +704,84 @@ impl H2Conn {
                 .wait_timeout(state, wait)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_coalesced_unary_grpc(
+        &self,
+        id: u32,
+        reset: &AtomicBool,
+        init_block: &[u8],
+        payload: &[u8],
+        trailers_block: &[u8],
+        framed_len: usize,
+        deadline: Option<Instant>,
+    ) -> Result<bool, Cancelled> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed
+            || reset.load(Ordering::Acquire)
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return Err(Cancelled);
+        }
+        let max_frame = state.peer_max_frame;
+        if framed_len > max_frame
+            || init_block.len() > max_frame
+            || trailers_block.len() > max_frame
+        {
+            return Ok(false);
+        }
+        let conn_win = state.send_window;
+        let Some(stream) = state.streams.get_mut(&id) else {
+            return Err(Cancelled);
+        };
+        let available = conn_win.min(stream.send_window);
+        if (framed_len as i64) > available {
+            return Ok(false);
+        }
+
+        let total_len = 9 + init_block.len() + 9 + framed_len + 9 + trailers_block.len();
+        let mut combined = Vec::with_capacity(total_len);
+        push_frame_into(&mut combined, HEADERS, END_HEADERS, id, init_block);
+        let len_u32 = framed_len as u32;
+        combined.push((len_u32 >> 16) as u8);
+        combined.push((len_u32 >> 8) as u8);
+        combined.push(len_u32 as u8);
+        combined.push(DATA);
+        combined.push(0);
+        combined.extend_from_slice(&(id & 0x7fff_ffff).to_be_bytes());
+        combined.push(0);
+        combined.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        combined.extend_from_slice(payload);
+        push_frame_into(
+            &mut combined,
+            HEADERS,
+            END_STREAM | END_HEADERS,
+            id,
+            trailers_block,
+        );
+
+        match self.out.try_send(Out::Bytes(combined)) {
+            Ok(()) => {
+                stream.send_window -= framed_len as i64;
+                state.send_window -= framed_len as i64;
+                state.data_since_ping = state.data_since_ping.saturating_add(framed_len);
+                if let Some(removed) = state.streams.remove(&id) {
+                    state.completed_streams = state.completed_streams.saturating_add(1);
+                    if !removed.remote_closed {
+                        let _ = self.out.try_send(Out::Bytes(frame_bytes(
+                            RST_STREAM,
+                            0,
+                            id,
+                            &NO_ERROR.to_be_bytes(),
+                        )));
+                    }
+                }
+                self.cond.notify_all();
+                Ok(true)
+            }
+            Err(_) => Ok(false),
         }
     }
 
@@ -758,12 +887,60 @@ impl H2Conn {
     }
 }
 
+fn push_frame_into(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+    let len = payload.len() as u32;
+    out.push((len >> 16) as u8);
+    out.push((len >> 8) as u8);
+    out.push(len as u8);
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
 fn writer_loop(mut socket: TcpStream, queue: Receiver<Out>, conn: Arc<H2Conn>) {
+    let mut batch = Vec::with_capacity(64 * 1024);
     while let Ok(item) = queue.recv() {
         match item {
             Out::Bytes(bytes) => {
                 conn.writer_dequeued();
-                if socket.write_all(&bytes).is_err() {
+                let mut close_after = false;
+                if let Ok(next) = queue.try_recv() {
+                    batch.clear();
+                    batch.extend_from_slice(&bytes);
+                    match next {
+                        Out::Bytes(more) => {
+                            conn.writer_dequeued();
+                            batch.extend_from_slice(&more);
+                            while batch.len() < 64 * 1024 {
+                                match queue.try_recv() {
+                                    Ok(Out::Bytes(extra)) => {
+                                        conn.writer_dequeued();
+                                        batch.extend_from_slice(&extra);
+                                    }
+                                    Ok(Out::Close) => {
+                                        close_after = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        Out::Close => {
+                            close_after = true;
+                        }
+                    }
+                    if socket.write_all(&batch).is_err() {
+                        conn.close();
+                        let _ = socket.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if close_after {
+                        let _ = socket.flush();
+                        let _ = socket.shutdown(Shutdown::Write);
+                        return;
+                    }
+                } else if socket.write_all(&bytes).is_err() {
                     conn.close();
                     let _ = socket.shutdown(Shutdown::Both);
                     return;
@@ -825,6 +1002,7 @@ pub(crate) struct H2Session<H: H2CallHandler> {
     consecutive_resets_without_completion: usize,
     last_completed_snapshot: usize,
     controls: WindowRateLimit,
+    probes: WindowRateLimit,
     peer: String,
 }
 
@@ -868,6 +1046,7 @@ impl<H: H2CallHandler> H2Session<H> {
             consecutive_resets_without_completion: 0,
             last_completed_snapshot: 0,
             controls: WindowRateLimit::new(Duration::from_secs(1)),
+            probes: WindowRateLimit::new(Duration::from_secs(1)),
             peer,
         }
     }
@@ -1062,10 +1241,19 @@ impl<H: H2CallHandler> H2Session<H> {
                     }
                     return Ok(());
                 }
-                if self
-                    .controls
-                    .record_exceeded(self.config.max_control_frames_per_sec)
-                {
+                // grpc-go measures bandwidth during large responses. Only exempt
+                // a bounded number of probes backed by fresh outbound DATA.
+                let progress = {
+                    let mut state = self.conn.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.data_since_ping >= DEFAULT_MAX_FRAME_SIZE {
+                        state.data_since_ping = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let probe = progress && !self.probes.record_exceeded(1024);
+                if !probe && self.controls.record_exceeded(self.config.max_control_frames_per_sec) {
                     return Err(ConnError::new(
                         ENHANCE_YOUR_CALM,
                         "PING flood detected",
@@ -1839,6 +2027,22 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err2.code, ENHANCE_YOUR_CALM);
+    }
+
+    #[test]
+    fn data_progress_allows_one_extra_ping_without_banking_credit() {
+        let (mut session, _rx, _) = make_test_session(H2Config {
+            max_control_frames_per_sec: 1,
+            ..H2Config::default()
+        });
+        session.open_stream(1, false, vec![]);
+        let ping = || Frame { kind: PING, flags: 0, stream: 0, payload: vec![0; 8] };
+        session.handle_frame(ping()).unwrap();
+        for _ in 0..2 {
+            session.conn.enqueue_data(1, &AtomicBool::new(false), &vec![0; DEFAULT_MAX_FRAME_SIZE], None).unwrap();
+        }
+        session.handle_frame(ping()).unwrap();
+        assert_eq!(session.handle_frame(ping()).unwrap_err().code, ENHANCE_YOUR_CALM);
     }
 
     #[test]

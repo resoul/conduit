@@ -14,9 +14,9 @@ use crate::native::chan::{
 use crate::native::crypto::PasswordHashGate;
 use crate::native::grpc::{
     CANCELLED, DEADLINE_EXCEEDED, DEFAULT_MAX_MESSAGE_SIZE, GrpcDispatchReject, GrpcStatus,
-    INTERNAL, INVALID_ARGUMENT, MessageReader, UNAVAILABLE, UNIMPLEMENTED, code_for_http,
-    frame_message, send_initial_headers, send_trailers, send_trailers_only,
-    validate_grpc_request,
+    INTERNAL, INVALID_ARGUMENT, MessageReader, RESOURCE_EXHAUSTED, UNAVAILABLE, UNIMPLEMENTED,
+    code_for_http, frame_message, send_initial_headers, send_trailers, send_trailers_only,
+    send_unary_ok_payload, validate_grpc_request,
 };
 use crate::native::http::{HttpClientState, RouterState};
 use crate::native::http2::{
@@ -135,6 +135,9 @@ impl Vm {
     }
 }
 
+pub(crate) const MIN_GRPC_MESSAGE_BYTES: usize = 128;
+pub(crate) const MAX_GRPC_MESSAGE_BYTES: usize = 67_108_864;
+
 #[derive(Debug, Clone)]
 pub(crate) struct GrpcRuntimeConfig {
     pub grpc_workers: usize,
@@ -142,18 +145,41 @@ pub(crate) struct GrpcRuntimeConfig {
     pub max_concurrent_rpcs: usize,
     pub max_streams_per_connection: usize,
     pub max_conns_per_ip: usize,
+    pub max_message_bytes: usize,
     pub stop_grace: Duration,
 }
 
 impl GrpcRuntimeConfig {
     pub(crate) fn resolve(permissions: &Permissions, stop_grace: Duration) -> Self {
+        Self::resolve_with_env(stop_grace, |name| {
+            if permissions.is_env_allowed(name) {
+                std::env::var(name).ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(crate) fn resolve_with_env<F: Fn(&str) -> Option<String>>(
+        stop_grace: Duration,
+        get_env: F,
+    ) -> Self {
         let env_usize = |name: &str| -> Option<usize> {
-            if !permissions.is_env_allowed(name) {
+            let raw = get_env(name)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 return None;
             }
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
+            match trimmed.parse::<usize>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    crate::native::log::emit_log(
+                        crate::native::log::LOG_WARN,
+                        &format!("Invalid {}='{}'; using default", name, trimmed),
+                    );
+                    None
+                }
+            }
         };
         let default_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(4, 16))
@@ -170,12 +196,30 @@ impl GrpcRuntimeConfig {
         let max_conns_per_ip = env_usize("CONDUIT_GRPC_MAX_CONNS_PER_IP")
             .or_else(|| env_usize("CONDUIT_HTTP_MAX_CONNS_PER_IP"))
             .unwrap_or_else(|| (grpc_workers / 2).max(4));
+        let max_message_bytes = env_usize("CONDUIT_GRPC_MAX_MESSAGE_BYTES")
+            .map(|v| {
+                if !(MIN_GRPC_MESSAGE_BYTES..=MAX_GRPC_MESSAGE_BYTES).contains(&v) {
+                    let clamped = v.clamp(MIN_GRPC_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES);
+                    crate::native::log::emit_log(
+                        crate::native::log::LOG_WARN,
+                        &format!(
+                            "CONDUIT_GRPC_MAX_MESSAGE_BYTES={} out of range ({}..={}); clamped to {}",
+                            v, MIN_GRPC_MESSAGE_BYTES, MAX_GRPC_MESSAGE_BYTES, clamped
+                        ),
+                    );
+                    clamped
+                } else {
+                    v
+                }
+            })
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         Self {
             grpc_workers,
             max_h2_connections,
             max_concurrent_rpcs,
             max_streams_per_connection: DEFAULT_MAX_STREAMS_PER_CONN,
             max_conns_per_ip,
+            max_message_bytes,
             stop_grace,
         }
     }
@@ -358,39 +402,45 @@ impl GrpcServerState {
             stop_flag: Arc::new(AtomicBool::new(false)),
             server_cancel: CancelToken::new(),
             listen_addr: Arc::new(Mutex::new(None)),
-            work_tx: Mutex::new(Some(work_tx)),
+            // Keep the only sender local until all workers start. An early
+            // spawn error then disconnects recv() in the workers already running.
+            work_tx: Mutex::new(None),
             workers: Mutex::new(Vec::with_capacity(config.grpc_workers)),
             active_workers: Arc::new((Mutex::new(config.grpc_workers), Condvar::new())),
             config,
         });
 
         let mut handles = Vec::with_capacity(state.config.grpc_workers);
-        for _ in 0..state.config.grpc_workers {
+        for idx in 0..state.config.grpc_workers {
             let rx = Arc::clone(&shared_rx);
             let srv = Arc::clone(&state);
             let worker_template = template.clone();
             let active_workers = Arc::clone(&state.active_workers);
-            let h = std::thread::spawn(move || {
-                let _exit_guard = WorkerExitGuard {
-                    active: active_workers,
-                };
-                let mut vm = worker_template.build_vm(srv.server_cancel.clone());
-                loop {
-                    let item = {
-                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.recv()
+            let h = std::thread::Builder::new()
+                .name(format!("conduit-grpc-worker-{}", idx))
+                .spawn(move || {
+                    let _exit_guard = WorkerExitGuard {
+                        active: active_workers,
                     };
-                    let Ok(item) = item else {
-                        break;
-                    };
-                    let _permit = item._rpc_permit;
-                    execute_grpc_call(&srv, &mut vm, item.call, item.received_at);
-                    crate::vm::exec_map::flush_stdout();
-                }
-            });
+                    let mut vm = worker_template.build_vm(srv.server_cancel.clone());
+                    loop {
+                        let item = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(item) = item else {
+                            break;
+                        };
+                        let _permit = item._rpc_permit;
+                        execute_grpc_call(&srv, &mut vm, item.call, item.received_at);
+                        crate::vm::exec_map::flush_stdout();
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn gRPC worker thread: {}", e))?;
             handles.push(h);
         }
         *state.workers.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+        *state.work_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(work_tx);
 
         let handle = GrpcServerHandle {
             state: Arc::clone(&state),
@@ -419,20 +469,23 @@ impl GrpcServerState {
         };
         let stop_flag = Arc::clone(&self.stop_flag);
         let tracker = Arc::clone(&self.tracker);
-        std::thread::spawn(move || {
-            let _ip_permit = permit;
-            let _h2_permit = h2_permit;
-            serve_connection(
-                stream,
-                true,
-                trailing,
-                peer_ip.to_string(),
-                srv,
-                h2_cfg,
-                Arc::new(move || stop_flag.load(Ordering::Acquire)),
-                Some(tracker),
-            );
-        });
+        let _ = std::thread::Builder::new()
+            .name("conduit-grpc-conn".to_string())
+            .spawn(move || {
+                let _ip_permit = permit;
+                let _h2_permit = h2_permit;
+                let _conn_metric = GrpcConnMetricGuard::new();
+                serve_connection(
+                    stream,
+                    true,
+                    trailing,
+                    peer_ip.to_string(),
+                    srv,
+                    h2_cfg,
+                    Arc::new(move || stop_flag.load(Ordering::Acquire)),
+                    Some(tracker),
+                );
+            });
     }
 
     fn spawn_unparsed_h2_or_404<P: Send + 'static>(
@@ -456,66 +509,69 @@ impl GrpcServerState {
         };
         let stop_flag = Arc::clone(&self.stop_flag);
         let tracker = Arc::clone(&self.tracker);
-        std::thread::spawn(move || {
-            let _ip_permit = permit;
-            let _h2_permit = h2_permit;
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(header_timeout));
-            let _ = stream.set_write_timeout(Some(h2_cfg.write_timeout));
+        let _ = std::thread::Builder::new()
+            .name("conduit-grpc-conn".to_string())
+            .spawn(move || {
+                let _ip_permit = permit;
+                let _h2_permit = h2_permit;
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(header_timeout));
+                let _ = stream.set_write_timeout(Some(h2_cfg.write_timeout));
 
-            let mut buf = [0u8; 24];
-            let mut filled = 0usize;
-            while filled < PREFACE.len() {
-                if stop_flag.load(Ordering::Acquire) {
-                    return;
-                }
-                match stream.read(&mut buf[filled..]) {
-                    Ok(0) => return,
-                    Ok(n) => {
-                        let next_end = filled + n;
-                        if buf[filled..next_end] != PREFACE[filled..next_end] {
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
-                            );
-                            let _ = stream.flush();
-                            let _ = stream.shutdown(std::net::Shutdown::Write);
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                            let mut discard = [0u8; 512];
-                            let mut drained = 0usize;
-                            while drained < 4096 {
-                                match stream.read(&mut discard) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(m) => drained += m,
-                                }
-                            }
-                            return;
-                        }
-                        filled = next_end;
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
+                let mut buf = [0u8; 24];
+                let mut filled = 0usize;
+                while filled < PREFACE.len() {
+                    if stop_flag.load(Ordering::Acquire) {
                         return;
                     }
-                    Err(_) => return,
+                    match stream.read(&mut buf[filled..]) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            let next_end = filled + n;
+                            if buf[filled..next_end] != PREFACE[filled..next_end] {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
+                                );
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                let mut discard = [0u8; 512];
+                                let mut drained = 0usize;
+                                while drained < 4096 {
+                                    match stream.read(&mut discard) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(m) => drained += m,
+                                    }
+                                }
+                                return;
+                            }
+                            filled = next_end;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            return;
+                        }
+                        Err(_) => return,
+                    }
                 }
-            }
 
-            serve_connection(
-                stream,
-                true,
-                Vec::new(),
-                peer_ip.to_string(),
-                srv,
-                h2_cfg,
-                Arc::new(move || stop_flag.load(Ordering::Acquire)),
-                Some(tracker),
-            );
-        });
+                let _conn_metric = GrpcConnMetricGuard::new();
+                serve_connection(
+                    stream,
+                    true,
+                    Vec::new(),
+                    peer_ip.to_string(),
+                    srv,
+                    h2_cfg,
+                    Arc::new(move || stop_flag.load(Ordering::Acquire)),
+                    Some(tracker),
+                );
+            });
     }
 }
 
@@ -544,14 +600,19 @@ impl H2CallHandler for GrpcServerState {
 
 impl GrpcServerHandle {
     pub(crate) fn shutdown(&self, grace: Duration) {
+        self.shutdown_until(Instant::now() + grace);
+    }
+
+    pub(crate) fn shutdown_until(&self, grace_deadline: Instant) {
         self.state.stop_flag.store(true, Ordering::Release);
         if let Ok(guard) = self.state.listen_addr.lock()
             && let Some(addr) = *guard
         {
             wake_socket_addr(addr);
         }
-        let total_wait = grace.saturating_add(Duration::from_millis(200));
-        let worker_wait_dl = Instant::now() + total_wait;
+        let cleanup_reserve = crate::vm::exec_app::APP_SHUTDOWN_CLEANUP_RESERVE;
+        let grace = grace_deadline.saturating_duration_since(Instant::now());
+        let worker_wait_dl = grace_deadline + cleanup_reserve;
         let _ = self.state.tracker.wait_for_idle(grace);
         self.state.server_cancel.cancel();
         {
@@ -577,22 +638,74 @@ impl GrpcServerHandle {
             std::mem::take(&mut *w)
         };
         if remaining_workers > 0 {
-            use crate::native::{log, metrics};
-            if let Ok(id) = metrics::register_counter(
-                "conduit_grpc_shutdown_workers_unfinished_total",
-                "gRPC workers still active at the shutdown deadline",
-            ) {
-                let _ = metrics::counter_add(id, remaining_workers as f64, None);
-            }
-            log::emit_log(log::LOG_WARN, &format!(
-                "gRPC shutdown timed out after {total_wait:?}, {remaining_workers} worker(s) still active"
-            ));
+            crate::native::metrics::grpc_shutdown_unfinished_add(remaining_workers);
+            crate::native::log::emit_log(
+                crate::native::log::LOG_WARN,
+                &format!(
+                    "gRPC shutdown timed out after {grace:?} (+{cleanup_reserve:?} cleanup reserve), {remaining_workers} worker(s) still active"
+                ),
+            );
         }
         for h in handles {
             if remaining_workers == 0 || h.is_finished() {
                 let _ = h.join();
             }
         }
+    }
+}
+
+struct GrpcConnMetricGuard;
+
+impl GrpcConnMetricGuard {
+    fn new() -> Self {
+        crate::native::metrics::grpc_connections_add(1.0);
+        Self
+    }
+}
+
+impl Drop for GrpcConnMetricGuard {
+    fn drop(&mut self) {
+        crate::native::metrics::grpc_connections_add(-1.0);
+    }
+}
+
+struct GrpcCallMetricGuard<'a> {
+    service: &'a str,
+    method: &'a str,
+    started_at: Instant,
+    status_code: i32,
+}
+
+impl<'a> GrpcCallMetricGuard<'a> {
+    fn new() -> Self {
+        crate::native::metrics::grpc_streams_add(1.0);
+        Self {
+            service: "unknown",
+            method: "unknown",
+            started_at: Instant::now(),
+            status_code: crate::native::grpc::UNKNOWN,
+        }
+    }
+
+    fn set_target(&mut self, service: &'a str, method: &'a str) {
+        self.service = service;
+        self.method = method;
+    }
+
+    fn set_status(&mut self, code: i32) {
+        self.status_code = code;
+    }
+}
+
+impl Drop for GrpcCallMetricGuard<'_> {
+    fn drop(&mut self) {
+        crate::native::metrics::grpc_streams_add(-1.0);
+        crate::native::metrics::record_grpc_rpc(
+            self.service,
+            self.method,
+            crate::native::grpc::code_name(self.status_code),
+            self.started_at.elapsed().as_secs_f64(),
+        );
     }
 }
 
@@ -695,6 +808,7 @@ pub(crate) fn serve_grpc_only_listener(
 }
 
 fn execute_grpc_call(srv: &Arc<GrpcServerState>, vm: &mut Vm, mut call: H2Call, received_at: Instant) {
+    let mut call_metric = GrpcCallMetricGuard::new();
     let head = match validate_grpc_request(&call.headers) {
         Ok(h) => h,
         Err(GrpcDispatchReject::HttpStatus(code, msg)) => {
@@ -707,11 +821,13 @@ fn execute_grpc_call(srv: &Arc<GrpcServerState>, vm: &mut Vm, mut call: H2Call, 
                 let _ = call.response.send_headers(&[], true);
             }
             call.response.finish();
+            call_metric.set_status(code_for_http(code.parse::<i64>().unwrap_or(500)));
             return;
         }
         Err(GrpcDispatchReject::Grpc(st)) => {
             let _ = send_trailers_only(&call.response, &st);
             call.response.finish();
+            call_metric.set_status(st.code);
             return;
         }
     };
@@ -722,11 +838,13 @@ fn execute_grpc_call(srv: &Arc<GrpcServerState>, vm: &mut Vm, mut call: H2Call, 
             &GrpcStatus::new(UNIMPLEMENTED, format!("unknown gRPC method '{}'", head.path)),
         );
         call.response.finish();
+        call_metric.set_status(UNIMPLEMENTED);
         return;
     };
 
     let service = &srv.services[svc_idx];
     let method = &service.methods[method_idx];
+    call_metric.set_target(service.name.as_str(), method.name.as_str());
     let module = Arc::clone(&srv.template.module);
 
     let deadline = head.timeout.map(|d| received_at + d);
@@ -739,35 +857,41 @@ fn execute_grpc_call(srv: &Arc<GrpcServerState>, vm: &mut Vm, mut call: H2Call, 
             &GrpcStatus::new(DEADLINE_EXCEEDED, "deadline exceeded"),
         );
         call.response.finish();
+        call_metric.set_status(DEADLINE_EXCEEDED);
         return;
     }
 
-    let h2_reset = Arc::clone(&call.reset);
-    let ctx_obj = Obj::GrpcContext(Arc::new(GrpcContextData {
-        metadata: head.metadata,
-        deadline,
-        cancel: call_cancel.clone(),
-        peer: call.peer.clone(),
-        h2_reset: Some(h2_reset),
-    }));
+    let ctx_obj = if method.has_ctx {
+        let h2_reset = Arc::clone(&call.reset);
+        Obj::GrpcContext(Arc::new(GrpcContextData {
+            metadata: head.metadata,
+            deadline,
+            cancel: call_cancel.clone(),
+            peer: call.peer.clone(),
+            h2_reset: Some(h2_reset),
+        }))
+    } else {
+        Obj::Empty
+    };
 
     vm.host.cancel_token = call_cancel.clone();
     vm.frame_depth = 0;
 
-    match method.mode {
+    let final_code = match method.mode {
         RpcMode::Unary => {
-            run_unary_rpc(srv, vm, &module, service, method, &mut call, ctx_obj, deadline, &call_cancel);
+            run_unary_rpc(srv, vm, &module, service, method, &mut call, ctx_obj, deadline, &call_cancel)
         }
         RpcMode::ServerStream => {
-            run_server_stream_rpc(srv, vm, &module, service, method, &mut call, ctx_obj, deadline, &call_cancel);
+            run_server_stream_rpc(srv, vm, &module, service, method, &mut call, ctx_obj, deadline, &call_cancel)
         }
         RpcMode::ClientStream => {
-            run_client_stream_rpc(srv, vm, &module, service, method, call, ctx_obj, deadline, &call_cancel);
+            run_client_stream_rpc(srv, vm, &module, service, method, call, ctx_obj, deadline, &call_cancel)
         }
         RpcMode::Bidi => {
-            run_bidi_rpc(srv, vm, &module, service, method, call, ctx_obj, deadline, &call_cancel);
+            run_bidi_rpc(srv, vm, &module, service, method, call, ctx_obj, deadline, &call_cancel)
         }
-    }
+    };
+    call_metric.set_status(final_code);
 }
 
 fn check_call_abort(
@@ -793,12 +917,13 @@ fn check_call_abort(
 
 fn read_single_grpc_message(
     body: &mut H2Body,
+    max_message_bytes: usize,
     call_reset: &AtomicBool,
     stream_shutdown: Option<&AtomicBool>,
     deadline: Option<Instant>,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, GrpcStatus> {
-    let mut reader = MessageReader::new(DEFAULT_MAX_MESSAGE_SIZE);
+    let mut reader = MessageReader::new(max_message_bytes);
     let mut msg: Option<Vec<u8>> = None;
     loop {
         if let Some(st) = check_call_abort(call_reset, stream_shutdown, deadline, cancel) {
@@ -1056,32 +1181,52 @@ fn vm_runtime_err_to_grpc(
     }
 }
 
-fn send_unary_framed_response(
+fn send_unary_payload_response(
     response: &H2Response,
     call_reset: &AtomicBool,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-    framed: &[u8],
-) {
-    if send_initial_headers(response).is_ok() {
-        match response.send_data_with_deadline(framed, deadline) {
-            Ok(()) => {
-                let _ = send_trailers(response, &GrpcStatus::ok());
-            }
-            Err(_) => {
-                if !call_reset.load(Ordering::Acquire)
-                    && deadline.is_some_and(|dl| Instant::now() >= dl)
-                {
-                    cancel.cancel();
-                    let _ = send_trailers(
-                        response,
-                        &GrpcStatus::new(DEADLINE_EXCEEDED, "deadline exceeded"),
-                    );
+    payload: &[u8],
+) -> i32 {
+    if payload.len() > DEFAULT_MAX_MESSAGE_SIZE {
+        let _ = send_trailers_only(
+            response,
+            &GrpcStatus::new(
+                RESOURCE_EXHAUSTED,
+                format!(
+                    "outgoing message size {} exceeds limit {}",
+                    payload.len(),
+                    DEFAULT_MAX_MESSAGE_SIZE
+                ),
+            ),
+        );
+        response.finish();
+        return RESOURCE_EXHAUSTED;
+    }
+    match send_unary_ok_payload(response, payload, deadline) {
+        Ok(()) => {
+            response.finish();
+            crate::native::grpc::OK
+        }
+        Err(headers_sent) => {
+            let code = if !call_reset.load(Ordering::Acquire)
+                && deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                cancel.cancel();
+                let st = GrpcStatus::new(DEADLINE_EXCEEDED, "deadline exceeded");
+                if headers_sent {
+                    let _ = send_trailers(response, &st);
+                } else {
+                    let _ = send_trailers_only(response, &st);
                 }
-            }
+                DEADLINE_EXCEEDED
+            } else {
+                CANCELLED
+            };
+            response.finish();
+            code
         }
     }
-    response.finish();
 }
 
 fn exec_result_to_unary_obj(
@@ -1117,7 +1262,7 @@ fn exec_result_to_unary_obj(
 
 #[allow(clippy::too_many_arguments)]
 fn run_unary_rpc(
-    _srv: &Arc<GrpcServerState>,
+    srv: &Arc<GrpcServerState>,
     vm: &mut Vm,
     module: &Module,
     service: &GrpcServicePlan,
@@ -1126,15 +1271,23 @@ fn run_unary_rpc(
     ctx_obj: Obj,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-) {
+) -> i32 {
     // Accepted unary calls may finish during GOAWAY. The transport resets
     // outstanding calls when the grace period expires.
-    let req_bytes = match read_single_grpc_message(&mut call.body, &call.reset, None, deadline, cancel) {
+    let req_bytes = match read_single_grpc_message(
+        &mut call.body,
+        srv.config.max_message_bytes,
+        &call.reset,
+        None,
+        deadline,
+        cancel,
+    ) {
         Ok(b) => b,
         Err(st) => {
+            let code = st.code;
             let _ = send_trailers_only(&call.response, &st);
             call.response.finish();
-            return;
+            return code;
         }
     };
     let req_msg = &service.schema.messages[method.req_msg_id as usize];
@@ -1146,22 +1299,24 @@ fn run_unary_rpc(
                 &GrpcStatus::new(INVALID_ARGUMENT, e.0),
             );
             call.response.finish();
-            return;
+            return INVALID_ARGUMENT;
         }
     };
     if let Err(st) = validate_decoded_request(vm, module, req_msg, &decoded_req) {
+        let code = st.code;
         let _ = send_trailers_only(&call.response, &st);
         call.response.finish();
-        return;
+        return code;
     }
 
     let (scalar_args, obj_args) =
         match prepare_unary_req_args(module, method, req_msg, decoded_req, ctx_obj) {
             Ok(args) => args,
             Err(st) => {
+                let code = st.code;
                 let _ = send_trailers_only(&call.response, &st);
                 call.response.finish();
-                return;
+                return code;
             }
         };
 
@@ -1177,9 +1332,10 @@ fn run_unary_rpc(
     if let Some(st) = check_call_abort(&call.reset, None, deadline, cancel)
         && matches!(st.code, DEADLINE_EXCEEDED | CANCELLED)
     {
+        let code = st.code;
         let _ = send_trailers_only(&call.response, &st);
         call.response.finish();
-        return;
+        return code;
     }
 
     let resp_msg = &service.schema.messages[method.resp_msg_id as usize];
@@ -1194,22 +1350,23 @@ fn run_unary_rpc(
     ) {
         Ok(o) => o,
         Err(st) => {
+            let code = st.code;
             let _ = send_trailers_only(&call.response, &st);
             call.response.finish();
-            return;
+            return code;
         }
     };
 
-    let framed = match encode_and_frame_response(service, method.resp_msg_id, &resp_obj) {
-        Ok(f) => f,
-        Err(st) => {
-            let _ = send_trailers_only(&call.response, &st);
+    let payload = match encode_obj(&service.schema, method.resp_msg_id, &resp_obj) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = send_trailers_only(&call.response, &GrpcStatus::new(INTERNAL, e.0));
             call.response.finish();
-            return;
+            return INTERNAL;
         }
     };
 
-    send_unary_framed_response(&call.response, &call.reset, deadline, cancel, &framed);
+    send_unary_payload_response(&call.response, &call.reset, deadline, cancel, &payload)
 }
 
 fn extract_chan_from_obj(obj: &Obj) -> Option<Arc<ChannelState>> {
@@ -1274,6 +1431,8 @@ fn drain_reader_into_chan(
     }
 }
 
+type PumpErrCell = Arc<Mutex<Option<GrpcStatus>>>;
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_request_pump(
     srv: &Arc<GrpcServerState>,
@@ -1285,7 +1444,7 @@ fn spawn_request_pump(
     call_shutdown: Arc<AtomicBool>,
     deadline: Option<Instant>,
     cancel: CancelToken,
-) -> (Arc<Mutex<Option<GrpcStatus>>>, JoinHandle<()>) {
+) -> (PumpErrCell, Result<JoinHandle<()>, ()>) {
     let pump_err = Arc::new(Mutex::new(None));
     let pump_err_out = Arc::clone(&pump_err);
     let schema = service.schema.clone();
@@ -1293,96 +1452,104 @@ fn spawn_request_pump(
     let module = Arc::clone(&srv.template.module);
     let template = srv.template.clone();
 
-    let handle = std::thread::spawn(move || {
-        let mut reader = MessageReader::new(DEFAULT_MAX_MESSAGE_SIZE);
-        let mut validator_vm: Option<Vm> = None;
+    let max_message_bytes = srv.config.max_message_bytes;
 
-        let finish_err = |st: GrpcStatus| {
-            *pump_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
-            cancel.cancel();
-            req_chan.close();
-        };
+    let handle = std::thread::Builder::new()
+        .name("conduit-grpc-pump".to_string())
+        .spawn(move || {
+            let mut reader = MessageReader::new(max_message_bytes);
+            let mut validator_vm: Option<Vm> = None;
 
-        let next_wait = || {
-            if let Some(st) = check_call_abort(&call_reset, Some(&call_shutdown), deadline, &cancel) {
-                return Err(st);
-            }
-            let poll = Duration::from_millis(20);
-            Ok(deadline.map_or(poll, |dl| dl.saturating_duration_since(Instant::now()).min(poll)))
-        };
-        loop {
-            if req_chan.is_closed() {
-                return;
-            }
-            let wait = match next_wait() {
-                Ok(wait) => wait,
-                Err(st) => {
-                    finish_err(st);
-                    return;
-                }
+            let finish_err = |st: GrpcStatus| {
+                *pump_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
+                cancel.cancel();
+                req_chan.close();
             };
-            match body.read(wait) {
-                BodyEvent::Data(chunk) => {
-                    reader.push(&chunk);
-                    if drain_reader_into_chan(
-                        &mut reader,
-                        &schema,
-                        req_msg_id,
-                        &req_chan,
-                        &mut validator_vm,
-                        &template,
-                        &module,
-                        &cancel,
-                        &pump_err,
-                        || next_wait().map(Some),
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
+
+            let next_wait = || {
+                if let Some(st) =
+                    check_call_abort(&call_reset, Some(&call_shutdown), deadline, &cancel)
+                {
+                    return Err(st);
                 }
-                BodyEvent::End => {
-                    if drain_reader_into_chan(
-                        &mut reader,
-                        &schema,
-                        req_msg_id,
-                        &req_chan,
-                        &mut validator_vm,
-                        &template,
-                        &module,
-                        &cancel,
-                        &pump_err,
-                        || next_wait().map(Some),
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
-                    if !reader.is_empty() {
-                        finish_err(GrpcStatus::new(
-                            INVALID_ARGUMENT,
-                            "truncated gRPC request stream",
-                        ));
-                        return;
-                    }
-                    req_chan.close();
+                let poll = Duration::from_millis(20);
+                Ok(deadline
+                    .map_or(poll, |dl| dl.saturating_duration_since(Instant::now()).min(poll)))
+            };
+            loop {
+                if req_chan.is_closed() {
                     return;
                 }
-                BodyEvent::Timeout => continue,
-                BodyEvent::Reset => {
-                    finish_err(GrpcStatus::new(CANCELLED, "stream reset by client"));
-                    return;
+                let wait = match next_wait() {
+                    Ok(wait) => wait,
+                    Err(st) => {
+                        finish_err(st);
+                        return;
+                    }
+                };
+                match body.read(wait) {
+                    BodyEvent::Data(chunk) => {
+                        reader.push(&chunk);
+                        if drain_reader_into_chan(
+                            &mut reader,
+                            &schema,
+                            req_msg_id,
+                            &req_chan,
+                            &mut validator_vm,
+                            &template,
+                            &module,
+                            &cancel,
+                            &pump_err,
+                            || next_wait().map(Some),
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    BodyEvent::End => {
+                        if drain_reader_into_chan(
+                            &mut reader,
+                            &schema,
+                            req_msg_id,
+                            &req_chan,
+                            &mut validator_vm,
+                            &template,
+                            &module,
+                            &cancel,
+                            &pump_err,
+                            || next_wait().map(Some),
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        if !reader.is_empty() {
+                            finish_err(GrpcStatus::new(
+                                INVALID_ARGUMENT,
+                                "truncated gRPC request stream",
+                            ));
+                            return;
+                        }
+                        req_chan.close();
+                        return;
+                    }
+                    BodyEvent::Timeout => continue,
+                    BodyEvent::Reset => {
+                        finish_err(GrpcStatus::new(CANCELLED, "stream reset by client"));
+                        return;
+                    }
                 }
             }
-        }
-    });
+        })
+        .map_err(|_| ());
 
     (pump_err_out, handle)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_server_stream_rpc(
-    _srv: &Arc<GrpcServerState>,
+    srv: &Arc<GrpcServerState>,
     vm: &mut Vm,
     module: &Module,
     service: &GrpcServicePlan,
@@ -1391,9 +1558,10 @@ fn run_server_stream_rpc(
     ctx_obj: Obj,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-) {
+) -> i32 {
     let req_bytes = match read_single_grpc_message(
         &mut call.body,
+        srv.config.max_message_bytes,
         &call.reset,
         Some(&call.shutdown),
         deadline,
@@ -1401,9 +1569,10 @@ fn run_server_stream_rpc(
     ) {
         Ok(b) => b,
         Err(st) => {
+            let code = st.code;
             let _ = send_trailers_only(&call.response, &st);
             call.response.finish();
-            return;
+            return code;
         }
     };
     let req_msg = &service.schema.messages[method.req_msg_id as usize];
@@ -1415,22 +1584,24 @@ fn run_server_stream_rpc(
                 &GrpcStatus::new(INVALID_ARGUMENT, e.0),
             );
             call.response.finish();
-            return;
+            return INVALID_ARGUMENT;
         }
     };
     if let Err(st) = validate_decoded_request(vm, module, req_msg, &decoded_req) {
+        let code = st.code;
         let _ = send_trailers_only(&call.response, &st);
         call.response.finish();
-        return;
+        return code;
     }
 
     let (scalar_args, obj_args) =
         match prepare_unary_req_args(module, method, req_msg, decoded_req, ctx_obj) {
             Ok(args) => args,
             Err(st) => {
+                let code = st.code;
                 let _ = send_trailers_only(&call.response, &st);
                 call.response.finish();
-                return;
+                return code;
             }
         };
 
@@ -1449,16 +1620,17 @@ fn run_server_stream_rpc(
                 ch
             } else if is_err_or_nil_obj(module, &obj) {
                 let st = map_vm_error_to_grpc(module, service, &obj);
+                let code = st.code;
                 let _ = send_trailers_only(&call.response, &st);
                 call.response.finish();
-                return;
+                return code;
             } else {
                 let _ = send_trailers_only(
                     &call.response,
                     &GrpcStatus::new(INTERNAL, "server-stream handler did not return Chan"),
                 );
                 call.response.finish();
-                return;
+                return INTERNAL;
             }
         }
         Ok(ExecResult::Void) | Ok(ExecResult::Scalar(_)) => {
@@ -1467,13 +1639,14 @@ fn run_server_stream_rpc(
                 &GrpcStatus::new(INTERNAL, "server-stream handler did not return Chan"),
             );
             call.response.finish();
-            return;
+            return INTERNAL;
         }
         Err(e) => {
             let st = vm_runtime_err_to_grpc(e, deadline, cancel, &call.reset);
+            let code = st.code;
             let _ = send_trailers_only(&call.response, &st);
             call.response.finish();
-            return;
+            return code;
         }
     };
 
@@ -1488,7 +1661,7 @@ fn run_server_stream_rpc(
         deadline,
         cancel,
         None,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1502,7 +1675,7 @@ fn run_client_stream_rpc(
     ctx_obj: Obj,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-) {
+) -> i32 {
     let H2Call {
         body,
         response,
@@ -1530,6 +1703,16 @@ fn run_client_stream_rpc(
         deadline,
         cancel.clone(),
     );
+    let Ok(pump_handle) = pump_handle else {
+        cancel.cancel();
+        req_chan.close();
+        let _ = send_trailers_only(
+            &response,
+            &GrpcStatus::new(UNAVAILABLE, "failed to spawn gRPC request pump thread"),
+        );
+        response.finish();
+        return UNAVAILABLE;
+    };
 
     let exec_res = invoke_grpc_vm_method(
         vm,
@@ -1544,16 +1727,18 @@ fn run_client_stream_rpc(
     let _ = pump_handle.join();
 
     if let Some(st) = pump_err.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let code = st.code;
         let _ = send_trailers_only(&response, &st);
         response.finish();
-        return;
+        return code;
     }
     if let Some(st) = check_call_abort(&reset, Some(&shutdown), deadline, cancel)
         && matches!(st.code, DEADLINE_EXCEEDED | CANCELLED)
     {
+        let code = st.code;
         let _ = send_trailers_only(&response, &st);
         response.finish();
-        return;
+        return code;
     }
 
     let resp_msg = &service.schema.messages[method.resp_msg_id as usize];
@@ -1568,21 +1753,22 @@ fn run_client_stream_rpc(
     ) {
         Ok(o) => o,
         Err(st) => {
+            let code = st.code;
             let _ = send_trailers_only(&response, &st);
             response.finish();
-            return;
+            return code;
         }
     };
 
-    let framed = match encode_and_frame_response(service, method.resp_msg_id, &resp_obj) {
-        Ok(f) => f,
-        Err(st) => {
-            let _ = send_trailers_only(&response, &st);
+    let payload = match encode_obj(&service.schema, method.resp_msg_id, &resp_obj) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = send_trailers_only(&response, &GrpcStatus::new(INTERNAL, e.0));
             response.finish();
-            return;
+            return INTERNAL;
         }
     };
-    send_unary_framed_response(&response, &reset, deadline, cancel, &framed);
+    send_unary_payload_response(&response, &reset, deadline, cancel, &payload)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1596,7 +1782,7 @@ fn run_bidi_rpc(
     ctx_obj: Obj,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-) {
+) -> i32 {
     let H2Call {
         stream_id,
         headers,
@@ -1626,6 +1812,16 @@ fn run_bidi_rpc(
         deadline,
         cancel.clone(),
     );
+    let Ok(pump_handle) = pump_handle else {
+        cancel.cancel();
+        req_chan.close();
+        let _ = send_trailers_only(
+            &response,
+            &GrpcStatus::new(UNAVAILABLE, "failed to spawn gRPC request pump thread"),
+        );
+        response.finish();
+        return UNAVAILABLE;
+    };
 
     let exec_res = invoke_grpc_vm_method(
         vm,
@@ -1648,9 +1844,10 @@ fn run_bidi_rpc(
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
                     .unwrap_or_else(|| map_vm_error_to_grpc(module, service, &obj));
+                let code = st.code;
                 let _ = send_trailers_only(&response, &st);
                 response.finish();
-                return;
+                return code;
             } else {
                 req_chan.close();
                 let _ = pump_handle.join();
@@ -1659,7 +1856,7 @@ fn run_bidi_rpc(
                     &GrpcStatus::new(INTERNAL, "bidi handler did not return Chan"),
                 );
                 response.finish();
-                return;
+                return INTERNAL;
             }
         }
         Ok(ExecResult::Void) | Ok(ExecResult::Scalar(_)) => {
@@ -1670,7 +1867,7 @@ fn run_bidi_rpc(
                 &GrpcStatus::new(INTERNAL, "bidi handler did not return Chan"),
             );
             response.finish();
-            return;
+            return INTERNAL;
         }
         Err(e) => {
             req_chan.close();
@@ -1680,18 +1877,15 @@ fn run_bidi_rpc(
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .unwrap_or_else(|| vm_runtime_err_to_grpc(e, deadline, cancel, &reset));
+            let code = st.code;
             let _ = send_trailers_only(&response, &st);
             response.finish();
-            return;
+            return code;
         }
     };
 
-    // Reassemble dummy H2Call shell with moved fields (unused `body` replaced shouldn't be read).
-    // Instead pass response/reset/shutdown via a tiny helper? No, `stream_chan_responses` only reads `reset`, `shutdown`, `response`:
-    // Notice `H2Body` isn't needed in `stream_chan_responses`, wait — we moved `body` to `req_pump`!
-    // Let's stream directly with `stream_chan_responses_parts`.
     let _ = (stream_id, headers, peer);
-    stream_chan_responses_parts(
+    let code = stream_chan_responses_parts(
         module,
         service,
         method.resp_msg_id,
@@ -1706,6 +1900,7 @@ fn run_bidi_rpc(
     cancel.cancel();
     req_chan.close();
     let _ = pump_handle.join();
+    code
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1719,10 +1914,11 @@ fn send_stream_item(
     deadline: Option<Instant>,
     cancel: &CancelToken,
     headers_sent: &mut bool,
-) -> bool {
+) -> Result<(), i32> {
     let framed = match encode_and_frame_response(service, resp_msg_id, item) {
         Ok(f) => f,
         Err(st) => {
+            let code = st.code;
             out_chan.close();
             if *headers_sent {
                 let _ = send_trailers(response, &st);
@@ -1730,7 +1926,7 @@ fn send_stream_item(
                 let _ = send_trailers_only(response, &st);
             }
             response.finish();
-            return false;
+            return Err(code);
         }
     };
     if !*headers_sent {
@@ -1738,25 +1934,28 @@ fn send_stream_item(
             cancel.cancel();
             out_chan.close();
             response.finish();
-            return false;
+            return Err(CANCELLED);
         }
         *headers_sent = true;
     }
     if response.send_data_with_deadline(&framed, deadline).is_err() {
         cancel.cancel();
         out_chan.close();
-        if !call_reset.load(Ordering::Acquire)
+        let code = if !call_reset.load(Ordering::Acquire)
             && deadline.is_some_and(|dl| Instant::now() >= dl)
         {
             let _ = send_trailers(
                 response,
                 &GrpcStatus::new(DEADLINE_EXCEEDED, "deadline exceeded"),
             );
-        }
+            DEADLINE_EXCEEDED
+        } else {
+            CANCELLED
+        };
         response.finish();
-        return false;
+        return Err(code);
     }
-    true
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1770,13 +1969,14 @@ fn stream_chan_responses_parts(
     call_shutdown: &AtomicBool,
     deadline: Option<Instant>,
     cancel: &CancelToken,
-    pump_err: Option<&Arc<Mutex<Option<GrpcStatus>>>>,
-) {
+    pump_err: Option<&PumpErrCell>,
+) -> i32 {
     let mut headers_sent = false;
     loop {
         if let Some(pe) = pump_err
             && let Some(st) = pe.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
+            let code = st.code;
             out_chan.close();
             if headers_sent {
                 let _ = send_trailers(response, &st);
@@ -1784,9 +1984,10 @@ fn stream_chan_responses_parts(
                 let _ = send_trailers_only(response, &st);
             }
             response.finish();
-            return;
+            return code;
         }
         if let Some(st) = check_call_abort(call_reset, Some(call_shutdown), deadline, cancel) {
+            let code = st.code;
             out_chan.close();
             if headers_sent {
                 let _ = send_trailers(response, &st);
@@ -1794,12 +1995,12 @@ fn stream_chan_responses_parts(
                 let _ = send_trailers_only(response, &st);
             }
             response.finish();
-            return;
+            return code;
         }
 
         match out_chan.try_recv_stream() {
             ChanTryRecv::Item(item) => {
-                if !send_stream_item(
+                if let Err(code) = send_stream_item(
                     service,
                     resp_msg_id,
                     &item,
@@ -1810,7 +2011,7 @@ fn stream_chan_responses_parts(
                     cancel,
                     &mut headers_sent,
                 ) {
-                    return;
+                    return code;
                 }
             }
             ChanTryRecv::Closed => {
@@ -1821,20 +2022,23 @@ fn stream_chan_responses_parts(
                             .error()
                             .map(|err_obj| map_vm_error_to_grpc(module, service, &err_obj))
                     });
-                if let Some(st) = err_status {
+                let code = if let Some(st) = err_status {
+                    let c = st.code;
                     if headers_sent {
                         let _ = send_trailers(response, &st);
                     } else {
                         let _ = send_trailers_only(response, &st);
                     }
+                    c
                 } else {
                     if !headers_sent {
                         let _ = send_initial_headers(response);
                     }
                     let _ = send_trailers(response, &GrpcStatus::ok());
-                }
+                    crate::native::grpc::OK
+                };
                 response.finish();
-                return;
+                return code;
             }
             ChanTryRecv::Empty => {
                 let wait = match deadline {
@@ -1850,14 +2054,14 @@ fn stream_chan_responses_parts(
                                 let _ = send_trailers_only(response, &st);
                             }
                             response.finish();
-                            return;
+                            return DEADLINE_EXCEEDED;
                         }
                         (dl - now).min(Duration::from_millis(20))
                     }
                     None => Duration::from_millis(20),
                 };
                 if let Some(item) = out_chan.recv_timeout(wait.as_millis().max(1) as i64)
-                    && !send_stream_item(
+                    && let Err(code) = send_stream_item(
                         service,
                         resp_msg_id,
                         &item,
@@ -1869,7 +2073,7 @@ fn stream_chan_responses_parts(
                         &mut headers_sent,
                     )
                 {
-                    return;
+                    return code;
                 }
             }
         }
@@ -1897,5 +2101,26 @@ mod tests {
         }));
         drop(guard);
         assert_eq!(*state.active_workers.0.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn grpc_runtime_config_parses_and_clamps_max_message_bytes() {
+        let default_cfg = GrpcRuntimeConfig::resolve_with_env(Duration::from_secs(1), |_| None);
+        assert_eq!(default_cfg.max_message_bytes, DEFAULT_MAX_MESSAGE_SIZE);
+
+        let custom = GrpcRuntimeConfig::resolve_with_env(Duration::from_secs(1), |k| {
+            (k == "CONDUIT_GRPC_MAX_MESSAGE_BYTES").then(|| "4096".into())
+        });
+        assert_eq!(custom.max_message_bytes, 4096);
+
+        let low = GrpcRuntimeConfig::resolve_with_env(Duration::from_secs(1), |k| {
+            (k == "CONDUIT_GRPC_MAX_MESSAGE_BYTES").then(|| "8".into())
+        });
+        assert_eq!(low.max_message_bytes, MIN_GRPC_MESSAGE_BYTES);
+
+        let invalid = GrpcRuntimeConfig::resolve_with_env(Duration::from_secs(1), |k| {
+            (k == "CONDUIT_GRPC_MAX_MESSAGE_BYTES").then(|| "not-a-num".into())
+        });
+        assert_eq!(invalid.max_message_bytes, DEFAULT_MAX_MESSAGE_SIZE);
     }
 }

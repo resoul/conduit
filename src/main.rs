@@ -890,13 +890,24 @@ fn run_proto_cmd(args: &[String]) {
             eprintln!("Failed to create directory '{}': {}", dir.display(), e);
             process::exit(1);
         }
+        // Dotted basenames generate inconsistent Python module paths. Validate
+        // every target before writing, including on case-insensitive filesystems.
+        let mut targets = std::collections::HashSet::new();
+        let mut outputs = Vec::new();
         for (pkg, text) in &packages {
             let safe_pkg = if pkg.is_empty() { "service" } else { pkg.as_str() };
             if safe_pkg.contains(['/', '\\']) || safe_pkg.contains("..") {
                 eprintln!("Invalid protobuf package name '{}' for output filename", safe_pkg);
                 process::exit(1);
             }
-            let target = dir.join(format!("{}.proto", safe_pkg));
+            let filename = format!("{}.proto", safe_pkg.replace('.', "_"));
+            if !targets.insert(filename.to_ascii_lowercase()) {
+                eprintln!("Protobuf packages collide on output filename '{filename}'");
+                process::exit(1);
+            }
+            outputs.push((dir.join(filename), text));
+        }
+        for (target, text) in outputs {
             if let Err(e) = std::fs::write(&target, text) {
                 eprintln!("Failed to write '{}': {}", target.display(), e);
                 process::exit(1);

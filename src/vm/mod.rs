@@ -31,7 +31,7 @@ pub use permissions::{NetRule, Permissions, PermissionsBuilder};
 
 use std::sync::{
     Arc, Condvar, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use value::{Obj, StructData};
 
@@ -122,47 +122,387 @@ pub(crate) struct DbPoolSlot {
     pub(crate) pool: Option<Arc<crate::native::db_pool::DbPoolState>>,
 }
 
-#[derive(Default)]
-pub(crate) struct SpawnTracker {
-    active: std::sync::Mutex<usize>,
-    cv: std::sync::Condvar,
+pub(crate) const DEFAULT_MAX_TASKS: usize = 1024;
+pub(crate) const MIN_MAX_TASKS: usize = 1;
+pub(crate) const MAX_MAX_TASKS: usize = 65_536;
+
+#[inline]
+pub(crate) fn earlier_deadline(
+    a: Option<std::time::Instant>,
+    b: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
-impl SpawnTracker {
-    pub(crate) fn on_spawn(&self) {
-        if let Ok(mut guard) = self.active.lock() {
-            *guard += 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnPermitKind {
+    Task,
+    #[allow(dead_code)]
+    Transport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnOutcome {
+    Completed,
+    Cancelled,
+    SpawnFailed,
+}
+
+pub(crate) struct SpawnPermit {
+    tracker: Arc<SpawnTracker>,
+    kind: SpawnPermitKind,
+    outcome: SpawnOutcome,
+}
+
+impl SpawnPermit {
+    #[inline]
+    pub(crate) fn mark_started(&mut self) {
+        if self.outcome == SpawnOutcome::SpawnFailed {
+            self.outcome = SpawnOutcome::Completed;
         }
     }
 
-    pub(crate) fn on_finish(&self) {
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = guard.saturating_sub(1);
-            if *guard == 0 {
-                self.cv.notify_all();
+    #[inline]
+    pub(crate) fn mark_cancelled(&mut self) {
+        self.outcome = SpawnOutcome::Cancelled;
+    }
+}
+
+impl Drop for SpawnPermit {
+    fn drop(&mut self) {
+        match self.kind {
+            SpawnPermitKind::Task => {
+                self.tracker.reserved_tasks.fetch_sub(1, Ordering::AcqRel);
+                crate::native::metrics::task_active_add(-1.0);
+                match self.outcome {
+                    SpawnOutcome::Completed => {
+                        self.tracker.completed_total.fetch_add(1, Ordering::Relaxed);
+                        crate::native::metrics::task_completed_inc();
+                    }
+                    SpawnOutcome::Cancelled => {
+                        self.tracker.cancelled_total.fetch_add(1, Ordering::Relaxed);
+                        crate::native::metrics::task_cancelled_inc();
+                    }
+                    SpawnOutcome::SpawnFailed => {
+                        self.tracker.rejected_total.fetch_add(1, Ordering::Relaxed);
+                        crate::native::metrics::task_rejected_inc("spawn_error");
+                    }
+                }
+                // Publish completion only after all counters reflect the outcome.
+                self.tracker.active_tasks.fetch_sub(1, Ordering::AcqRel);
+            }
+            SpawnPermitKind::Transport => {
+                crate::native::metrics::task_transport_add(-1.0);
+                self.tracker.active_transport.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if self.tracker.active_count() == 0 {
+            let _guard = self.tracker.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
+pub(crate) struct SpawnTracker {
+    // All app scopes in a VM tree share admission, but drain independently.
+    max_tasks: Arc<AtomicUsize>,
+    reserved_tasks: Arc<AtomicUsize>,
+    active_tasks: AtomicUsize,
+    active_transport: AtomicUsize,
+    completed_total: AtomicU64,
+    cancelled_total: AtomicU64,
+    rejected_total: AtomicU64,
+    force_abort: CancelToken,
+    wait_mu: Mutex<()>,
+    cv: Condvar,
+    #[cfg(test)]
+    fail_next_spawn: AtomicBool,
+}
+
+impl Default for SpawnTracker {
+    fn default() -> Self {
+        Self::with_max_tasks(DEFAULT_MAX_TASKS)
+    }
+}
+
+impl SpawnTracker {
+    pub(crate) fn with_max_tasks(max_tasks: usize) -> Self {
+        Self {
+            max_tasks: Arc::new(AtomicUsize::new(max_tasks.clamp(MIN_MAX_TASKS, MAX_MAX_TASKS))),
+            reserved_tasks: Arc::new(AtomicUsize::new(0)),
+            active_tasks: AtomicUsize::new(0),
+            active_transport: AtomicUsize::new(0),
+            completed_total: AtomicU64::new(0),
+            cancelled_total: AtomicU64::new(0),
+            rejected_total: AtomicU64::new(0),
+            force_abort: CancelToken::new(),
+            wait_mu: Mutex::new(()),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            fail_next_spawn: AtomicBool::new(false),
+        }
+    }
+
+    fn app_scope(&self) -> Arc<Self> {
+        Arc::new(Self {
+            max_tasks: Arc::clone(&self.max_tasks),
+            reserved_tasks: Arc::clone(&self.reserved_tasks),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn resolve_max_tasks_with_env<F: Fn(&str) -> Option<String>>(get_env: F) -> usize {
+        let Some(raw) = get_env("CONDUIT_MAX_TASKS") else {
+            return DEFAULT_MAX_TASKS;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return DEFAULT_MAX_TASKS;
+        }
+        match trimmed.parse::<usize>() {
+            Ok(v) if (MIN_MAX_TASKS..=MAX_MAX_TASKS).contains(&v) => v,
+            Ok(v) => {
+                let clamped = v.clamp(MIN_MAX_TASKS, MAX_MAX_TASKS);
+                crate::native::log::emit_log(
+                    crate::native::log::LOG_WARN,
+                    &format!(
+                        "CONDUIT_MAX_TASKS={} is out of range ({}..={}); clamped to {}",
+                        v, MIN_MAX_TASKS, MAX_MAX_TASKS, clamped
+                    ),
+                );
+                clamped
+            }
+            Err(_) => {
+                crate::native::log::emit_log(
+                    crate::native::log::LOG_WARN,
+                    &format!(
+                        "Invalid CONDUIT_MAX_TASKS='{}'; using default {}",
+                        trimmed, DEFAULT_MAX_TASKS
+                    ),
+                );
+                DEFAULT_MAX_TASKS
             }
         }
     }
 
-    pub(crate) fn active_count(&self) -> usize {
-        self.active.lock().map(|g| *g).unwrap_or(0)
+    pub(crate) fn configure_from_env(&self, permissions: &Permissions) {
+        let limit = Self::resolve_max_tasks_with_env(|k| {
+            if permissions.is_env_allowed(k) {
+                std::env::var(k).ok()
+            } else {
+                None
+            }
+        });
+        self.max_tasks.store(limit, Ordering::Release);
     }
 
-    pub(crate) fn wait_idle(&self, timeout: std::time::Duration) {
+    #[cfg(test)]
+    pub(crate) fn max_tasks(&self) -> usize {
+        self.max_tasks.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_reserve_task(self: &Arc<Self>) -> Result<SpawnPermit, RuntimeError> {
+        let limit = self.max_tasks.load(Ordering::Acquire);
+        loop {
+            let cur = self.reserved_tasks.load(Ordering::Acquire);
+            if cur >= limit {
+                self.rejected_total.fetch_add(1, Ordering::Relaxed);
+                crate::native::metrics::task_rejected_inc("task_limit");
+                return Err(RuntimeError::new(format!(
+                    "spawn failed: task limit reached ({}/{})",
+                    cur, limit
+                )));
+            }
+            if self
+                .reserved_tasks
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.active_tasks.fetch_add(1, Ordering::AcqRel);
+                crate::native::metrics::task_active_add(1.0);
+                return Ok(SpawnPermit {
+                    tracker: Arc::clone(self),
+                    kind: SpawnPermitKind::Task,
+                    outcome: SpawnOutcome::SpawnFailed,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn spawn_task<F>(self: &Arc<Self>, name: &str, f: F) -> Result<(), RuntimeError>
+    where
+        F: FnOnce(&mut SpawnPermit) + Send + 'static,
+    {
+        let mut permit = self.try_reserve_task()?;
+        self.spawn_thread(name, move || {
+            permit.mark_started();
+            f(&mut permit);
+            drop(permit);
+        })
+        .map(|_| ())
+        .map_err(|err| RuntimeError::new(format!("spawn failed: {}", err)))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reserve_transport(self: &Arc<Self>) -> SpawnPermit {
+        self.active_transport.fetch_add(1, Ordering::AcqRel);
+        crate::native::metrics::task_transport_add(1.0);
+        SpawnPermit {
+            tracker: Arc::clone(self),
+            kind: SpawnPermitKind::Transport,
+            outcome: SpawnOutcome::Completed,
+        }
+    }
+
+    pub(crate) fn spawn_thread<F>(
+        &self,
+        name: &str,
+        f: F,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        #[cfg(test)]
+        if self.fail_next_spawn.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "injected OS thread spawn failure",
+            ));
+        }
+        std::thread::Builder::new().name(name.to_string()).spawn(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fail_next_spawn(&self, fail: bool) {
+        self.fail_next_spawn.store(fail, Ordering::Release);
+    }
+
+    pub(crate) fn active_task_count(&self) -> usize {
+        self.active_tasks.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active_transport_count(&self) -> usize {
+        self.active_transport.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_task_count() + self.active_transport_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.completed_total.load(Ordering::Relaxed),
+            self.cancelled_total.load(Ordering::Relaxed),
+            self.rejected_total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn trigger_force_abort(&self) {
+        self.force_abort.cancel();
+    }
+
+    #[inline]
+    pub(crate) fn is_force_aborted(&self) -> bool {
+        self.force_abort.is_cancelled()
+    }
+
+    pub(crate) fn wait_idle(&self, timeout: std::time::Duration) -> usize {
         let deadline = std::time::Instant::now() + timeout;
-        if let Ok(mut guard) = self.active.lock() {
-            while *guard > 0 {
+        let mut guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let active = self.active_count();
+            if active == 0 {
+                return 0;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return active;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
+pub(crate) struct BoundedJoinHandle {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BoundedJoinHandle {
+    pub(crate) fn spawn<F>(name: &str, f: F) -> std::io::Result<Self>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ExitSignal {
+            fn drop(&mut self) {
+                let (mu, cv) = &*self.0;
+                let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                cv.notify_all();
+            }
+        }
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::Builder::new().name(name.to_string()).spawn(move || {
+            let _exit = ExitSignal(done_bg);
+            f();
+        })?;
+        Ok(Self {
+            done,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn join_until(&mut self, deadline: std::time::Instant) -> bool {
+        let Some(handle) = self.handle.take() else {
+            return true;
+        };
+        let finished = {
+            let (mu, cv) = &*self.done;
+            let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     break;
                 }
-                let (g, _) = match self.cv.wait_timeout(guard, deadline - now) {
-                    Ok(res) => res,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                guard = g;
+                guard = cv
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
+            *guard || handle.is_finished()
+        };
+        if finished {
+            let _ = handle.join();
+            true
+        } else {
+            self.handle = Some(handle);
+            false
         }
+    }
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub(crate) struct CancelWakeGuard {
+    inner: Arc<CancelTokenInner>,
+    id: u64,
+}
+
+impl Drop for CancelWakeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -170,6 +510,8 @@ struct CancelTokenInner {
     cancelled: AtomicBool,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
+    next_wake_id: AtomicU64,
+    wakers: Mutex<Vec<(u64, WakeCallback)>>,
     children: Mutex<Vec<Weak<CancelTokenInner>>>,
 }
 
@@ -200,6 +542,8 @@ impl CancelToken {
                 cancelled: AtomicBool::new(false),
                 wait_mu: Mutex::new(()),
                 wait_cv: Condvar::new(),
+                next_wake_id: AtomicU64::new(1),
+                wakers: Mutex::new(Vec::new()),
                 children: Mutex::new(Vec::new()),
             }),
         }
@@ -211,6 +555,8 @@ impl CancelToken {
                 cancelled: AtomicBool::new(true),
                 wait_mu: Mutex::new(()),
                 wait_cv: Condvar::new(),
+                next_wake_id: AtomicU64::new(1),
+                wakers: Mutex::new(Vec::new()),
                 children: Mutex::new(Vec::new()),
             }),
         }
@@ -219,6 +565,19 @@ impl CancelToken {
     #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_wake(&self, cb: WakeCallback) -> Option<CancelWakeGuard> {
+        let mut guard = self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = self.inner.next_wake_id.fetch_add(1, Ordering::Relaxed);
+        guard.push((id, cb));
+        Some(CancelWakeGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        })
     }
 
     pub(crate) fn cancel(&self) {
@@ -230,6 +589,13 @@ impl CancelToken {
             {
                 let _guard = node.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
                 node.wait_cv.notify_all();
+            }
+            let wakers = {
+                let mut guard = node.wakers.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for (_, cb) in wakers {
+                cb();
             }
             let weak_children = {
                 let mut guard = node.children.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,6 +668,7 @@ pub(crate) struct VmHostState {
     pub(crate) db_pools: Vec<DbPoolSlot>,
     pub(crate) db_pool_free: Vec<usize>,
     pub(crate) cron_schedulers: Vec<Option<crate::native::cron::CronSchedulerState>>,
+    pub(crate) startup_tasks: Option<Arc<SpawnTracker>>,
     pub(crate) app_handles: Vec<Option<crate::vm::exec_app::AppHandleState>>,
     pub(crate) cached_http_req: Option<(Arc<StructData>, Arc<StructData>)>,
     pub(crate) spawn_tracker: Arc<SpawnTracker>,
@@ -342,6 +709,7 @@ impl Default for VmHostState {
             db_pools: Vec::new(),
             db_pool_free: Vec::new(),
             cron_schedulers: Vec::new(),
+            startup_tasks: None,
             app_handles: Vec::new(),
             cached_http_req: None,
             spawn_tracker: Arc::default(),
@@ -488,6 +856,7 @@ impl Vm {
     /// Creates a VM instance enforcing the given runtime capability [`Permissions`].
     pub fn with_permissions(permissions: Permissions) -> Self {
         let mut host = Box::<VmHostState>::default();
+        host.spawn_tracker.configure_from_env(&permissions);
         host.permissions = Arc::new(permissions);
         Self {
             scalars: vec![0u64; 4096],
@@ -579,8 +948,35 @@ impl Vm {
             self.host.cancel_token.cancel();
             return Some("RPC deadline exceeded");
         }
+        if self.host.spawn_tracker.is_force_aborted() {
+            self.host.cancel_token.cancel();
+            return Some("Task cancelled on shutdown");
+        }
         if self.host.cancel_token.is_cancelled() {
             return Some("RPC call cancelled");
+        }
+        None
+    }
+
+    /// Hard interruption check for VM bytecode loops: triggers on transport reset,
+    /// expired deadline, or post-deadline shutdown abort without breaking cooperative
+    /// cleanup loops triggered by soft `CancelToken` cancellation.
+    pub(crate) fn check_loop_aborted(&self) -> Option<&'static str> {
+        if let Some(ref flag) = self.host.exec_reset_flag
+            && flag.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.host.cancel_token.cancel();
+            return Some("RPC call cancelled");
+        }
+        if let Some(dl) = self.host.exec_deadline
+            && std::time::Instant::now() >= dl
+        {
+            self.host.cancel_token.cancel();
+            return Some("RPC deadline exceeded");
+        }
+        if self.host.spawn_tracker.is_force_aborted() {
+            self.host.cancel_token.cancel();
+            return Some("Task cancelled on shutdown");
         }
         None
     }
@@ -598,6 +994,7 @@ impl Vm {
 
     /// Replaces the VM's capability policy.
     pub fn set_permissions(&mut self, permissions: Permissions) {
+        self.host.spawn_tracker.configure_from_env(&permissions);
         self.host.permissions = Arc::new(permissions);
     }
 
@@ -877,6 +1274,17 @@ impl Vm {
         scalar_args: &[u64],
         obj_args: &[Obj],
     ) -> Result<ExecResult, RuntimeError> {
+        self.call_impl(module, func_id, scalar_args, obj_args, true)
+    }
+
+    fn call_impl(
+        &mut self,
+        module: &Module,
+        func_id: u32,
+        scalar_args: &[u64],
+        obj_args: &[Obj],
+        drain: bool,
+    ) -> Result<ExecResult, RuntimeError> {
         module.validate().map_err(RuntimeError::new)?;
         let func = module
             .functions
@@ -911,7 +1319,7 @@ impl Vm {
             self.objs[idx] = obj.clone();
         }
         let res = self.exec_from(module, func_id, 0, 0, usize::MAX);
-        if !is_lifecycle_hook && self.host.spawn_tracker.active_count() > 0 {
+        if drain && !is_lifecycle_hook && self.host.spawn_tracker.active_count() > 0 {
             self.host
                 .spawn_tracker
                 .wait_idle(std::time::Duration::from_secs(5));
@@ -997,5 +1405,67 @@ mod cancel_tests {
         }
         let retained = churn_parent.inner.children.lock().unwrap().len();
         assert!(retained < 64, "expected weak pruning, got {retained} retained");
+    }
+
+    #[test]
+    fn spawn_tracker_environment_limits() {
+        use super::{DEFAULT_MAX_TASKS, MAX_MAX_TASKS, MIN_MAX_TASKS, SpawnTracker};
+
+        assert_eq!(SpawnTracker::resolve_max_tasks_with_env(|_| None), DEFAULT_MAX_TASKS);
+        assert_eq!(SpawnTracker::resolve_max_tasks_with_env(|_| Some("".into())), DEFAULT_MAX_TASKS);
+        assert_eq!(SpawnTracker::resolve_max_tasks_with_env(|_| Some("bad".into())), DEFAULT_MAX_TASKS);
+        assert_eq!(SpawnTracker::resolve_max_tasks_with_env(|_| Some("0".into())), MIN_MAX_TASKS);
+        assert_eq!(
+            SpawnTracker::resolve_max_tasks_with_env(|_| Some("999999".into())),
+            MAX_MAX_TASKS
+        );
+        assert_eq!(SpawnTracker::resolve_max_tasks_with_env(|_| Some("32".into())), 32);
+
+    }
+
+    #[test]
+    fn spawn_tracker_app_scopes_share_only_the_limit() {
+        let root = super::SpawnTracker::with_max_tasks(1);
+        let first = root.app_scope();
+        let second = root.app_scope();
+        let permit = first.try_reserve_task().unwrap();
+        assert!(second.try_reserve_task().is_err());
+        assert_eq!(second.wait_idle(Duration::ZERO), 0);
+        first.trigger_force_abort();
+        assert!(first.is_force_aborted());
+        assert!(!root.is_force_aborted());
+        assert!(!second.is_force_aborted());
+        drop(permit);
+        assert!(second.try_reserve_task().is_ok());
+    }
+
+    #[test]
+    fn spawn_tracker_atomic_reservation_and_os_spawn_failure_raii() {
+        use super::SpawnTracker;
+        use std::sync::Arc;
+        let tracker = Arc::new(SpawnTracker::with_max_tasks(1));
+        assert_eq!(tracker.max_tasks(), 1);
+        tracker.set_fail_next_spawn(true);
+        let err = tracker.spawn_task("fail-test", |_| unreachable!()).unwrap_err();
+        assert!(err.message.contains("injected OS thread spawn failure"), "{}", err.message);
+        assert_eq!(tracker.active_task_count(), 0);
+        assert_eq!(tracker.stats(), (0, 0, 1));
+
+        // Slot is free again after RAII release on OS spawn failure.
+        tracker
+            .spawn_task("ok-after-fail", |_| {})
+            .expect("slot released after spawn failure");
+        assert_eq!(tracker.wait_idle(Duration::from_secs(2)), 0);
+        assert_eq!(tracker.stats(), (1, 0, 1));
+
+        // Transport threads do not consume CONDUIT_MAX_TASKS slots, yet wait_idle awaits them.
+        let _transport = tracker.reserve_transport();
+        assert_eq!(tracker.active_transport_count(), 1);
+        assert_eq!(tracker.active_task_count(), 0);
+        let p = tracker.try_reserve_task().expect("task limit unaffected by transport");
+        assert_eq!(tracker.active_count(), 2);
+        drop(p);
+        drop(_transport);
+        assert_eq!(tracker.wait_idle(Duration::from_millis(50)), 0);
     }
 }

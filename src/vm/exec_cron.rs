@@ -78,7 +78,7 @@ pub(crate) fn start_cron_scheduler(
     let stop_bg = Arc::clone(&stop);
     let running_bg = Arc::clone(&running);
     let cancel_bg = cancel_token.clone();
-    let handle = std::thread::spawn(move || {
+    let handle = crate::vm::BoundedJoinHandle::spawn("conduit-cron-sched", move || {
         scheduler_loop(
             module,
             jobs,
@@ -88,7 +88,8 @@ pub(crate) fn start_cron_scheduler(
             cancel_bg,
             permissions,
         );
-    });
+    })
+    .map_err(|e| format!("Failed to spawn cron scheduler thread: {}", e))?;
     Ok(CronSchedulerState {
         stop,
         running,
@@ -97,12 +98,13 @@ pub(crate) fn start_cron_scheduler(
     })
 }
 
-pub(crate) fn stop_cron_scheduler(mut st: CronSchedulerState) {
+pub(crate) fn stop_cron_scheduler(st: CronSchedulerState, deadline: Instant) -> bool {
     st.stop.store(true, Ordering::Release);
     st.cancel_token.cancel();
-    if let Some(h) = st.handle.take() {
-        let _ = h.join();
+    if let Some(mut h) = st.handle {
+        return h.join_until(deadline);
     }
+    true
 }
 
 fn run_job_in_fresh_vm(
@@ -111,30 +113,33 @@ fn run_job_in_fresh_vm(
     func_id: u32,
     cancel_token: CancelToken,
     permissions: &Arc<Permissions>,
+    tracker: Option<Arc<SpawnTracker>>,
 ) -> Result<(), String> {
     let mut vm = Vm::new();
+    let drain = tracker.is_none();
+    if let Some(tracker) = tracker {
+        vm.host.spawn_tracker = tracker;
+    }
     vm.host.permissions = Arc::clone(permissions);
     vm.host.cancel_token = cancel_token;
-    match vm.call(module, func_id, &[], &[]) {
+    vm.set_call_cancellation(None, None);
+    // A tracked job must not wait for its own permit.
+    let res = match vm.call_impl(module, func_id, &[], &[], drain) {
         Ok(ExecResult::Obj(obj)) if is_err_or_nil_obj(module, &obj) && !matches!(obj, Obj::Empty) => {
             Err(format!("cron job '{}' returned error: {}", job_name, obj.format_obj()))
         }
         Ok(_) => Ok(()),
         Err(e) => Err(format!("cron job '{}' runtime error: {}", job_name, e.message)),
-    }
+    };
+    vm.clear_call_cancellation();
+    res
 }
 
-struct CronJobGuard {
-    flag: Arc<AtomicBool>,
-    tracker: Option<Arc<SpawnTracker>>,
-}
+struct CronFlagReset(Arc<AtomicBool>);
 
-impl Drop for CronJobGuard {
+impl Drop for CronFlagReset {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-        if let Some(tracker) = &self.tracker {
-            tracker.on_finish();
-        }
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -192,22 +197,61 @@ pub(crate) fn scheduler_loop(
                 let jname = job.name.clone();
                 let fid = job.func_id;
                 let flag = Arc::clone(&job.in_flight);
-                let tracker = spawn_tracker.clone();
                 let job_cancel = cancel_token.child();
                 let perms = Arc::clone(&permissions);
-                if let Some(ref t) = tracker {
-                    t.on_spawn();
-                }
-                std::thread::spawn(move || {
-                    let _guard = CronJobGuard { flag, tracker };
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_job_in_fresh_vm(&m, &jname, fid, job_cancel, &perms)
-                    })) {
-                        Ok(Ok(())) => {}
-                        Ok(Err(msg)) => eprintln!("[cdt.cron] {}", msg),
-                        Err(_) => eprintln!("[cdt.cron] job '{}' panicked", jname),
+                if let Some(ref t) = spawn_tracker {
+                    let tracker = Arc::clone(t);
+                    let cancel_ref = job_cancel.clone();
+                    let jname_err = jname.clone();
+                    let flag_err = Arc::clone(&flag);
+                    if let Err(err) = t.spawn_task("conduit-cron-job", move |permit| {
+                        let _flag_guard = CronFlagReset(flag);
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_job_in_fresh_vm(&m, &jname, fid, job_cancel, &perms, Some(tracker))
+                        })) {
+                            Ok(Ok(())) => {
+                                if cancel_ref.is_cancelled() {
+                                    permit.mark_cancelled();
+                                }
+                            }
+                            Ok(Err(msg)) => {
+                                if cancel_ref.is_cancelled() {
+                                    permit.mark_cancelled();
+                                } else {
+                                    eprintln!("[cdt.cron] {}", msg);
+                                }
+                            }
+                            Err(_) => {
+                                if cancel_ref.is_cancelled() {
+                                    permit.mark_cancelled();
+                                }
+                                eprintln!("[cdt.cron] job '{}' panicked", jname);
+                            }
+                        }
+                    }) {
+                        flag_err.store(false, Ordering::Release);
+                        eprintln!("[cdt.cron] job '{}': {}", jname_err, err.message);
                     }
-                });
+                } else {
+                    let flag_err = Arc::clone(&flag);
+                    let jname_err = jname.clone();
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("conduit-cron-job".to_string())
+                        .spawn(move || {
+                            let _flag_guard = CronFlagReset(flag);
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_job_in_fresh_vm(&m, &jname, fid, job_cancel, &perms, None)
+                            })) {
+                                Ok(Ok(())) => {}
+                                Ok(Err(msg)) => eprintln!("[cdt.cron] {}", msg),
+                                Err(_) => eprintln!("[cdt.cron] job '{}' panicked", jname),
+                            }
+                        })
+                    {
+                        flag_err.store(false, Ordering::Release);
+                        eprintln!("[cdt.cron] spawn failed for job '{}': {}", jname_err, err);
+                    }
+                }
             }
         }
 
@@ -301,6 +345,7 @@ impl Vm {
                         job.func_id,
                         self.host.cancel_token.child(),
                         &self.host.permissions,
+                        Some(Arc::clone(&self.host.spawn_tracker)),
                     ) {
                         Ok(()) => Obj::Empty,
                         Err(msg) => make_cron_error("job_failed", &msg),
@@ -315,7 +360,7 @@ impl Vm {
             CRON_STOP => {
                 let id = self.extract_scheduler_id(&self.objs[o_base + b as usize])?;
                 if let Some(Some(st)) = self.host.cron_schedulers.get_mut(id).map(|slot| slot.take()) {
-                    stop_cron_scheduler(st);
+                    let _ = stop_cron_scheduler(st, Instant::now() + Duration::from_secs(2));
                 }
             }
             CRON_IS_RUNNING => {

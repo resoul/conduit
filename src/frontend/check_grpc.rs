@@ -373,6 +373,9 @@ pub(crate) fn check_and_desugar_services(
                     (variants.clone(), item.annotations.clone(), item.span),
                 );
             }
+            ItemKind::Service(svc) => {
+                used_type_names.insert(svc.name.clone());
+            }
             ItemKind::Error { name, .. } => {
                 used_type_names.insert(name.clone());
             }
@@ -396,6 +399,7 @@ pub(crate) fn check_and_desugar_services(
     }
 
     let mut global_method_paths = HashSet::new();
+    let mut package_payloads = HashMap::new();
     let mut old_items = std::mem::take(&mut program.items);
     let mut new_items = Vec::with_capacity(old_items.len());
 
@@ -505,6 +509,20 @@ pub(crate) fn check_and_desugar_services(
 
         let schema = std::mem::take(&mut builder.schema);
         drop(builder);
+        for oneof in &schema.oneofs {
+            for case in &oneof.cases {
+                let name = &schema.messages[case.message_id as usize].name;
+                let key = (package.clone(), name.clone());
+                if let Some(previous) = package_payloads.insert(key, case.schema_id)
+                    && previous != case.schema_id
+                {
+                    all_errors.push(format_check_err(
+                        item_span, source_file.as_deref(),
+                        format!("Generated protobuf payload '{name}' collides in package '{package}'"),
+                    ));
+                }
+            }
+        }
         checked.grpc_services.push(CheckedGrpcService {
             name: svc.name,
             package,
@@ -1047,7 +1065,16 @@ impl<'a> ProtoSchemaBuilder<'a> {
                     tag, owner
                 ));
             }
-            let var_msg_name = format!("{}_{}", name, vast.name);
+            // Go reserves Enum_Variant for the generated oneof field wrapper.
+            let var_msg_name = format!("{}{}Payload", name, vast.name);
+            if self.used_type_names.contains(&var_msg_name)
+                || !self.synthesized_wrapper_names.insert(var_msg_name.clone())
+            {
+                return Err(format!(
+                    "Generated protobuf payload '{}' collides with an existing type",
+                    var_msg_name
+                ));
+            }
             let sid = self.checked.struct_by_name[&dv.struct_name];
             let resolved_var = &self.checked.structs[sid];
 

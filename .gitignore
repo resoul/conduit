@@ -12,6 +12,10 @@ _conduit_bench_tmp/
 /node_modules/
 /fuzz/target/
 /fuzz/artifacts/
-/fuzz/corpus/
+/fuzz/corpus/*/*
+!/fuzz/corpus/grpc_framing/*.bin
+!/fuzz/corpus/h2_frames/*.bin
+!/fuzz/corpus/hpack_decode/*.bin
+!/fuzz/corpus/proto_decode_schema/*.bin
 /tools/wycheproof/target/
 /dist/

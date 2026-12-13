@@ -114,11 +114,16 @@ conduit proto service.cdt --out-dir ./proto
 conduit routes service.cdt
 ```
 
+With `--out-dir`, the package `alpha.v1` is written to `alpha_v1.proto`. The package declaration and RPC paths still use `alpha.v1`. The exporter checks all filenames before writing and rejects collisions such as `alpha.v1` and `alpha_v1`, including case-only differences.
+
+Starting with 0.5.1, the payload message for the `Rect` variant of `Shape` is named `ShapeRectPayload`. This leaves `Shape_Rect` available for the Go oneof wrapper. When upgrading, regenerate client code in a clean output directory and update imports, Go filename mappings and references to payload types. Protobuf field numbers and wire encoding stay the same.
+
 ## Streaming Errors, Validation & Limits
 
 * Calling `ch.fail(err)` on a response `Chan<T>` closes the stream and delivers the mapped `grpc-status` and bounded percent-encoded `grpc-message` in trailing `HEADERS`.
 * `@validation.*` rules on incoming decoded request structs are checked automatically and map to `INVALID_ARGUMENT`.
 * Compressed gRPC frames (`grpc-encoding` other than `identity` or compressed payload flag `1`) return `UNIMPLEMENTED`.
-* Default inbound message limit is **4 MiB** (`RESOURCE_EXHAUSTED`), default `MAX_CONCURRENT_STREAMS` per HTTP/2 connection is **64**, and runtime worker/concurrency caps can be tuned with `CONDUIT_GRPC_WORKERS`, `CONDUIT_GRPC_MAX_CONNS`, `CONDUIT_GRPC_MAX_CONCURRENT_RPCS`, and `CONDUIT_GRPC_MAX_CONNS_PER_IP`.
-* In RPC handlers, blocking channel operations (`send`, `recv`, and `recv_timeout`) check cancellation and the RPC deadline at intervals of up to 20 ms. A shorter channel receive timeout still returns `nil`.
-* On shutdown, gRPC gives active connections the configured grace period and allows up to 200 ms more for worker cleanup. If workers remain active, Conduit logs a warning and adds their count to `conduit_grpc_shutdown_workers_unfinished_total`. Those threads may continue running until their blocking operations return.
+* Default inbound message limit is **4 MiB** (`RESOURCE_EXHAUSTED`, configurable via `CONDUIT_GRPC_MAX_MESSAGE_BYTES`, `128..=67108864`), default `MAX_CONCURRENT_STREAMS` per HTTP/2 connection is **64**, and runtime worker/concurrency caps can be tuned with `CONDUIT_GRPC_WORKERS`, `CONDUIT_GRPC_MAX_CONNS`, `CONDUIT_GRPC_MAX_CONCURRENT_RPCS`, and `CONDUIT_GRPC_MAX_CONNS_PER_IP`.
+* Cancellation and RPC deadlines propagate across VM loops, `time.sleep`, and blocking `Chan<T>` operations (`send`, `recv`, and `recv_timeout`). A shorter channel receive timeout still returns `nil`; cancelling a single waiter leaves shared channels open for active tasks.
+* On shutdown, gRPC shares the application shutdown deadline for its two-phase `GOAWAY` drain plus a bounded 200 ms worker cleanup reserve. If workers remain active, Conduit logs a warning and adds their count to `conduit_grpc_shutdown_workers_unfinished_total`. Those threads may continue running until their blocking operations return.
+* Built-in gRPC Prometheus metrics (`conduit_grpc_connections_active`, `conduit_grpc_streams_active`, `conduit_grpc_requests_total{service,method,status}`, `conduit_grpc_request_duration_seconds{service,method}`, `conduit_grpc_shutdown_workers_unfinished_total`) keep label cardinality strictly bounded to schema service/method/status names.

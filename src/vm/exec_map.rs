@@ -419,20 +419,24 @@ impl Vm {
                 self.exec_topic_op(module, s_base, o_base, aux, a, b, c)?;
             }
             EXT_SPAWN => {
-                struct SpawnGuard(Arc<crate::vm::SpawnTracker>);
-                impl Drop for SpawnGuard {
-                    fn drop(&mut self) {
-                        self.0.on_finish();
-                    }
-                }
                 let callee = self.objs[o_base + a as usize].clone();
                 let mod_arc = self
                     .host
                     .shared_module
                     .get_or_insert_with(|| Arc::new(module.clone()))
                     .clone();
-                let tracker = Arc::clone(&self.host.spawn_tracker);
+                // Direct spawns follow the innermost running app. Worker VMs
+                // inherit that scope even when the caller later starts another app.
+                let tracker = self.host.startup_tasks.as_ref().or_else(|| {
+                    self.host.app_handles.iter().rev().flatten()
+                        .find(|app| app.running.load(std::sync::atomic::Ordering::Acquire))
+                        .map(|app| &app.tasks)
+                }).unwrap_or(&self.host.spawn_tracker);
+                let child_tracker = Arc::clone(tracker);
                 let cancel_token = self.host.cancel_token.child();
+                let abort_child = cancel_token.clone();
+                let abort_guard = tracker.force_abort.register_wake(Arc::new(move || abort_child.cancel()))
+                    .ok_or_else(|| err_msg("Task cancelled on shutdown"))?;
                 let script_args = self.script_args.clone();
                 let routers = self.host.routers.clone();
                 let http_clients = self.host.http_clients.clone();
@@ -440,39 +444,51 @@ impl Vm {
                 let db_pool_free = self.host.db_pool_free.clone();
                 let permissions = Arc::clone(&self.host.permissions);
                 let password_hash_gate = self.host.password_hash_gate.clone();
-                let exec_deadline = self.host.exec_deadline;
+                let exec_deadline = crate::vm::earlier_deadline(self.host.exec_deadline, None);
                 let exec_reset_flag = self.host.exec_reset_flag.clone();
-                let inherit_cancel_hook = (self.exec_hooks & 16) != 0;
                 flush_stdout();
-                tracker.on_spawn();
-                std::thread::spawn(move || {
-                    let _guard = SpawnGuard(Arc::clone(&tracker));
-                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracker.spawn_task("conduit-task", move |permit| {
+                    let _abort_guard = abort_guard;
+                    let cancel_ref = cancel_token.clone();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut child_vm = Vm::new();
                         child_vm.script_args = script_args;
                         child_vm.host.routers = routers;
                         child_vm.host.http_clients = http_clients;
                         child_vm.host.db_pools = db_pools;
                         child_vm.host.db_pool_free = db_pool_free;
-                        child_vm.host.spawn_tracker = tracker;
+                        child_vm.host.spawn_tracker = child_tracker;
                         child_vm.host.cancel_token = cancel_token;
                         child_vm.host.shared_module = Some(Arc::clone(&mod_arc));
                         child_vm.host.permissions = permissions;
                         child_vm.host.password_hash_gate = password_hash_gate;
-                        if inherit_cancel_hook {
-                            child_vm.set_call_cancellation(exec_deadline, exec_reset_flag);
-                        }
-                        if let Err(e) = child_vm.invoke_zero_arg_cb(&mod_arc, 0, 0, &callee, 0) {
+                        child_vm.set_call_cancellation(exec_deadline, exec_reset_flag);
+                        let call_res =
+                            child_vm.invoke_zero_arg_cb(&mod_arc, 0, 0, &callee, 0);
+                        let was_cancelled = child_vm.check_call_cancelled().is_some();
+                        if let Err(ref e) = call_res
+                            && !was_cancelled
+                        {
                             eprintln!("[spawn] {}", e.message);
                         }
                         flush_stdout();
-                    }))
-                    .is_err();
-                    if panicked {
-                        eprintln!("[spawn] background task panicked");
-                        flush_stdout();
+                        was_cancelled
+                    }));
+                    match res {
+                        Ok(was_cancelled) => {
+                            if was_cancelled || cancel_ref.is_cancelled() {
+                                permit.mark_cancelled();
+                            }
+                        }
+                        Err(_) => {
+                            if cancel_ref.is_cancelled() {
+                                permit.mark_cancelled();
+                            }
+                            eprintln!("[spawn] background task panicked");
+                            flush_stdout();
+                        }
                     }
-                });
+                })?;
             }
             EXT_STR_TO_INT => {
                 let Obj::Str(s) = &self.objs[o_base + b as usize] else {

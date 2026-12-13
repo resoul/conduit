@@ -55,3 +55,16 @@ Enabling `metrics "/metrics"` on a `router` or `app` automatically exposes `metr
 * `http_request_duration_seconds` (`_bucket`, `_sum`, `_count`)
 * `http_in_flight_requests`
 * `http_rejected_total{reason}` (`"max_conns"`, `"max_conns_per_ip"`, `"queue_full"`, `"rate_limit"`, `"overload"`, `"bad_request"`, `"handler_error"`)
+
+## Built-in Task & `app` Shutdown Metrics
+
+* `conduit_tasks_active` — Gauge of currently active runtime tasks (`spawn`, cron job executions, WebSocket handler tasks).
+* `conduit_tasks_completed_total`, `conduit_tasks_cancelled_total`, `conduit_tasks_rejected_total` — Counters for finished, cancelled/aborted, and `CONDUIT_MAX_TASKS`/OS-spawn-rejected tasks.
+* `conduit_app_shutdown_tasks_unfinished_total` — Counter incremented when `app` shutdown hits the bounded join cleanup reserve with tasks still unfinished.
+
+## Built-in gRPC Metrics
+
+* `conduit_grpc_connections_active`, `conduit_grpc_streams_active` — Gauges of active HTTP/2 gRPC connections and in-flight streams.
+* `conduit_grpc_requests_total{service,method,status}` — Counter of completed gRPC calls (bounded to schema `service`/`method` names and gRPC status codes; never carries task/request IDs or dynamic `:path` strings).
+* `conduit_grpc_request_duration_seconds{service,method}` — Histogram of gRPC RPC durations.
+* `conduit_grpc_shutdown_workers_unfinished_total` — Counter incremented when gRPC server shutdown hits its cleanup deadline with worker threads still running.

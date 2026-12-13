@@ -2,7 +2,6 @@ use std::sync::{
     Arc,
     atomic::AtomicBool,
 };
-use std::thread::JoinHandle;
 
 use crate::vm::value::{Obj, SCHEMA_CRON_ERROR, SCHEMA_CRON_SCHEDULER, StructData};
 
@@ -171,7 +170,7 @@ pub struct CronSchedulerState {
     pub stop: Arc<AtomicBool>,
     pub running: Arc<AtomicBool>,
     pub(crate) cancel_token: crate::vm::CancelToken,
-    pub handle: Option<JoinHandle<()>>,
+    pub(crate) handle: Option<crate::vm::BoundedJoinHandle>,
 }
 
 pub fn make_cron_error(kind: &str, message: &str) -> Obj {

@@ -7,6 +7,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
+### Added & Changed
+
+* **Task Spawning, Cancellation & Shutdown Unification**:
+  * Updated `SpawnTracker` (`src/vm/mod.rs`, `src/vm/exec_map.rs`, `exec_cold.rs`, `native/cron.rs`, `exec_http.rs`) to reserve slots atomically via `try_reserve_task`, spawn OS threads with `std::thread::Builder::spawn`, and release permits via RAII (`SpawnPermit`) on normal return, panic, cancellation, or OS thread creation failure.
+  * Added configurable task ceiling `CONDUIT_MAX_TASKS` (default `1024`, clamped range `1..=65536` with startup warning on invalid values; accounted separately from transport driver threads and gRPC concurrency caps) raising a controlled VM error without blocking on exhaustion.
+  * Propagated parent `CancelToken` and closest absolute deadline to child `spawn` VMs (`earlier_deadline`), checking cancellation across VM loops, `time.sleep`, and blocking `Chan<T>` operations (`send_with_cancel`, `recv_with_cancel` in `src/native/chan.rs` and `src/vm/exec_chan.rs`) without closing shared channels when a single waiter is cancelled.
+  * Unified application shutdown (`src/vm/exec_app.rs`, `src/vm/exec_grpc.rs`) around one shutdown deadline (`AppShutdown`, `shutdown_until`) + `200 ms` bounded join cleanup reserve (`BoundedJoinHandle`), forcing cancellation on stragglers at expiry and recording unfinished counts.
+  * Limited forced task cancellation to the app being stopped. Apps in one VM tree still share the task ceiling. Failed startup cancels tasks started by hooks and releases partially started gRPC workers.
+  * Separated runtime task metrics (`conduit_tasks_active`, `conduit_tasks_completed_total`, `conduit_tasks_cancelled_total`, `conduit_tasks_rejected_total`, `conduit_app_shutdown_tasks_unfinished_total`) from gRPC metrics (`conduit_grpc_connections_active`, `conduit_grpc_streams_active`, `conduit_grpc_requests_total{service,method,status}`, `conduit_grpc_request_duration_seconds{service,method}`, `conduit_grpc_shutdown_workers_unfinished_total`) in `src/native/metrics.rs` without unbounded ID labels.
+* **gRPC Limits & Transport Fast Paths**:
+  * Fixed top-level `String` and `Bytes` responses and allowed bounded bandwidth probes during large grpc-go transfers.
+  * Changed `--out-dir` filenames from `alpha.v1.proto` to `alpha_v1.proto` and oneof payload names from `Shape_Rect` to `ShapeRectPayload` for Python and Go code generation. Regenerate clients and update filename mappings and payload references. RPC paths and field numbers are unchanged.
+  * Added `CONDUIT_GRPC_MAX_MESSAGE_BYTES` (default `4194304` / 4 MiB, range `128..=67108864`) enforced across all four RPC streaming modes (`src/vm/exec_grpc.rs`).
+  * Added pre-encoded HPACK static response/trailer frames (`src/native/grpc.rs`), coalesced unary HTTP/2 frame emission (`try_coalesced_unary_grpc` in `src/native/http2.rs`), and batched `writer_loop` flushing up to 64 KiB; skipped `GrpcContextData` allocation when an RPC omits `ctx`.
+* **Benchmarks, Soak Testing, Interop & Security CI**:
+  * Added `conduit bench --filter grpc` and `conduit bench --filter spawn` workloads (`src/benchmarks/workloads_grpc.rs`, `src/benchmarks/workloads_spawn.rs`).
+  * Added multi-client interop harness (`tests/grpc_interop_cli.rs`, `tests/grpc_interop/{go,py}/`) and dedicated `grpc-interop` job in `.github/workflows/ci.yml` verifying `alpha.v1` + `beta.v1` across `grpcurl`, `grpc-go`, and `grpcio`.
+  * Added standalone soak suite (`tests/grpc_soak.rs`, `#[ignore]`) verifying separate-PID RSS/thread/FD stability across mixed gRPC streaming/reset/timeout load and 10,000+ bounded short `spawn` tasks.
+  * Extended `.github/workflows/security.yml` with >=60s fuzzing and binary seed corpora under `fuzz/corpus/{hpack_decode,h2_frames,grpc_framing,proto_decode_schema}/`, Miri checks for `native::{hpack,grpc,chan}` / `proto::{wire,codec,render}` / `vm::cancel_tests`, and ASan coverage for `--test grpc_e2e`.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

@@ -620,7 +620,7 @@ impl Parser {
     }
 
     pub(super) fn parse_schedule_item(&mut self, is_exported: bool) -> Result<Item, ParserError> {
-        let start_span = self.bump().span; // consume 'schedule'
+        let start_span = self.bump().span;
         let (name, _) = self.expect_ident()?;
         let about = self.try_take_string();
         self.expect(&TokenKind::LBrace)?;

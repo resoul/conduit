@@ -22,6 +22,7 @@ The `conduit` CLI provides tools for checking, compiling, executing, disassembli
 | `conduit routes` | `<file.cdt> [--router <name>]` | Prints the declarative HTTP router route table (`METHOD`, `PATH`, `HANDLER`, `BODY`, middleware). |
 | `conduit openapi` | `<file.cdt> [--router <name>] [--title <str>] [--version <str>] [--server <url>] [-o <file>]` | Generates an OpenAPI 3.0.3 JSON specification from declarative `router` and `@validation.*` schemas. |
 | `conduit env example` | `<file.cdt> [-o <file>]` | Generates a `.env.example` template from `config` and `@env` fields. |
+| `conduit proto` | `<file.cdt> [-o <file> \| --out-dir <dir>]` | Exports deterministic proto3 definitions (`--out-dir` writes one file per package, e.g. `alpha.v1` becomes `alpha_v1.proto`). |
 | `conduit check` | `<file.cdt>` | Performs static semantic analysis and type checking without running code. |
 | `conduit disasm` | `<file.cdt>` | Compiles the program and prints the disassembled register bytecode. |
 | `conduit bench` | `[--filter <pat>] [--strict] [--op-pairs]` | Runs the built-in VM benchmark suite and checks target performance gates. |
@@ -62,9 +63,13 @@ conduit disasm main.cdt
 conduit bench --strict
 conduit bench --strict --filter collections.map_records
 conduit bench --filter compute --op-pairs
+conduit bench --filter grpc
+conduit bench --filter spawn
 ```
 
 Use a release build for benchmark timings. The suite reports the median and median absolute deviation in microseconds per operation. `--filter` selects workloads by name substring, `--strict` exits with status 1 if a selected workload exceeds its target, and `--op-pairs` collects an un-timed profiling pass reporting the top 20 VM opcode transition pairs. For `collections.map_records`, one operation maps 4,096 records and the target is 140 µs.
+
+The `grpc` and `spawn` filters report throughput and p50, p95 and p99 latency. The `grpc` benchmark opens local HTTP/1.1 and HTTP/2 connections and validates response status, content and stream completeness. A failed operation stops the benchmark even in a release build.
 
 ### Building a Standalone Executable
 

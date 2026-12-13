@@ -350,14 +350,36 @@ pub fn validate_grpc_request(headers: &[Header]) -> Result<GrpcRequestHead, Grpc
     })
 }
 
+pub const GRPC_INITIAL_HEADERS_HPACK: &[u8] =
+    b"\x88\x0f\x10\x10application/grpc";
+pub const GRPC_OK_TRAILERS_HPACK: &[u8] = b"\x00\x0bgrpc-status\x010";
+pub const GRPC_OK_TRAILERS_ONLY_HPACK: &[u8] =
+    b"\x88\x0f\x10\x10application/grpc\x00\x0bgrpc-status\x010";
+
 pub fn send_initial_headers(resp: &H2Response) -> Result<(), Cancelled> {
-    resp.send_headers(
-        &[(":status", "200"), ("content-type", "application/grpc")],
-        false,
+    resp.send_preencoded_headers(GRPC_INITIAL_HEADERS_HPACK, false)
+}
+
+pub fn send_unary_ok_payload(
+    resp: &H2Response,
+    payload: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<(), bool> {
+    if payload.len() > DEFAULT_MAX_MESSAGE_SIZE {
+        return Err(false);
+    }
+    resp.send_preencoded_unary_grpc(
+        GRPC_INITIAL_HEADERS_HPACK,
+        payload,
+        GRPC_OK_TRAILERS_HPACK,
+        deadline,
     )
 }
 
 pub fn send_trailers(resp: &H2Response, status: &GrpcStatus) -> Result<(), Cancelled> {
+    if status.code == OK && status.message.is_empty() {
+        return resp.send_preencoded_trailers(GRPC_OK_TRAILERS_HPACK);
+    }
     let code_str = status.code.to_string();
     if status.message.is_empty() {
         resp.send_trailers(&[("grpc-status", &code_str)])
@@ -368,6 +390,9 @@ pub fn send_trailers(resp: &H2Response, status: &GrpcStatus) -> Result<(), Cance
 }
 
 pub fn send_trailers_only(resp: &H2Response, status: &GrpcStatus) -> Result<(), Cancelled> {
+    if status.code == OK && status.message.is_empty() {
+        return resp.send_preencoded_headers(GRPC_OK_TRAILERS_ONLY_HPACK, true);
+    }
     let code_str = status.code.to_string();
     if status.message.is_empty() {
         resp.send_headers(
@@ -445,5 +470,22 @@ mod tests {
         let mut r3 = MessageReader::new(8);
         r3.push(&frame_message(&[1; 12]).unwrap());
         assert_eq!(r3.next_message().unwrap_err().code, RESOURCE_EXHAUSTED);
+
+        assert_eq!(
+            GRPC_INITIAL_HEADERS_HPACK,
+            crate::native::hpack::encode(&[(":status", "200"), ("content-type", "application/grpc")])
+        );
+        assert_eq!(
+            GRPC_OK_TRAILERS_HPACK,
+            crate::native::hpack::encode(&[("grpc-status", "0")])
+        );
+        assert_eq!(
+            GRPC_OK_TRAILERS_ONLY_HPACK,
+            crate::native::hpack::encode(&[
+                (":status", "200"),
+                ("content-type", "application/grpc"),
+                ("grpc-status", "0"),
+            ])
+        );
     }
 }

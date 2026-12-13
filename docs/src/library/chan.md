@@ -38,11 +38,11 @@ func main() -> Void {
 
 | Method | Signature | Description |
 | :--- | :--- | :--- |
-| `send` | `(value: T) -> Bool` | Enqueues `value` (blocking if bounded buffer is full); returns `false` if closed |
+| `send` | `(value: T) -> Bool` | Enqueues `value` (blocking if bounded buffer is full); returns `false` if closed or raises cancellation if the caller task/RPC was cancelled |
 | `try_send` | `(value: T) -> Bool` | Non-blocking enqueue; returns `false` if closed or buffer is full |
-| `recv` | `() -> T?` | Waits for and removes the next element, returning `nil` only after closed and drained |
+| `recv` | `() -> T?` | Waits for and removes the next element, returning `nil` only after closed and drained (wakes promptly on caller cancellation without closing a shared channel) |
 | `try_recv` | `() -> T?` | Non-blocking receive; returns `nil` immediately if empty |
-| `recv_timeout` | `(timeout_ms: Int) -> T?` | Waits up to `timeout_ms` milliseconds for an element (`nil` on timeout or closed & empty) |
+| `recv_timeout` | `(timeout_ms: Int) -> T?` | Waits up to `timeout_ms` milliseconds for an element (`nil` on timeout or closed & empty; wakes promptly on caller cancellation) |
 | `close` | `() -> Void` | Marks the channel closed and wakes all waiting senders and receivers |
 | `fail` | `(err: Error) -> Bool` | Closes the channel and attaches a typed failure for downstream consumers (e.g. gRPC stream trailers) |
 | `len` | `() -> Int` | Number of queued items currently in the channel |

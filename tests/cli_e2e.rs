@@ -1321,3 +1321,194 @@ test "intentional failure" {{
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_max_tasks_nested_spawn_limit_and_child_cancellation() {
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("conduit_max_tasks_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Nested spawn with CONDUIT_MAX_TASKS=1 must fail fast with controlled VM error without waiting,
+    //    and release the outer slot cleanly so a follow-up spawn succeeds.
+    let nested_cdt = dir.join("nested_limit.cdt");
+    fs::write(
+        &nested_cdt,
+        r#"
+import * as chan from "cdt.chan"
+import * as time from "cdt.time"
+import * as metrics from "cdt.metrics"
+
+export func main() -> Void {
+    done := chan.open<Int>(1)
+    reused := chan.open<Int>(1)
+    spawn {
+        // Signal outer slot is held, then try nested spawn (must fail immediately with task limit reached).
+        _b := done.send(1)
+        spawn {
+            _a := done.send(2)
+        }
+    }
+    _d := done.recv()
+    var attempts = 0
+    while !metrics.render().contains("conduit_tasks_active 0\n") && attempts < 500 {
+        _s := time.sleep(2)
+        attempts += 1
+    }
+    // Outer slot must now be released and usable again.
+    spawn {
+        _f := reused.send(42)
+    }
+    v := reused.recv()
+    print("reused={v}\n")
+}
+"#,
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    let nested_out = Command::new(conduit_bin())
+        .args(["run", nested_cdt.to_str().unwrap()])
+        .env("CONDUIT_MAX_TASKS", "1")
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let nested_stdout = String::from_utf8_lossy(&nested_out.stdout);
+    let nested_stderr = String::from_utf8_lossy(&nested_out.stderr);
+    assert!(nested_out.status.success(), "{nested_stderr}");
+    assert!(nested_stdout.contains("reused=42"), "{nested_stdout}");
+    assert!(
+        nested_stderr.contains("task limit reached (1/1)"),
+        "expected controlled task limit error, got:\n{nested_stderr}"
+    );
+    assert!(elapsed < Duration::from_secs(3), "nested spawn blocked: {elapsed:?}");
+
+    // 2. App stop enforces one shutdown deadline, interrupts blocked spawn loop + channel recv, and emits task metrics.
+    let app_cdt = dir.join("app_cancel.cdt");
+    fs::write(
+        &app_cdt,
+        r#"
+import * as app from "cdt.app"
+import * as chan from "cdt.chan"
+import * as metrics from "cdt.metrics"
+import * as time from "cdt.time"
+
+func noop() -> Void {}
+
+schedule Idle {
+    interval 10s => noop
+}
+
+func start_worker() -> Void {
+    spawn { _sleep := time.sleep(10000) }
+}
+
+app Worker {
+    schedule Idle
+    on start => start_worker
+    shutdown 300ms
+}
+
+export func main() -> Void | app.AppError {
+    shared := chan.open<Int>(1)
+    h := app.start<Worker>()?
+    spawn {
+        // Blocked in recv() until app shutdown deadline cancels parent tasks.
+        _v := shared.recv()
+    }
+    spawn {
+        var i = 0
+        while i < 100000000 {
+            i += 1
+        }
+    }
+    other := app.start<Worker>()?
+    wake := chan.open<Int>(1)
+    ack := chan.open<Int>(1)
+    spawn {
+        _v := wake.recv()
+        _ok := ack.send(42)
+    }
+    _s := time.sleep(25)
+    h.stop()?
+    _ok := wake.send(1)
+    print(ack.recv_timeout(1000) ?? -1)
+    other.stop()?
+    fresh := chan.open<Int>(1)
+    print(fresh.send(42))
+    print(metrics.render())
+    spawn { fresh.close() }
+}
+"#,
+    )
+    .unwrap();
+    let t1 = Instant::now();
+    let run_app = Command::new(conduit_bin())
+        .args(["run", app_cdt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stop_elapsed = t1.elapsed();
+    let run_stdout = String::from_utf8_lossy(&run_app.stdout);
+    let run_stderr = String::from_utf8_lossy(&run_app.stderr);
+    assert!(run_app.status.success(), "{run_stderr}");
+    assert!(run_stdout.lines().any(|line| line == "42"), "{run_stdout}");
+    assert!(run_stdout.lines().any(|line| line == "true"), "{run_stdout}");
+    assert!(
+        run_stdout.lines().any(|line| line == "conduit_tasks_active 0")
+            && run_stdout.contains("conduit_tasks_cancelled_total"),
+        "stdout:\n{run_stdout}\nstderr:\n{run_stderr}"
+    );
+    assert!(stop_elapsed < Duration::from_secs(3), "app shutdown stalled: {stop_elapsed:?}");
+
+    // A hook can launch work before the app even has a handle. On failure it
+    // must release the shared slot and leave the caller able to spawn again.
+    let failed_cdt = dir.join("failed_start.cdt");
+    fs::write(&failed_cdt, r#"
+import * as app from "cdt.app"
+import * as time from "cdt.time"
+import * as metrics from "cdt.metrics"
+import * as chan from "cdt.chan"
+
+error Broken { message: String }
+func noop() -> Void {}
+func boot() -> Void | Broken {
+    spawn { _sleep := time.sleep(10000) }
+    return Broken(message: "deliberate startup failure")
+}
+schedule Idle {
+    interval 10s => noop
+}
+app Worker {
+    schedule Idle
+    on start => boot
+    shutdown 100ms
+}
+export func main() -> Void {
+    switch app.start<Worker>() {
+        case app.AppError(e): print(e.kind)
+        case _: print("unexpected success")
+    }
+    var steps = 0
+    while !metrics.render().contains("conduit_tasks_active 0\n") && steps < 500 {
+        _s := time.sleep(2)
+        steps += 1
+    }
+    print(metrics.render())
+    fresh := chan.open<Int>(1)
+    spawn { _ok := fresh.send(42) }
+    print(fresh.recv_timeout(1000) ?? -1)
+}
+"#).unwrap();
+    let failed_start = Command::new(conduit_bin())
+        .args(["run", failed_cdt.to_str().unwrap()])
+        .env("CONDUIT_MAX_TASKS", "1")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&failed_start.stdout);
+    assert!(failed_start.status.success(), "{}", String::from_utf8_lossy(&failed_start.stderr));
+    for expected in ["startup_error", "conduit_tasks_active 0", "conduit_tasks_cancelled_total 1", "42"] {
+        assert!(out.lines().any(|line| line == expected), "{out}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

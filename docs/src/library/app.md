@@ -70,7 +70,14 @@ export func main() -> Void | app.AppError {
 2. Run `on start` hooks in declaration order.
 3. Start background `schedule` (if configured).
 4. Start `http` and/or `grpc` listeners on configured addresses (or wait for `SIGINT`/`SIGTERM` when headless).
-5. On signal (`SIGINT`/`SIGTERM`) or `.stop()`: stop accepting new requests, perform two-phase HTTP/2 `GOAWAY` drain for gRPC, stop scheduler ticks, wait for active `spawn` / `worker` tasks up to `shutdown`, then run `on stop` hooks in reverse order.
+5. On signal (`SIGINT`/`SIGTERM`) or `.stop()`: stop accepting new requests, enforce a single `shutdown` deadline across HTTP, two-phase HTTP/2 `GOAWAY` gRPC drain, scheduler ticks, and active `spawn` / `worker` tasks, allow up to a `200ms` bounded join cleanup reserve after force-aborting stragglers (recording any remaining count in `conduit_app_shutdown_tasks_unfinished_total` and `conduit_grpc_shutdown_workers_unfinished_total`), then run `on stop` hooks in reverse order.
+
+## Spawn Concurrency Limits (`CONDUIT_MAX_TASKS`)
+
+Apps in the same VM tree share a task limit. Each app tracks and drains its own tasks. Startup hooks and handlers spawn into their app. A direct `spawn` in the calling VM belongs to the most recently started app that is still running. Child tasks keep their original app even when another app starts. Stopping an app leaves the caller and other apps usable. If startup fails, Conduit cancels tasks launched by its startup hooks.
+
+* Concurrent spawned tasks (`spawn`, background `schedule` job runs, WebSocket handler tasks) are atomically bounded by `CONDUIT_MAX_TASKS` (default `1024`, supported range `1..=65536`; out-of-range values clamp with a startup warning).
+* Task capacity is accounted separately from WebSocket transport driver threads and gRPC HTTP/2 connection/worker limits. When the limit is exhausted or OS thread creation fails, `spawn` raises a controlled VM runtime error (without leaking slots or crashing the host process).
 
 ## Types, Functions & Methods
 
