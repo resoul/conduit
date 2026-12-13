@@ -833,6 +833,7 @@ mod imp {
             buf: Vec<u8>,
             written: usize,
             channel: Arc<ChannelState>,
+            _shutdown: crate::vm::CancelWakeGuard,
             kind: HttpStreamKind,
             finishing: bool,
             waker_armed: Arc<AtomicBool>,
@@ -1040,12 +1041,17 @@ mod imp {
             stream: HttpStreamSpec,
             now: Instant,
             stop_flag: &AtomicBool,
+            server_cancel: &crate::vm::CancelToken,
         ) {
             if stop_flag.load(Ordering::Acquire) {
                 stream.channel.close();
                 self.close_conn(token);
                 return;
             }
+            let Some(shutdown) = stream.close_on_shutdown(server_cancel) else {
+                self.close_conn(token);
+                return;
+            };
             let waker_armed = Arc::new(AtomicBool::new(false));
             let armed_cb = Arc::clone(&waker_armed);
             let ready_q = Arc::clone(&self.stream_ready);
@@ -1069,6 +1075,7 @@ mod imp {
                 buf: bytes,
                 written: 0,
                 channel: stream.channel,
+                _shutdown: shutdown,
                 kind: stream.kind,
                 finishing: false,
                 waker_armed,
@@ -1256,6 +1263,7 @@ mod imp {
                         waker_armed,
                         write_deadline,
                         keep_alive_deadline,
+                        ..
                     } = &mut conn.phase
                     else {
                         return;
@@ -2775,6 +2783,7 @@ mod imp {
                             stream,
                             now,
                             &stop_flag,
+                            &server_cancel,
                         );
                     } else {
                         reactor.start_writing(

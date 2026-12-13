@@ -1665,6 +1665,24 @@ pub struct HttpStreamSpec {
     pub kind: HttpStreamKind,
 }
 
+impl HttpStreamSpec {
+    /// Router wake callbacks run before cancellation reaches child tasks.
+    /// Close the response channel first so a producer's next send returns false
+    /// and it can run its cleanup even if the socket writer is still blocked.
+    pub(crate) fn close_on_shutdown(
+        &self,
+        server: &crate::vm::CancelToken,
+    ) -> Option<crate::vm::CancelWakeGuard> {
+        let channel = Arc::clone(&self.channel);
+        let guard = server.register_wake(Arc::new(move || channel.close()));
+        if guard.is_none() {
+            // Shutdown already started while the handler was returning.
+            self.channel.close();
+        }
+        guard
+    }
+}
+
 pub fn make_stream_response_obj(
     channel: Arc<ChannelState>,
     is_sse: bool,
@@ -4072,6 +4090,26 @@ pub fn http_client_bytes_request_checked(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn stream_shutdown_registration_is_limited_to_active_responses() {
+        let server = crate::vm::CancelToken::new();
+        let stream = || HttpStreamSpec {
+            channel: crate::native::chan::open_channel_arc(1),
+            kind: HttpStreamKind::Raw,
+        };
+        let detached = stream();
+        drop(detached.close_on_shutdown(&server).unwrap());
+        let active = stream();
+        let _guard = active.close_on_shutdown(&server).unwrap();
+        server.cancel();
+        assert!(active.channel.is_closed());
+        assert!(!detached.channel.is_closed());
+
+        let late = stream();
+        assert!(late.close_on_shutdown(&server).is_none());
+        assert!(late.channel.is_closed());
+    }
 
     #[test]
     fn binary_request_retains_body_and_header_bytes() {

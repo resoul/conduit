@@ -4197,6 +4197,9 @@ fn serve_connection(
                         set_cookies,
                         stream,
                     }) => {
+                        let Some(_shutdown) = stream.close_on_shutdown(&vm.host.cancel_token) else {
+                            break;
+                        };
                         stream_connection_blocking(
                             &mut writer,
                             status,
@@ -6480,6 +6483,15 @@ mod tests {
 
     #[test]
     fn http_stream_disconnect_backpressure_and_shutdown_loopback_e2e() {
+        check_stream_shutdown(false);
+    }
+
+    #[test]
+    fn http_stream_router_cancel_before_listener_stop_loopback_e2e() {
+        check_stream_shutdown(true);
+    }
+
+    fn check_stream_shutdown(cancel_router_first: bool) {
         use std::io::Write as _;
 
         let src = r#"
@@ -6598,12 +6610,23 @@ mod tests {
         let ready = read_next_http_chunk(&mut idle_reader).unwrap();
         assert_eq!(String::from_utf8_lossy(&ready), "data: ready\n\n");
 
-        stop_flag.store(true, Ordering::Release);
-        wake_socket_addr(addr);
-        srv_thread.join().unwrap();
-        let idle_stopped = st_chan
-            .recv_timeout(3_000)
-            .expect("idle SSE producer must exit promptly on server shutdown");
+        let stop_listener = || {
+            stop_flag.store(true, Ordering::Release);
+            wake_socket_addr(addr);
+            srv_thread.join().unwrap();
+        };
+        let idle_stopped = if cancel_router_first {
+            // Router.stop() cancels the router before waking the listener. Hold
+            // the listener open so transport teardown cannot mask the race.
+            init_vm.host.routers[rid].cancel_active();
+            let event = st_chan.recv_timeout(3_000);
+            stop_listener();
+            event
+        } else {
+            stop_listener();
+            st_chan.recv_timeout(3_000)
+        }
+        .expect("idle SSE producer must exit promptly on server shutdown");
         assert_eq!(idle_stopped.format_obj(), "idle_stopped");
         tracker_wait.wait_idle(Duration::from_secs(2));
         assert_eq!(tracker_wait.active_count(), 0);
